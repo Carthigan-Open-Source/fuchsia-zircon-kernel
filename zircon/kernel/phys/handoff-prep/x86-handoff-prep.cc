@@ -19,14 +19,15 @@
 
 #include <ktl/enforce.h>
 
-ArchPatchInfo ArchPreparePatchInfo() { return {}; }
+ArchPatchInfo ArchPreparePatchInfo(const ArchInitInfo&) { return {}; }
 
 void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
                                            ktl::span<const ktl::byte> payload) {}
 
 void HandoffPrep::ArchConstructKernelAddressSpace() {}
 
-void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info) {
+void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info,
+                                const ArchInitInfo&) {
   ZX_DEBUG_ASSERT_MSG(!abi.shadow_call_stack_base, "Shadow call stack not supported on x86");
 
   arch::LoadIdt(arch::GdtRegister64{.limit = 0, .base = 0});

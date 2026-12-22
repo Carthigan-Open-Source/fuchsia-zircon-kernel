@@ -391,7 +391,7 @@ pub unsafe fn thread_initialize(thread: *mut crate::kernel::thread::Thread, entr
     // SAFETY: Caller guarantees early CPU 0 architectural initialization has completed, `thread` is
     // a live, non-running `Thread` with exclusive access and an initialized, aligned kernel stack,
     // and `entry_point` is a valid non-returning trampoline.
-    unsafe { super::arch_thread_initialize(thread.cast(), entry_point) }
+    unsafe { super::arch_thread_initialize(thread, entry_point) }
 }
 
 /// Moves the calling CPU from its early-boot fake thread state to `thread`, the first real
@@ -421,7 +421,7 @@ pub unsafe fn thread_construct_first(thread: *mut crate::kernel::thread::Thread)
     // valid for this CPU, `thread` is a non-null, properly aligned, live, newly constructed
     // `Thread` dedicated to this CPU, and on ARM64/RISC-V no `get_current_thread` / `current_get`
     // call executes in the same post-inlining function when `tpidr_el1`/`tp` is updated.
-    unsafe { super::arch_thread_construct_first(thread.cast()) }
+    unsafe { super::arch_thread_construct_first(thread) }
 }
 
 /// Dumps architecture-specific state for `thread` (`arch_dump_thread`).
@@ -466,7 +466,7 @@ pub unsafe fn thread_get_blocked_fp(thread: *const crate::kernel::thread::Thread
 pub unsafe fn save_user_state(thread: *mut crate::kernel::thread::Thread) {
     // SAFETY: Caller guarantees interrupts are disabled and `thread` is the valid, currently
     // executing user `Thread` with initialized architectural user-state storage and its lock held.
-    unsafe { super::arch_save_user_state(thread.cast()) }
+    unsafe { super::arch_save_user_state(thread) }
 }
 
 /// Restores the current user thread's non-general-purpose architectural user register state (FPU,
@@ -481,10 +481,10 @@ pub unsafe fn save_user_state(thread: *mut crate::kernel::thread::Thread) {
 ///   register state was previously saved by [`save_user_state`], and the caller must hold
 ///   `thread`'s lock (`thread.lock()`).
 #[inline(always)]
-pub unsafe fn restore_user_state(thread: *mut crate::kernel::thread::Thread) {
+pub unsafe fn restore_user_state(thread: *const crate::kernel::thread::Thread) {
     // SAFETY: Caller guarantees interrupts are disabled and `thread` is the valid, currently
     // executing user `Thread` with previously saved user register state and its lock held.
-    unsafe { super::arch_restore_user_state(thread.cast()) }
+    unsafe { super::arch_restore_user_state(thread) }
 }
 
 /// Records `gregs` (with representation `source`) as `thread`'s suspended general-purpose registers
@@ -506,7 +506,7 @@ pub unsafe fn set_suspended_general_regs(
 ) {
     // SAFETY: Caller guarantees `thread` is valid with its lock held, and `gregs` is a valid frame
     // matching `source` that outlives the suspended-general-regs registration.
-    unsafe { super::arch_set_suspended_general_regs(thread.cast(), source, gregs) }
+    unsafe { super::arch_set_suspended_general_regs(thread, source, gregs) }
 }
 
 /// Clears `thread`'s suspended general-purpose register pointer previously installed by
@@ -519,5 +519,5 @@ pub unsafe fn set_suspended_general_regs(
 #[inline(always)]
 pub unsafe fn reset_suspended_general_regs(thread: *mut crate::kernel::thread::Thread) {
     // SAFETY: Caller guarantees `thread` is valid with its lock held.
-    unsafe { super::arch_reset_suspended_general_regs(thread.cast()) }
+    unsafe { super::arch_reset_suspended_general_regs(thread) }
 }

@@ -2,6 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("//build/bazel/rules/fuzzing:fuzzer_component.bzl", "fuzzer_component")
+load("//build/bazel/rules/fuzzing:fuzzer_package.bzl", "fuzzer_package")
+load("//build/bazel/rules/fuzzing:rustc_fuzzer.bzl", "rustc_fuzzer")
 load("//build/bazel/rules/rust:rustc_library.bzl", "rustc_library")
 load("//build/bazel/rules/rust:rustc_test.bzl", "rustc_test")
 load("//build/bazel/rules/testing:fx_unittest_package.bzl", "fx_unittest_package")
@@ -36,4 +39,29 @@ fx_unittest_package(
     name = "affine-rust-test-pkg",
     package_name = "affine-rust-test",
     unit_tests = [":affine_test"],
+)
+
+rustc_fuzzer(
+    name = "affine-fuzzer-rust",
+    srcs = ["src/fuzzer.rs"],
+    crate_root = "src/fuzzer.rs",
+    edition = "2024",
+    proc_macro_deps = ["//src/lib/fuzzing/rust:fuzz"],
+    rustfunction = "affine_fuzzer",
+    deps = [
+        ":affine",
+        "//third_party/rust_crates/vendor:arbitrary",
+    ],
+)
+
+fuzzer_component(
+    name = "affine-fuzzer-rust-component",
+    manifest = "meta/affine-fuzzer-rust.cml",
+    deps = [":affine-fuzzer-rust"],
+)
+
+fuzzer_package(
+    name = "affine-fuzzers-rust-pkg",
+    package_name = "affine-fuzzers-rust",
+    rust_fuzzer_components = [":affine-fuzzer-rust-component"],
 )

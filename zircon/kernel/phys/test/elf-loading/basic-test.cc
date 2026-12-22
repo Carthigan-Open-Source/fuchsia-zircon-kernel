@@ -41,12 +41,13 @@ constexpr unsigned int kGetIntModuleId = 1;
 
 }  // namespace
 
-int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks) {
+int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks,
+             const ArchInitInfo& init_info) {
   Symbolize symbolize("basic-elf-loading-test");
 
   // Initialize memory for allocation/free.
   AddressSpace aspace;
-  InitMemory(zbi_ptr, ktl::move(early_zbi), &aspace);
+  InitMemory(zbi_ptr, ktl::move(early_zbi), init_info, &aspace);
 
   zbitl::View zbi(
       zbitl::StorageFromRawHeader<ktl::span<ktl::byte>>(static_cast<zbi_header_t*>(zbi_ptr)));

@@ -13,6 +13,7 @@ use kprint::kprintln;
 use zx_status::Status;
 
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
+use crate::kernel::types::VAddr;
 use crate::vm::arch_vm_aspace::{
     ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
 };
@@ -288,7 +289,7 @@ unsafe extern "C" fn mem_test(argc: c_int, argv: *const CmdArgs, _flags: u32) ->
             }
         };
 
-        let pa = vaddr_to_paddr(ptr);
+        let pa = vaddr_to_paddr(VAddr(ptr.addr()));
         kprintln!("physical address {:#x}", pa.0);
 
         kprintln!("got buffer at {:p} of length {:#x}", ptr, len);

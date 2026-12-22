@@ -106,10 +106,10 @@ FUNCTION_LABEL(x86_syscall)
     cmpl    $0, %gs:PERCPU_IN_RESTRICTED_MODE
     jne     .Lrestricted_syscall
 
-    // Zero registers holding user values that the kernel does not need, to
-    // constrain speculative execution in the syscall path with user-controlled
-    // values.  The syscall number, arguments and return address are all read
-    // from the syscall_regs_t.
+    // Zero all registers holding user values, to constrain speculative
+    // execution in the syscall path with user-controlled values.  The syscall
+    // number, arguments and return address are all read from the
+    // syscall_regs_t, whose address goes in %rdi.
     xorl    %eax, %eax
     xorl    %ebx, %ebx
     xorl    %ecx, %ecx
@@ -133,15 +133,8 @@ FUNCTION_LABEL(x86_syscall)
 
     // At this point:
     //   rsp = address of syscall_regs_t, holding the syscall result in rax
-    //   interrupts are disabled and pending signals have been processed
-
-    // Spectre V1: If the syscall is going to return certain errors, flush the L1D$
-    // TODO(https://fxbug.dev/42108888): Can this be folded together w/ MD_CLEAR below?
-    movq    (%rsp), %rdi
-    test    %rdi, %rdi
-    jz      1f
-    call    x86_cpu_maybe_l1d_flush
-1:
+    //   interrupts are disabled, pending signals have been processed and the
+    //   L1D$ has been flushed if required (Spectre V1)
 
 #if LK_DEBUGLEVEL > 2
     // Ensure that interrupts are disabled on all paths to here.

@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The generic RISC-V 64 platform: the `<platform.h>` entry points, the
+//! The generic RISC-V 64 platform: the platform entry points, the
 //! platform timer, and dispatch of the physboot driver handoff.
 
 pub mod dev_init;

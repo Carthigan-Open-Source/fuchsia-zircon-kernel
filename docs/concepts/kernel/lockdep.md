@@ -38,8 +38,7 @@ instrumenting each lock in kernel with a wrapper type. The wrapper type provides
 the context the validator needs to properly identify the lock and generate a
 global tracking structure for locks with the same context or role.
 
-The kernel defines utility macros for this purpose in `kernel/spinlock.h` and
-`kernel/mutex.h`.
+The kernel defines utility macros for this purpose in `kernel/mutex.h`.
 
 ### Member Locks
 
@@ -76,9 +75,6 @@ Note that the containing type is passed to the macro
 needs to distinguish locks that are members of `MyType` from locks that are
 members of other types.
 
-The macro `DECLARE_SPINLOCK(containing_type)` provides similar support for
-instrumenting `SpinLock` members.
-
 For those who are curious, the macro in the example above expands to this type
 expression: `::lockdep::LockDep<containing_type, fbl::Mutex, __LINE__>`. This
 expression results in a unique instantiation of the `lockdep::LockDep<>` type,
@@ -88,7 +84,7 @@ there is more than one mutex.
 ### Global Locks
 
 Global locks are instrumented using a singleton-type pattern. The kernel defines
-utility macros for this purpose in `kernel/mutex.h` and `kernel/spinlock.h`.
+utility macros for this purpose in `kernel/mutex.h`.
 
 In Zircon global locks are typically defined either at global/namespace scope or
 within another type as a static member.
@@ -142,16 +138,13 @@ that returns the underlying global lock with all of the necessary
 instrumentation. Note that there is no need to separately define storage for the
 locks, this is handled automatically by the supporting template types.
 
-The macro `DECLARE_SINGLETON_SPINLOCK(name)` provides similar support for
-declaring a global `SpinLock`.
-
 ### Lock Guards
 
 Instrumented locks are acquired and released using the scoped capability types
-`Guard` and `GuardMultiple`. In the kernel these types are defined in
-`kernel/lockdep.h`.
+`lockdep::Guard` and `lockdep::GuardMultiple` (defined in `lockdep/guard.h` and
+`lockdep/guard_multiple.h`).
 
-The operation of `Guard` for simple mutexes is similar to `AutoLock`:
+The operation of `lockdep::Guard` for simple mutexes is similar to `AutoLock`:
 
 ```C++
 #include <kernel/mutex.h>
@@ -161,12 +154,12 @@ public:
 	// ...
 
 	int GetData() const {
-		Guard<fbl::Mutex> guard{&lock_};
+		lockdep::Guard<fbl::Mutex> guard{&lock_};
 		return data_;
 	}
 
 	int DoSomething() {
-		Guard<fbl::Mutex> guard{&lock_};
+		lockdep::Guard<fbl::Mutex> guard{&lock_};
 		int data_copy = data_;
 		guard.Release();
 
@@ -175,42 +168,6 @@ public:
 
 private:
 	mutable DECLARE_MUTEX(MyType) lock_;
-	int data_{0} TA_GUARDED(lock_);
-};
-```
-
-`SpinLock` types require an additional template argument to `Guard` to select
-one of a few possible options when acquiring the lock: `IrqSave`, `NoIrqSave`,
-and `TryLockNoIrqSave`. Omitting one of these type tags results in a
-compile-time error.
-
-```C++
-#include <kernel/spinlock.h>
-
-class MyType {
-public:
-	// ...
-
-	int GetData() const {
-		Guard<SpinLock, IrqSave> guard{&lock_};
-		return data_;
-	}
-
-	void DoSomethingInIrqContext() {
-		Guard<SpinLock, NoIrqSave> guard{&lock_};
-		// ...
-	}
-
-	bool TryToDoSomethingInIrqContext() {
-		if (Guard<SpinLock, TryLockNoIrqSave> guard{&lock_}) {
-			// ...
-			return true;
-		}
-		return false;
-	}
-
-private:
-	mutable DECLARE_SPINLOCK(MyType) lock_;
 	int data_{0} TA_GUARDED(lock_);
 };
 ```
@@ -226,7 +183,7 @@ public:
 	// ...
 
 	void AddToList(MyType* object) {
-		Guard<fbl::Mutex> guard{AllObjectsLock::Get()};
+		lockdep::Guard<fbl::Mutex> guard{AllObjectsLock::Get()};
 		all_objects_list_.push_back(*object);
 	}
 
@@ -237,8 +194,8 @@ private:
 ```
 
 Note that instrumented locks do not have manual `Acquire()` and `Release()`
-methods; using a `Guard` is the only way to acquire the locks directly. There
-are two important reasons for this:
+methods; using a `lockdep::Guard` is the only way to acquire the locks directly.
+There are two important reasons for this:
 
 1. Manual acquire/release operations are more error prone than guard, plus
    manual release when necessary.
@@ -278,11 +235,11 @@ returning a lock from a uniform (virtual) interface (e.g. kernel
 `Dispatcher::get_lock()`).
 
 Fortunately there is a straightforward solution: every instrumented lock is also
-a subclass of `::lockdep::Lock<LockType>` (or simply `Lock<LockType>` in the
-kernel). This type only depends on the underlying `LockType`, not the context in
-which the instrumented lock is declared, making it convenient to use as a
-pointer or reference type to refer to an instrumented lock more generically.
-This type may be used in type annotations as well.
+a subclass of `::lockdep::Lock<LockType>`. This type only depends on the
+underlying `LockType`, not the context in which the instrumented lock is
+declared, making it convenient to use as a pointer or reference type to refer to
+an instrumented lock more generically. This type may be used in type annotations
+as well.
 
 The following illustrates the pattern, which is similar to that employed by the
 kernel `Dispatcher` types.
@@ -293,18 +250,18 @@ kernel `Dispatcher` types.
 
 struct LockableInterface {
 	virtual ~LockableInterface() {}
-	virtual Lock<fbl::Mutex>* get_lock() = 0;
+	virtual lockdep::Lock<fbl::Mutex>* get_lock() = 0;
 	virtual void DoSomethingLocked() TA_REQ(get_lock()) = 0;
 };
 
 class A : public LockableInterface {
 public:
-	Lock<fbl::Mutex>* get_lock() override { return &lock_; }
+	lockdep::Lock<fbl::Mutex>* get_lock() override { return &lock_; }
 	void DoSomethingLocked() override {
 		data_++;
 	}
 	void DoSomething() {
-		Guard<fbl::Mutex> guard{get_lock()};
+		lockdep::Guard<fbl::Mutex> guard{get_lock()};
 		DoSomethingLocked();
 		// ...
 	}
@@ -315,12 +272,12 @@ private:
 
 class B : public LockableInterface {
 public:
-	Lock<fbl::Mutex>* get_lock() override { return &lock_; }
+	lockdep::Lock<fbl::Mutex>* get_lock() override { return &lock_; }
 	void DoSomethingLocked() override {
 		// ...
 	}
 	void DoSomething() {
-		Guard<fbl::Mutex> guard{get_lock()};
+		lockdep::Guard<fbl::Mutex> guard{get_lock()};
 		DoSomethingLocked();
 		// ...
 	}
@@ -333,8 +290,8 @@ private:
 Note that the type of `A::lock_` is
 `::lockdep::LockDep<A, fbl::Mutex, __LINE__>` and the type of `B::lock_` is
 `::lockdep::LockDep<B, fbl::Mutex, __LINE__>`. However, both of these types are
-subclasses of `Lock<fbl::Mutex>`, so we can treat them uniformly as this type in
-pointer and reference expressions.
+subclasses of `lockdep::Lock<fbl::Mutex>`, so we can treat them uniformly as
+this type in pointer and reference expressions.
 
 While this is very convenient, a limitation in Clang static analysis prevents it
 from understanding that `LockableInterface::get_lock()` is equivalent to
@@ -343,8 +300,8 @@ necessary to use `get_lock()` in all of the lock annotations.
 
 ### Unlocking a Guard Passed by Reference
 
-In very rare circumstances it is useful to release a `Guard` instance held in
-a function from a callee of the function.
+In very rare circumstances it is useful to release a `lockdep::Guard` instance
+held in a function from a callee of the function.
 
 **TODO(eieio): Complete documentation of this feature.**
 

@@ -1,0 +1,21 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_build_info//:args.bzl", "exclude_testonly_syscalls")
+load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+
+package(default_applicable_licenses = ["//:license"])
+
+fx_cc_library(
+    name = "next-vdso",
+    testonly = True,
+    srcs = [] if exclude_testonly_syscalls else ["next-vdso.cc"],
+    implementation_deps = [] if exclude_testonly_syscalls else [
+        "//src/zircon/lib/zircon",
+        "//zircon/system/ulib/zxtest",
+        "//zircon/system/utest/core:needs-next",
+    ],
+    visibility = ["//zircon/system/utest/core:__pkg__"],
+    alwayslink = True,
+)

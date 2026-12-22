@@ -158,9 +158,7 @@ mod aspace_rs {
         kprintln!("testing that region is contiguous");
         let mut last_pa = 0u64;
         for i in 0..(alloc_size / PAGE_SIZE_USIZE) {
-            // SAFETY: `ptr` points to a contiguous allocation of at least `alloc_size` bytes.
-            let va = unsafe { ptr.add(i * PAGE_SIZE_USIZE) };
-            let pa = u64::from(vaddr_to_paddr(va));
+            let pa = u64::from(vaddr_to_paddr(VAddr(base + i * PAGE_SIZE_USIZE)));
             if last_pa != 0 {
                 expect_eq!(pa, last_pa + PAGE_SIZE, "region is contiguous");
             }

@@ -541,16 +541,12 @@ void SetUpIdt() {
 
 }  // namespace
 
-// There isn't even a definition for this type since there's nothing
-// that needs to go there. But the pointer variable needs to exist.
-ArchPhysInfo* gArchPhysInfo;
-
-void ArchSetUpCpu() {
+void CppArchInitCpu() {
   gStandardSegments.Load();
   SetUpIdt();
 }
 
-void ArchSetUpZbi(EarlyBootZbi zbi) {}
+ArchInitInfo ArchInitFromZbi(EarlyBootZbi zbi) { return {}; }
 
 uint64_t PhysExceptionResume(PhysExceptionState& state, uint64_t pc, uint64_t sp, uint64_t psr) {
   state.regs.rip = pc;

@@ -210,12 +210,13 @@ void TurduckenTestBase::Boot() {
   boot.Boot();
 }
 
-int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks entry_ticks) {
+int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks entry_ticks,
+             const ArchInitInfo& init_info) {
   Symbolize symbolize(kTestName);
   symbolize.ContextAlways();
 
   AddressSpace aspace;
-  InitMemory(zbi_ptr, ktl::move(zbi), &aspace);
+  InitMemory(zbi_ptr, ktl::move(zbi), init_info, &aspace);
 
   TurduckenTest test(zbi_ptr, entry_ticks);
   test.LogCmdLineArguments();

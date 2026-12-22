@@ -11,6 +11,7 @@
 
 #include <ktl/optional.h>
 #include <phys/runtime/early-boot.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 class AddressSpace;
@@ -18,7 +19,7 @@ class AddressSpace;
 // Just like InitMemory(), takes a pointer to the bootloader-provided data and
 // additionally an early boot appropriate representation of the ZBI in the case
 // of ZBI booting
-int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi,
-             arch::EarlyTicks) PHYS_SINGLETHREAD;
+int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks,
+             const ArchInitInfo&) PHYS_SINGLETHREAD;
 
 #endif  // ZIRCON_KERNEL_PHYS_TEST_TEST_MAIN_H_

@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The `<platform.h>` entry points for the generic RISC-V 64 platform: early
+//! The platform entry points for the generic RISC-V 64 platform: early
 //! init and the persistent RAM carve-up, CPU topology and secondary CPU
 //! bring-up, the resource ranges, and the panic and halt paths.
 
@@ -549,8 +549,11 @@ unsafe fn allocate_persistent_ram(range: &'static mut [u8]) {
             "Persistent debug logging enabled and configured with {} bytes\n",
             pdlog_size
         );
-        // SAFETY: `allocate_persistent_ram` runs once during single-core early boot, before
-        // `LK_INIT_LEVEL_HEAP`.
+        // SAFETY: `allocate_persistent_ram` runs once during single-CPU early platform
+        // initialization after `arch_early_init` (when architectural CPU/cache feature init has
+        // already completed) and before `LK_INIT_LEVEL_HEAP`. `pdlog` is a subslice of the
+        // page-mapped kernel persistent RAM `range`, so its outward data-cache-line-aligned range
+        // does not wrap around `usize` and stays mapped for the life of the kernel.
         unsafe { persistent_debuglog::persistent_dlog_set_location(pdlog) };
     }
 

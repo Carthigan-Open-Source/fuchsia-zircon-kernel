@@ -24,6 +24,7 @@
 
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include <fbl/unique_fd.h>
 #include <test-utils/test-utils.h>
@@ -131,12 +132,12 @@ springboard_t* tu_launch_init(zx_handle_t job, const char* name, int argc, const
   // Add arguments.
 
   {
-    fidl::VectorView<uint8_t> data[argc];
+    std::vector<fidl::VectorView<uint8_t>> data(argc);
     for (int i = 0; i < argc; i++) {
       data[i] = fidl::VectorView<uint8_t>::FromExternal(
           reinterpret_cast<uint8_t*>(const_cast<char*>(argv[i])), strlen(argv[i]));
     }
-    auto args = fidl::VectorView<fidl::VectorView<uint8_t>>::FromExternal(data, argc);
+    auto args = fidl::VectorView<fidl::VectorView<uint8_t>>::FromExternal(data);
     fidl::Status result = launcher->AddArgs(std::move(args));
     tu_check("sending arguments", result.status());
   }
@@ -144,12 +145,12 @@ springboard_t* tu_launch_init(zx_handle_t job, const char* name, int argc, const
   // Add environment.
 
   if (envp) {
-    fidl::VectorView<uint8_t> data[envc];
+    std::vector<fidl::VectorView<uint8_t>> data(envc);
     for (int i = 0; i < envc; i++) {
       data[i] = fidl::VectorView<uint8_t>::FromExternal(
           reinterpret_cast<uint8_t*>(const_cast<char*>(envp[i])), strlen(envp[i]));
     }
-    auto env = fidl::VectorView<fidl::VectorView<uint8_t>>::FromExternal(data, envc);
+    auto env = fidl::VectorView<fidl::VectorView<uint8_t>>::FromExternal(data);
     fidl::Status result = launcher->AddEnvirons(std::move(env));
     tu_check("sending environment", result.status());
   }
@@ -161,13 +162,13 @@ springboard_t* tu_launch_init(zx_handle_t job, const char* name, int argc, const
     zx_status_t status = fdio_ns_export_root(&flat);
     tu_check("getting namespace", status);
     size_t count = flat->count;
-    fprocess::wire::NameInfo data[count];
+    std::vector<fprocess::wire::NameInfo> data(count);
     for (size_t i = 0; i < count; i++) {
       const char* path = flat->path[i];
       data[i].path = fidl::StringView::FromExternal(path);
       data[i].directory = fidl::ClientEnd<fio::Directory>(zx::channel(flat->handle[i]));
     }
-    auto names = fidl::VectorView<fprocess::wire::NameInfo>::FromExternal(data, count);
+    auto names = fidl::VectorView<fprocess::wire::NameInfo>::FromExternal(data);
     fidl::Status result = launcher->AddNames(std::move(names));
     tu_check("sending names", result.status());
     free(flat);
@@ -177,7 +178,7 @@ springboard_t* tu_launch_init(zx_handle_t job, const char* name, int argc, const
 
   {
     const size_t handle_count = num_handles + 1;
-    fprocess::wire::HandleInfo handle_infos[handle_count];
+    std::vector<fprocess::wire::HandleInfo> handle_infos(handle_count);
 
     // Input handles.
 
@@ -197,8 +198,7 @@ springboard_t* tu_launch_init(zx_handle_t job, const char* name, int argc, const
     }
     handle_infos[index++].id = PA_LDSVC_LOADER;
 
-    auto handle_vector =
-        fidl::VectorView<fprocess::wire::HandleInfo>::FromExternal(handle_infos, handle_count);
+    auto handle_vector = fidl::VectorView<fprocess::wire::HandleInfo>::FromExternal(handle_infos);
     fidl::Status result = launcher->AddHandles(std::move(handle_vector));
     tu_check("sending handles", result.status());
   }

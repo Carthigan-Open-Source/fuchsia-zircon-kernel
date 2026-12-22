@@ -12,12 +12,12 @@
 
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/riscv64/info.h>
 
 #include <ktl/enforce.h>
 
-ArchPatchInfo ArchPreparePatchInfo() { return {}; }
+ArchPatchInfo ArchPreparePatchInfo(const ArchInitInfo&) { return {}; }
 
 void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
                                            ktl::span<const ktl::byte> payload) {
@@ -47,12 +47,13 @@ void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
 
 void HandoffPrep::ArchConstructKernelAddressSpace() {}
 
-void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info) {
+void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info,
+                                const ArchInitInfo& init_info) {
   ZX_DEBUG_ASSERT(handoff_);
   ArchPhysHandoff& arch_handoff = handoff_->arch_handoff;
 
-  arch_handoff.boot_hart_id = gArchPhysInfo->boot_hart_id;
-  arch_handoff.cpu_features = gArchPhysInfo->cpu_features;
+  arch_handoff.boot_hart_id = rust_riscv_boot_hart_id();
+  arch_handoff.cpu_features = init_info.cpu_features;
 
   __asm__ volatile(
       // We want the kernel's main to be at the root of the call stack, so

@@ -11,12 +11,14 @@
 #include <lib/arch/arm64/paging-traits.h>
 #include <lib/arch/arm64/system.h>
 
+struct ArchInitInfo;
+
 inline constexpr arch::ArmMairNormalAttribute kArchNormalMemoryType = {
     .inner = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
     .outer = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
 };
 
-inline constexpr arch::ArmMairAttribute ArchMmioMemoryType() {
+constexpr arch::ArmMairAttribute ArchMmioMemoryType(const ArchInitInfo&) {
   return arch::ArmDeviceMemory::kNonGatheringNonReorderingEarlyAck;
 }
 

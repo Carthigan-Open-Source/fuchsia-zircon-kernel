@@ -148,11 +148,6 @@ impl TimerDispatcher {
 
 impl crate::object::DispatcherImpl for TimerDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -194,7 +189,7 @@ impl TimerDispatcher {
     }
 
     // Not inlined: acquiring the timer lock would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         // The timers can be kept alive indefinitely by the callbacks, so

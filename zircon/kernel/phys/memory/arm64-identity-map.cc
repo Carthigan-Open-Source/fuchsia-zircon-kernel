@@ -21,7 +21,7 @@ constexpr arch::ArmMairNormalAttribute kNormalMemoryUncached{
 
 }  // namespace
 
-void ArchSetUpIdentityMap(AddressSpace& aspace) {
+void ArchSetUpIdentityMap(AddressSpace& aspace, const ArchInitInfo& init_info) {
   // The following four attributes and indices must be kept in sync with those
   // used in the kernel proper
   //
@@ -29,11 +29,11 @@ void ArchSetUpIdentityMap(AddressSpace& aspace) {
   auto mair = arch::ArmMemoryAttrIndirectionRegister::Get()
                   .FromValue(0)
                   .SetAttribute(0, arch::ArmDeviceMemory::kNonGatheringNonReorderingNoEarlyAck)
-                  .SetAttribute(1, ArchMmioMemoryType())
+                  .SetAttribute(1, ArchMmioMemoryType(init_info))
                   .SetAttribute(2, kArchNormalMemoryType)
                   .SetAttribute(3, kNormalMemoryUncached);
   // LINT.ThenChange(/zircon/kernel/arch/arm64/include/arch/arm64/mmu.h)
-  aspace.Init(mair);
+  aspace.Init(init_info, mair);
   IdentityMapRam(aspace);
   IdentityMapUart(aspace);
   aspace.Install();

@@ -6,7 +6,6 @@
 
 use core::pin::Pin;
 
-use arch_vm_aspace_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
 
@@ -35,8 +34,10 @@ pub type ArchMmuFlags = u8;
 #[expect(clippy::identity_op)]
 pub const ARCH_MMU_FLAG_CACHED: ArchMmuFlags = 0 << 0;
 pub const ARCH_MMU_FLAG_UNCACHED: ArchMmuFlags = 1 << 0;
+/// Only exists on some arches, otherwise behaves as [`ARCH_MMU_FLAG_UNCACHED`].
 #[expect(clippy::identity_op)]
 pub const ARCH_MMU_FLAG_UNCACHED_DEVICE: ArchMmuFlags = 2 << 0;
+/// Only exists on some arches, otherwise behaves as [`ARCH_MMU_FLAG_UNCACHED`].
 #[expect(clippy::identity_op)]
 pub const ARCH_MMU_FLAG_WRITE_COMBINING: ArchMmuFlags = 3 << 0;
 #[expect(clippy::identity_op)]
@@ -47,38 +48,16 @@ pub const ARCH_MMU_FLAG_PERM_WRITE: ArchMmuFlags = 1 << 4;
 pub const ARCH_MMU_FLAG_PERM_EXECUTE: ArchMmuFlags = 1 << 5;
 pub const ARCH_MMU_FLAG_PERM_RWX_MASK: ArchMmuFlags =
     ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
+/// Non-secure memory.
 pub const ARCH_MMU_FLAG_NS: ArchMmuFlags = 1 << 6;
+/// Indicates that flags are not specified.
 pub const ARCH_MMU_FLAG_INVALID: ArchMmuFlags = 1 << 7;
-
-zr::static_assert!(ARCH_MMU_FLAG_CACHED == bindings::ARCH_MMU_FLAG_CACHED as ArchMmuFlags);
-zr::static_assert!(ARCH_MMU_FLAG_UNCACHED == bindings::ARCH_MMU_FLAG_UNCACHED as ArchMmuFlags);
-zr::static_assert!(
-    ARCH_MMU_FLAG_UNCACHED_DEVICE == bindings::ARCH_MMU_FLAG_UNCACHED_DEVICE as ArchMmuFlags
-);
-zr::static_assert!(
-    ARCH_MMU_FLAG_WRITE_COMBINING == bindings::ARCH_MMU_FLAG_WRITE_COMBINING as ArchMmuFlags
-);
-zr::static_assert!(ARCH_MMU_FLAG_CACHE_MASK == bindings::ARCH_MMU_FLAG_CACHE_MASK as ArchMmuFlags);
-zr::static_assert!(ARCH_MMU_FLAG_PERM_USER == bindings::ARCH_MMU_FLAG_PERM_USER as ArchMmuFlags);
-zr::static_assert!(ARCH_MMU_FLAG_PERM_READ == bindings::ARCH_MMU_FLAG_PERM_READ as ArchMmuFlags);
-zr::static_assert!(ARCH_MMU_FLAG_PERM_WRITE == bindings::ARCH_MMU_FLAG_PERM_WRITE as ArchMmuFlags);
-zr::static_assert!(
-    ARCH_MMU_FLAG_PERM_EXECUTE == bindings::ARCH_MMU_FLAG_PERM_EXECUTE as ArchMmuFlags
-);
-zr::static_assert!(
-    ARCH_MMU_FLAG_PERM_RWX_MASK == bindings::ARCH_MMU_FLAG_PERM_RWX_MASK as ArchMmuFlags
-);
-zr::static_assert!(ARCH_MMU_FLAG_NS == bindings::ARCH_MMU_FLAG_NS as ArchMmuFlags);
-zr::static_assert!(ARCH_MMU_FLAG_INVALID == bindings::ARCH_MMU_FLAG_INVALID as ArchMmuFlags);
 
 // TODO(https://fxbug.dev/529507187): Use bitflags! or equivalent once available.
 pub type ArchAspaceFlags = u8;
 
 pub const ARCH_ASPACE_FLAG_KERNEL: ArchAspaceFlags = 1 << 0;
 pub const ARCH_ASPACE_FLAG_GUEST: ArchAspaceFlags = 1 << 1;
-
-zr::static_assert!(ARCH_ASPACE_FLAG_KERNEL == bindings::ARCH_ASPACE_FLAG_KERNEL as ArchAspaceFlags);
-zr::static_assert!(ARCH_ASPACE_FLAG_GUEST == bindings::ARCH_ASPACE_FLAG_GUEST as ArchAspaceFlags);
 
 // TODO(https://fxbug.dev/529507187): Use bitflags! or equivalent once available.
 /// Options for unmapping the given virtual address range.
@@ -925,14 +904,3 @@ impl ArchVmICacheConsistencyManager {
         self.inner.finish();
     }
 }
-
-// Verify out-parameter pointee layouts match `<vm/arch_vm_aspace.h>` (`paddr_t`,
-// `arch_mmu_flags_t`).
-zr::static_assert!(core::mem::size_of::<PAddr>() == core::mem::size_of::<zx_types::zx_paddr_t>());
-zr::static_assert!(core::mem::align_of::<PAddr>() == core::mem::align_of::<zx_types::zx_paddr_t>());
-zr::static_assert!(
-    core::mem::size_of::<ArchMmuFlags>() == core::mem::size_of::<bindings::arch_mmu_flags_t>()
-);
-zr::static_assert!(
-    core::mem::align_of::<ArchMmuFlags>() == core::mem::align_of::<bindings::arch_mmu_flags_t>()
-);

@@ -13,25 +13,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <zircon/compiler.h>
 
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
-#include <phys/runtime/riscv64/info.h>
 
 #include "riscv64.h"
 
-// All globals in phys code must be constinit.
-// The boot_hart_id field is initialized by start.S.
-__CONSTINIT ArchPhysInfo gArchPhysInfoStorage;
-
-ArchPhysInfo* gArchPhysInfo;
-
-void ArchSetUpCpu() {
-  gArchPhysInfo = &gArchPhysInfoStorage;
-
+void CppArchInitCpu() {
   arch::RiscvStvec::Get()
       .FromValue(0)
       .set_base(reinterpret_cast<uintptr_t>(ArchPhysExceptionEntry))
@@ -39,7 +30,7 @@ void ArchSetUpCpu() {
       .Write();
 }
 
-void ArchSetUpZbi(EarlyBootZbi zbi) {
+ArchInitInfo ArchInitFromZbi(EarlyBootZbi zbi) {
   zbitl::CpuTopologyTable topology;
   ktl::span<const char> strtab;
   for (auto it = zbi.begin(); it != zbi.end(); ++it) {
@@ -74,7 +65,7 @@ void ArchSetUpZbi(EarlyBootZbi zbi) {
   if (strtab.empty()) {
     printf("%s: no RISCV64_ISA_STRTAB ZBI item present. Unable to determine supported features.\n",
            ProgramName());
-    return;
+    return {};
   }
 
   ktl::optional<arch::RiscvFeatures> features;
@@ -99,7 +90,5 @@ void ArchSetUpZbi(EarlyBootZbi zbi) {
       features = arch::RiscvFeatures{}.SetMany(isa_string);
     }
   }
-  if (features) {
-    gArchPhysInfo->cpu_features = *features;
-  }
+  return {.cpu_features = features.value_or(arch::RiscvFeatures{})};
 }

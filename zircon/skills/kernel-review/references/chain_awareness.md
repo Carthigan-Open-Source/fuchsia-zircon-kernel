@@ -135,10 +135,11 @@ fuchsia-vendored-python "<skill_dir>/scripts/chain_context.py" fetch-diffs \
   --out-dir="<Artifact Directory Path>/scratch/chain/pass-<tag>"
 ```
 
-    When computing `chain_filter_status` and writing `step9_chain_filter.md`,
-    merge `truncated_files`, `skipped_entries`, `errors`, and `warnings` across
-    all pass manifests. If `entries_fetched == 0` (no later non-stale commit
-    overlaps), keep all routed findings and skip Stage B.
+    When computing `chain_filter_status` and emitting the chain-filter audit
+    section in `## Report`, merge `truncated_files`, `skipped_entries`,
+    `errors`, and `warnings` across all pass manifests. If `entries_fetched ==
+    0` (no later non-stale commit overlaps), keep all routed findings and skip
+    Stage B.
 
 ### Stage B: Semantic verification and escalation
 
@@ -194,14 +195,25 @@ fuchsia-vendored-python "<skill_dir>/scripts/chain_context.py" fetch-diffs \
     `truncated_files` or `errors`, and merges all pass shard evaluation files
     plus resolved `ESCALATE` verdicts into `scratch/chain_filter.json`.
 
-## Audit artifact
+## Chain-filter audit summary
 
-When `>= 1` finding is finally marked `DROP`, write `step9_chain_filter.md` with
-`UserFacing: true` (omit it when `0` findings are dropped). Start with:
+Keep machine-readable verdicts in `scratch/chain_filter.json` and roll the
+human-readable audit summary into `## Report` as a trailing section **after**
+the actionable findings and ready/not-ready recommendation.
 
-> Audit only -- do NOT post these findings as review comments on the current CL.
+Emit this trailing section (`### Chain-filter audit (do NOT post or fix)`) when
+`>= 1` finding is finally marked `DROP`, or when `chain_filter_status ==
+"partial"` has warnings, skipped stale entries, truncated files, or fetch errors
+that do not fit cleanly in the 1-line status header (omit otherwise). Start the
+section with:
 
-Include a compact Markdown table listing each dropped finding (`Step`,
-`Location`, `Tag`, `Category`, `Handled by` with `[WIP]` when
-`resolved_by_wip` is `true`, and `Evidence`), plus a bullet list of any
-discovery warnings, skipped stale entries, truncated files, or fetch errors.
+> Audit only -- do NOT post as review comments, include in workflow
+> `finding_keys` / `findings_markdown`, or fix on the current CL.
+
+When `>= 1` finding is dropped, include a compact Markdown table listing each
+dropped finding (`Step`, `Location`, `Tag`, `Category`, `Handled by` with
+`[WIP]` when `resolved_by_wip` is `true`, and `Evidence`). Include a bullet list
+of any discovery warnings, skipped stale entries, truncated files, or fetch
+errors (after the table when present). Automated callers (Gerrit review-comment
+wrappers, `kernel-review-loop`, `kernel-review-loop-workflow`) must never post,
+fix, or return items from this section.

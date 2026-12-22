@@ -701,7 +701,7 @@ pub struct EnergyModel {
 impl EnergyModel {
     /// Creates an empty default `EnergyModel`.
     #[inline]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             active_levels: Vector::new(),
             idle_states: Vector::new(),

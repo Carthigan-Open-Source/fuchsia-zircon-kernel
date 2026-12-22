@@ -1798,8 +1798,7 @@ impl PmmNode {
                 // Before we drop the loaned list lock the page is expected to be in the object
                 // state with a back pointer.
                 debug_assert!(
-                    page_ref.state() == VmPageState(page_bindings::vm_page_state::OBJECT)
-                        && !page_ref.get_object().is_null()
+                    page_ref.state() == VmPageState::OBJECT && !page_ref.get_object().is_null()
                 );
             }
         }
@@ -1850,8 +1849,7 @@ impl PmmNode {
             let page_ref = page_ptr.as_ref();
             // On entry we require that the page has a valid backlink.
             debug_assert!(
-                page_ref.state() == VmPageState(page_bindings::vm_page_state::OBJECT)
-                    && !page_ref.get_object().is_null()
+                page_ref.state() == VmPageState::OBJECT && !page_ref.get_object().is_null()
             );
         }
 
@@ -2054,7 +2052,7 @@ impl PmmNode {
                 ksync::lock!(let guard = self.loaned_list_lock.lock());
                 unsafe {
                     debug_assert!(page.is_loaned());
-                    if page.state() != VmPageState(page_bindings::vm_page_state::ALLOC)
+                    if page.state() != VmPageState::ALLOC
                         || (*page.as_ref().state_union.get()).alloc.owner.is_null()
                     {
                         with_page(page);
@@ -2132,8 +2130,7 @@ impl PmmNode {
             unsafe {
                 let page_ref = &*p.as_raw();
                 debug_assert!(
-                    page_ref.state() == VmPageState(page_bindings::vm_page_state::OBJECT)
-                        && !page_ref.get_object().is_null()
+                    page_ref.state() == VmPageState::OBJECT && !page_ref.get_object().is_null()
                 );
             }
         }
@@ -2237,7 +2234,7 @@ impl PmmNode {
         // SAFETY: page is a valid VmPagePtr.
         unsafe {
             let page_ref = &*page.as_raw();
-            assert_eq!(page_ref.state(), VmPageState(page_bindings::vm_page_state::WIRED));
+            assert_eq!(page_ref.state(), VmPageState::WIRED);
             if (*page_ref.queue_node.get()).in_container() {
                 self.phys_handoff_vmo_list.get_pinned_mut_locked(token).erase(page_ref);
             }
@@ -2906,7 +2903,6 @@ mod pmm_node_rust {
     use crate::platform_rs::timer::InstantMono;
     use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
     use crate::vm::page_state::VmPageState;
-    use crate::vm::page_state::bindings::vm_page_state;
     use crate::vm::physical_page_borrowing_config::ScopedLoaningEnabled;
     use crate::vm::physmap::paddr_to_physmap;
     use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -3033,7 +3029,7 @@ mod pmm_node_rust {
                 let result = self.node.alloc_loaned_page(|page| {
                     // SAFETY: Initializing loaned page backlink and state for test.
                     unsafe {
-                        page.set_state(VmPageState(vm_page_state::OBJECT));
+                        page.set_state(VmPageState::OBJECT);
                         page.as_ref().set_object(core::ptr::null_mut());
                         page.as_ref().set_page_offset(0);
                         crate::vm::pmm::node().page_queues().set_reclaim(page, &cow, 0);
@@ -4139,7 +4135,7 @@ mod pmm_node_rust {
         // 1. Page is in OBJECT state (not ALLOC); `with_loaned_page` should run immediately.
         let mut called_object = false;
         node.node().with_loaned_page(page, |p| {
-            assert_eq!(p.state(), VmPageState(vm_page_state::OBJECT));
+            assert_eq!(p.state(), VmPageState::OBJECT);
             called_object = true;
         });
         expect_true!(called_object);
@@ -4204,12 +4200,12 @@ mod pmm_node_rust {
         // dereferencing a null pointer.
         // SAFETY: page is exclusively owned by this test while loan is cancelled.
         unsafe {
-            page.set_state(VmPageState(vm_page_state::ALLOC));
+            page.set_state(VmPageState::ALLOC);
             (*page.as_ref().state_union.get()).alloc.owner = core::ptr::null_mut();
         }
         let mut called_alloc_null_owner = false;
         node.node().with_loaned_page(page, |p| {
-            assert_eq!(p.state(), VmPageState(vm_page_state::ALLOC));
+            assert_eq!(p.state(), VmPageState::ALLOC);
             called_alloc_null_owner = true;
         });
         expect_true!(called_alloc_null_owner);
@@ -4217,7 +4213,7 @@ mod pmm_node_rust {
         // Restore FREE_LOANED state to end the loan and return the page to the node.
         // SAFETY: restoring page state before ending loan and freeing page.
         unsafe {
-            page.set_state(VmPageState(vm_page_state::FREE_LOANED));
+            page.set_state(VmPageState::FREE_LOANED);
             node.node().end_loan(page);
             node.node().free_page(page, PmmOptDelayReuse::Default);
         }
@@ -4390,7 +4386,7 @@ mod pmm_node_rust {
 
         // Both pages are now held by `flph` rather than returned to `free_loaned_list`.
         for page in pages {
-            expect_true!(page.state() == VmPageState(vm_page_state::ALLOC));
+            expect_true!(page.state() == VmPageState::ALLOC);
             // SAFETY: `page` is a valid page held by `flph`, and only this thread writes its
             // `alloc.owner` until `finish_free_loaned_pages` is called.
             let owner = unsafe { (*page.as_ref().state_union.get()).alloc.owner };

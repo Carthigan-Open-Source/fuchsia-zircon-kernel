@@ -19,7 +19,6 @@ mod exceptionate;
 mod executor;
 mod fifo_dispatcher;
 mod futex_context;
-mod futex_context_ffi;
 mod guest_dispatcher;
 mod handle;
 mod handle_table;
@@ -42,7 +41,6 @@ mod pager_proxy;
 mod pinned_memory_token_dispatcher;
 mod port_dispatcher;
 mod process_dispatcher;
-mod process_dispatcher_ffi;
 mod profile_dispatcher;
 mod resource;
 mod resource_dispatcher;
@@ -75,17 +73,15 @@ pub use diagnostics::{
     VmarMapsInfoWriter, VmoInfoWriter, dump_handles_for_koid, get_process_vmos, get_vm_aspace_maps,
     get_vm_aspace_vmos, get_vmar_maps, ktrace_report_live_processes,
 };
-pub use dispatcher::{
-    Dispatcher, DispatcherBase, DispatcherImpl, DispatcherKind, DispatcherOps, DispatcherRef,
-    DispatcherSubtype,
-};
+pub use dispatcher::{Dispatcher, DispatcherKind, DispatcherOps};
+use dispatcher::{DispatcherImpl, DispatcherSubtype};
 pub use event_dispatcher::EventDispatcher;
 pub use event_pair_dispatcher::EventPairDispatcher;
 pub use exception::{dispatch_user_exception, dump_common_exception_context};
 pub use exception_dispatcher::ExceptionDispatcher;
 pub use exceptionate::Exceptionate;
 pub use fifo_dispatcher::FifoDispatcher;
-pub use futex_context::{FutexContext, FutexId, OwnerAction, ProcessType};
+pub use futex_context::{FutexContext, FutexId, OwnerAction};
 pub use guest_dispatcher::GuestDispatcher;
 pub(crate) use handle::HandleTableArena;
 pub use handle::{Handle, HandleOwner, HandleRef, HandleValue, KernelHandle};

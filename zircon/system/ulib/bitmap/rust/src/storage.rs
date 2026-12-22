@@ -43,7 +43,7 @@ impl Default for DefaultStorage {
 
 impl DefaultStorage {
     /// Create a new, empty default storage.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self { storage: kalloc::Box::<[usize]>::empty_slice() }
     }
 }

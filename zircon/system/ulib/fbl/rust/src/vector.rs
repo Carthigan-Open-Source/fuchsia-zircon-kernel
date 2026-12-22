@@ -97,7 +97,7 @@ zr::static_assert!(core::mem::align_of::<Vector<u32>>() == 8);
 
 impl<T, A: Allocator> Vector<T, A> {
     /// Creates an empty vector with the given allocator.
-    pub const fn new_in(allocator: A) -> Self {
+    pub fn new_in(allocator: A) -> Self {
         Vector { buf: Box::empty_slice_in(allocator), size: 0 }
     }
 
@@ -337,7 +337,7 @@ impl<T, A: Allocator> Drop for Vector<T, A> {
 
 impl<T> Vector<T, DefaultAllocator> {
     /// Creates an empty vector using the default allocator.
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Vector { buf: Box::empty_slice(), size: 0 }
     }
 

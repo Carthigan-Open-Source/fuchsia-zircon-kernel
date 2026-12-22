@@ -31,7 +31,6 @@ zx_library("test-utils") {
   testonly = true
   sources = [ "test-utils.cc" ]
   public = [ "include/test-utils/test-utils.h" ]
-  configs += [ "//build/config:Wno-vla-cxx-extension" ]
   deps = [
     "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
     "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",

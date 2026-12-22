@@ -82,8 +82,7 @@ unsafe fn riscv64_user_copy(
     let capture_faults_mask = if capture_faults { RISCV_CAPTURE_USER_COPY_FAULTS_BIT } else { 0 };
     // SAFETY: The caller guarantees `ConstructFirstThread` has completed, so `current_get()` is a
     // live `Thread`, and taking the field's address reads nothing.
-    let data_fault_resume =
-        unsafe { &raw mut (*thread_arch(current_get().cast())).data_fault_resume };
+    let data_fault_resume = unsafe { &raw mut (*thread_arch(current_get())).data_fault_resume };
     // SAFETY: The caller guarantees the kernel buffer and the user range, and `data_fault_resume`
     // is the current thread's. A fault on the user side either resumes at the copy's fault label
     // with the fault captured, or runs `crate::vm::page_fault_handler`, whose non-`ACCESS`

@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! arm64 overrides of the routines that disable and reenable local interrupts on the current cpu
-//! (`<arch/arm64/interrupt.h>` and `<arch/arch_interrupt.h>`).
+//! arm64 overrides of the routines that disable and reenable local interrupts on the current CPU
+//! (matching `<arch/arch_interrupt.h>`).
 
 use core::arch::asm;
 use core::sync::atomic::{Ordering, compiler_fence};

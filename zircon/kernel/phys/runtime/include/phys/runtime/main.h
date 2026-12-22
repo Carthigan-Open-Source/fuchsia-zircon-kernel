@@ -11,11 +11,7 @@
 #include <zircon/compiler.h>
 
 #include "early-boot.h"
-
-// This is private to each arch/$cpu/phys directory.  The pointer is
-// initialized in ArchSetUp, so it can be used anywhere after earliest startup.
-struct ArchPhysInfo;
-extern ArchPhysInfo* gArchPhysInfo;
+#include "init-info.h"
 
 // There's never any such object but the static analysis API requires some
 // C++ object to refer to.  The PHYS_SINGLETHREAD marker on any function
@@ -44,17 +40,18 @@ constexpr Type kInstance;
 // time sample at entry.
 extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHREAD;
 
-// Performs initial set-up dependent solely on CPU state. This routine should
-// be called as early as possible and before UART configuration and
-// ArchSetUpZbi() (if called), and is responsible for setting gArchPhysInfo (if
-// used).
-void ArchSetUpCpu();
+// Performs initial set-up dependent solely on CPU state.  Called once from
+// `phys_entry` (defined by `phys_runtime::main!`) before the executable's main
+// function runs.
+//
+// This has C linkage so as to be callable from Rust.
+extern "C" void CppArchInitCpu();
 
 // Performs the rest of basic architecture-specific set-up based on ZBI
-// information. In contexts where there is a ZBI, this routine should be called
-// after ArchSetUpCpu() and UART configuration and as early as possible after
-// the ZBI is parsed.
-void ArchSetUpZbi(EarlyBootZbi zbi);
+// information and returns the resulting ArchInitInfo. In contexts where there
+// is a ZBI, this routine should be called after UART configuration and as
+// early as possible after the ZBI is parsed.
+ArchInitInfo ArchInitFromZbi(EarlyBootZbi zbi);
 
 // Try to reboot or shut down the machine in a panic situation.
 [[noreturn]] void ArchPanicReset();

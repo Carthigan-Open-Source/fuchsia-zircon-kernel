@@ -7,7 +7,7 @@
 #ifndef ZIRCON_KERNEL_INCLUDE_KERNEL_LOCK_VALIDATION_GUARD_H_
 #define ZIRCON_KERNEL_INCLUDE_KERNEL_LOCK_VALIDATION_GUARD_H_
 
-#include <arch/interrupt.h>
+#include <arch/arch_interrupt.h>
 
 // Injects interrupt save/restore into lockdep validation to make thread-local lock list mutations
 // atomic in locks that do not already impose interrupts off/save/restore.

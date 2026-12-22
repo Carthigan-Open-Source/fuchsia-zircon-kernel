@@ -101,11 +101,6 @@ impl PinnedMemoryTokenDispatcher {
 
 impl crate::object::DispatcherImpl for PinnedMemoryTokenDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -186,7 +181,7 @@ impl PinnedMemoryTokenDispatcher {
 
     /// Callback invoked when all handles to this dispatcher are closed.
     // Not inlined: acquiring the PMT lock would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();

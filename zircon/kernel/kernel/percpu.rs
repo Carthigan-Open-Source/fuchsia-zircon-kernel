@@ -189,8 +189,10 @@ pub struct PerCpu {
     /// lockup_detector state.
     ///
     /// Every active CPU periodically records a heartbeat and checks its peers for lockups using
-    /// this timer. Initialized as a deferrable boot-clock timer so waking timers never coalesce
-    /// onto it.
+    /// this timer. Initialized as a deferrable boot-clock timer so runtime deep idle can suppress
+    /// 1 Hz heartbeat wakeups while the CPU is legitimately sleeping; overdue heartbeats fire
+    /// immediately upon waking and re-enabling interrupts. On boards without a hardware watchdog
+    /// waking a checker CPU, peer checks wait until some CPU wakes when all peers are deeply idle.
     ///
     /// This field is not a member of LockupDetectorState because Timer depends on
     /// SpinLock, which depends on lockup_detector.  By pulling it out of

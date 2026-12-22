@@ -111,15 +111,9 @@ unsafe impl Send for PhysHandoffPtr {}
 #[unsafe(export_name = "gPhysHandoff")]
 pub static PHYS_HANDOFF: BootGlobal<PhysHandoffPtr> = BootGlobal::new(PhysHandoffPtr(null_mut()));
 
-// SAFETY: Exported symbol matches `extern vaddr_t gPhysmapBase` in `<vm/physmap.h>`
-// (`#[repr(transparent)]` over `usize`) and has no other definition.
-#[unsafe(export_name = "gPhysmapBase")]
-pub static PHYSMAP_BASE: BootGlobal<usize> = BootGlobal::new(0);
+static PHYSMAP_BASE: BootGlobal<usize> = BootGlobal::new(0);
 
-// SAFETY: Exported symbol matches `extern size_t gPhysmapSize` in `<vm/physmap.h>`
-// (`#[repr(transparent)]` over `usize`) and has no other definition.
-#[unsafe(export_name = "gPhysmapSize")]
-pub static PHYSMAP_SIZE: BootGlobal<usize> = BootGlobal::new(0);
+static PHYSMAP_SIZE: BootGlobal<usize> = BootGlobal::new(0);
 
 #[cfg(any(lk_debuglevel = "2", lk_debuglevel_gt2))]
 // SAFETY: Exported symbol matches `extern constinit volatile bool gDebugBootSpinReady` in
@@ -130,7 +124,7 @@ pub static DEBUG_BOOT_SPIN_READY: DebugBootSpinFlag = DebugBootSpinFlag::new();
 /// Returns the base virtual address of the kernel physmap.
 #[inline(always)]
 pub fn physmap_base() -> usize {
-    // SAFETY: `gPhysmapBase` is initialized once in `post_handoff_bootstrap` at kernel entry
+    // SAFETY: `PHYSMAP_BASE` is initialized once in `post_handoff_bootstrap` at kernel entry
     // before any caller runs and is read-only thereafter.
     unsafe { PHYSMAP_BASE.get() }
 }
@@ -138,7 +132,7 @@ pub fn physmap_base() -> usize {
 /// Returns the size in bytes of the kernel physmap.
 #[inline(always)]
 pub fn physmap_size() -> usize {
-    // SAFETY: `gPhysmapSize` is initialized once in `post_handoff_bootstrap` at kernel entry
+    // SAFETY: `PHYSMAP_SIZE` is initialized once in `post_handoff_bootstrap` at kernel entry
     // before any caller runs and is read-only thereafter.
     unsafe { PHYSMAP_SIZE.get() }
 }
@@ -439,8 +433,8 @@ pub(super) unsafe fn post_handoff_bootstrap(handoff: *mut Handoff) {
     unsafe { PHYS_HANDOFF.set(PhysHandoffPtr(handoff)) };
 
     debug_assert!(
-        KernelPhysicalAddressOf((&raw const __executable_start).addr())
-            == kernel_physical_load_address()
+        kernel_physical_address_of((&raw const __executable_start).addr())
+            == PAddr(kernel_physical_load_address())
     );
 
     // SAFETY: `handoff` points to a valid `Handoff` in temporary hand-off memory, and we
@@ -467,17 +461,16 @@ fn kernel_physical_load_address() -> usize {
 
 /// Translates a virtual address inside the contiguous kernel file image
 /// (`[__executable_start, __data_end)`) into its physical address.
-// SAFETY: Exported symbol matches `extern "C" paddr_t KernelPhysicalAddressOf(uintptr_t va)` in
-// `<vm/handoff-end.h>` and has no other definition.
-#[unsafe(no_mangle)]
-pub extern "C" fn KernelPhysicalAddressOf(va: usize) -> usize {
+///
+/// The bss pages are not necessarily physically contiguous with the file image.
+pub fn kernel_physical_address_of(va: usize) -> PAddr {
     // Only allow addresses within the bounds of the original file image, which
     // is physically contiguous.  The bss pages are not necessarily contiguous.
     let start = (&raw const __executable_start).addr();
     let end = (&raw const __data_end).addr();
     debug_assert!(va >= start, "{va:#x} < {start:#x}");
     debug_assert!(va < end, "{va:#x} >= {end:#x}");
-    kernel_physical_load_address() + (va - start)
+    PAddr(kernel_physical_load_address() + (va - start))
 }
 
 /// Formally ends the hand-off phase, unsetting `gPhysHandoff` and returning the

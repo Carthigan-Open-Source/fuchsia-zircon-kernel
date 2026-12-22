@@ -135,9 +135,9 @@ unsafe fn construct_first_thread<const IS_BOOT_CPU: bool>(t: *mut Thread, name: 
     unsafe { Thread::init_in_place(t.cast::<MaybeUninit<Thread>>(), name) };
 
     // Install the real thread pointer before any code that may consult
-    // Thread::Current::Get(). Until this point the thread pointer refers to a
-    // minimal fake arch_thread set up by early boot code (so that stack-protector
-    // and safe-stack code can run), which is not a valid Thread.
+    // `current_get()`. Until this point the thread pointer refers to a minimal
+    // fake `ArchThread` set up by early boot code (so that stack-protector and
+    // safe-stack code can run), which is not a valid Thread.
     // SAFETY: Caller guarantees `t` is non-null, properly aligned to `align_of::<Thread>()`,
     // interrupts are disabled, early arch per-CPU / thread-pointer state is valid for this CPU,
     // and on ARM64/RISC-V no `current_get` / `arch_rs::get_current_thread` executes in the

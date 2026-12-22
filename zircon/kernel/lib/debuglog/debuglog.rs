@@ -2549,13 +2549,12 @@ mod tests {
         /// # Safety
         ///
         /// `cookie` must be a non-null, properly aligned pointer to a live, initialized
-        /// `AutounsignalEvent` (as returned by [`AutounsignalEvent::as_raw`]) with no active
-        /// mutable references for the duration of the call.
+        /// `AutounsignalEvent` with no active mutable references for the duration of the call.
         unsafe fn notify_reader(cookie: *mut c_void) {
-            // SAFETY: Caller guarantees `cookie` is a valid pointer returned by
-            // `AutounsignalEvent::as_raw` pointing to a live `AutounsignalEvent` with no active
-            // mutable references for the duration of the call.
-            unsafe { AutounsignalEvent::from_raw_ref(cookie.cast()) }.signal();
+            // SAFETY: Caller guarantees `cookie` is non-null, properly aligned, and points to a
+            // live, initialized `AutounsignalEvent` with no active mutable references for the
+            // duration of the call.
+            unsafe { &*cookie.cast::<AutounsignalEvent>() }.signal();
         }
         pin_init::stack_pin_init!(let reader = DlogReader::new());
         let reader = reader.into_ref();
@@ -2564,7 +2563,7 @@ mod tests {
         unsafe {
             reader.initialize(
                 Some(notify_reader),
-                notify_event.as_raw().cast::<c_void>(),
+                core::ptr::from_ref(&*notify_event).cast_mut().cast::<c_void>(),
                 Some(&test_log.log),
             );
         }

@@ -33,12 +33,9 @@
 //!   - Stores a single result value when signaled until a thread is woken.
 
 use core::cell::UnsafeCell;
-use core::mem::{align_of, offset_of, size_of};
 use core::ops::Deref;
 use core::sync::atomic::{AtomicI32, Ordering};
-use event_bindings as bindings;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
-use zr::static_assert;
 use zx_status::Status;
 use zx_types::{ZX_OK, zx_status_t};
 
@@ -57,32 +54,23 @@ use crate::platform_rs::timer::InstantMono;
 
 /// Magic value for a live [`Event`].
 const MAGIC: u32 = fbl::magic(b"evnt");
-static_assert!(MAGIC == bindings::EventLayout_kMagic);
 
 /// The `result` value of an unsignaled [`Event`].
 const NOT_SIGNALED: zx_status_t = i32::MAX;
-static_assert!(NOT_SIGNALED == bindings::EventLayout_kNotSignaled);
 
 /// Standard event with no auto-unsignal behavior.
 const FLAGS_NONE: u32 = 0;
 /// Event flag that unsignals automatically after releasing one waiting thread.
 const FLAGS_AUTOUNSIGNAL: u32 = 1;
-static_assert!(FLAGS_NONE == bindings::EventLayout_kFlagsNone);
-static_assert!(FLAGS_AUTOUNSIGNAL == bindings::EventLayout_kFlagsAutounsignal);
 
 /// A synchronization event that allows threads to wait and signal.
 ///
 /// An `Event` can be signaled, waking all waiting threads, and remains signaled
 /// until explicitly reset via [`Event::unsignal`].
-///
-/// Same layout as the C++ `Event` (asserted against `EventLayout` below); C++ constructs and
-/// destroys instances too, so both sides initialize the same bytes identically.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct Event {
-    // Safety invariant: `MAGIC` while live, 0 after drop. Wrapped in `UnsafeCell` so tearing down
-    // via `&self` does not conflict with concurrent shared borrows and `Event` has no `Freeze`
-    // bytes.
+    // Safety invariant: `MAGIC` while live, 0 after drop. Wrapped in `UnsafeCell` so `Event` has no
+    // `Freeze` bytes.
     magic: UnsafeCell<u32>,
     // A `zx_status_t`; `NOT_SIGNALED` while unsignaled. Relaxed loads/stores: the unsignaled ->
     // signaled transition happens only under `wait.lock()`.
@@ -93,21 +81,12 @@ pub struct Event {
     wait: WaitQueue,
 }
 
-// Compile-time layout assertions against the C++ Event type via bindgen of
-// <kernel/event_layout.h>.
-static_assert!(size_of::<Event>() == bindings::EventLayout_kSize);
-static_assert!(align_of::<Event>() == bindings::EventLayout_kAlign);
-static_assert!(offset_of!(Event, magic) == bindings::EventLayout_kMagicOffset);
-static_assert!(offset_of!(Event, result) == bindings::EventLayout_kResultOffset);
-static_assert!(offset_of!(Event, flags) == bindings::EventLayout_kFlagsOffset);
-static_assert!(offset_of!(Event, wait) == bindings::EventLayout_kWaitOffset);
-
 // SAFETY: `Event` has no thread-local ownership invariants and is `!Unpin`, so ownership of a
 // pinned `Event` can be transferred across threads.
 unsafe impl Send for Event {}
-// SAFETY: All interior mutations through shared references are either on the `result` atomic,
-// synchronized by the embedded `WaitQueue`'s `ChainLock`, or (for `magic` and `flags`) confined to
-// `destroy_fields` during teardown, when no other reference to the `Event` exists.
+// SAFETY: The only interior mutations through shared references are on the `result` atomic,
+// synchronized by the embedded `WaitQueue`'s `ChainLock`. `magic` and `flags` are written only at
+// init and through exclusive access in `PinnedDrop::drop`.
 unsafe impl Sync for Event {}
 
 #[pinned_drop]
@@ -117,66 +96,15 @@ impl PinnedDrop for Event {
     /// Event's resources are freed and it may no longer be used.
     /// Will panic if there are any threads still waiting (the embedded `WaitQueue`'s drop checks).
     fn drop(self: core::pin::Pin<&mut Self>) {
-        // SAFETY: `self` is being dropped once, so no other thread can concurrently read or write
-        // `magic` or `flags`.
-        unsafe { self.as_ref().get_ref().destroy_fields() };
+        let this = self.project();
+        debug_assert!(*this.magic.get_mut() == MAGIC);
+        *this.magic.get_mut() = 0;
+        *this.flags.get_mut() = FLAGS_NONE;
+        *this.result.get_mut() = NOT_SIGNALED;
     }
 }
 
 impl Event {
-    /// The `Event`-specific half of `~Event`; the embedded `WaitQueue` is destroyed separately by
-    /// whichever language owns the instance.
-    ///
-    /// # Safety
-    ///
-    /// Must be called at most once when the `Event` is being destroyed and no other thread can
-    /// concurrently read or write `magic` or `flags`.
-    unsafe fn destroy_fields(&self) {
-        // SAFETY: The caller guarantees exclusive teardown access to `magic` and `flags`.
-        debug_assert!(unsafe { *self.magic.get() } == MAGIC);
-
-        // SAFETY: The caller guarantees exclusive teardown access to `magic` and `flags`.
-        unsafe {
-            *self.magic.get() = 0;
-            self.result.store(NOT_SIGNALED, Ordering::Relaxed);
-            *self.flags.get() = FLAGS_NONE;
-        }
-    }
-
-    /// Domain-specific conversion: returns raw pointer for `Event`.
-    pub fn as_raw(&self) -> *mut bindings::Event {
-        core::ptr::from_ref(self).cast_mut().cast()
-    }
-
-    /// Domain-specific conversion: constructs a `&Event` from a raw bindings pointer.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must be a valid, non-null, properly aligned pointer to a live, initialized `Event`
-    /// that remains valid for the duration of `'a`, and no mutable references to it may exist for
-    /// the duration of `'a`.
-    pub unsafe fn from_raw_ref<'a>(ptr: *const bindings::Event) -> &'a Self {
-        let ptr: *const Self = ptr.cast();
-        // SAFETY: `bindings::Event` is layout-compatible with `Event`, and the caller guarantees
-        // `ptr` is valid, aligned, and unaliased by mutable references for `'a`.
-        unsafe { ptr.as_ref_unchecked() }
-    }
-
-    /// Returns a raw `Event` pointer from an underlying bindings pointer.
-    ///
-    /// Provides additional type safety when used instead of a `.cast()`.
-    pub fn ptr_from_raw(raw: *mut bindings::Event) -> *mut Event {
-        raw.cast()
-    }
-
-    /// Returns a pointer to the underlying `Event` structure.
-    ///
-    /// This method is helpful when you don't have a reference to the `Event`. If you do, then
-    /// use `Event::as_raw` instead.
-    pub fn cast_raw(ptr: *mut Event) -> *mut bindings::Event {
-        ptr.cast()
-    }
-
     /// In-place pinned initializer with the given `flags`.
     fn init_with_flags(initial: bool, flags: u32) -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self {
@@ -222,25 +150,25 @@ impl Event {
     /// thread is killed or suspended, or any custom error status passed to
     /// [`Event::signal_result`] or [`Event::signal_etc`].
     pub fn wait(&self, deadline: &Deadline) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `Event`, kept alive at least until `wait` returns;
-        // `wait_worker` asserts no transaction is active and (in debug) that blocking is allowed.
-        unsafe { Self::wait_worker(self, deadline, Interruptible::Yes, 0) }
+        // SAFETY: `wait_worker` asserts no transaction is active and (in debug) that blocking is
+        // allowed.
+        unsafe { self.wait_worker(deadline, Interruptible::Yes, 0) }
     }
 
     /// Same as [`Event::wait`] but gives a mask of signals to ignore. The `signal_mask` only
     /// applies to existing signals, not future ones that might be signaled while waiting. The
     /// caller must be interruptible.
     pub fn wait_mask(&self, deadline: &Deadline, signal_mask: u32) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `Event`, kept alive at least until `wait_mask` returns;
-        // `wait_worker` asserts no transaction is active and (in debug) that blocking is allowed.
-        unsafe { Self::wait_worker(self, deadline, Interruptible::Yes, signal_mask) }
+        // SAFETY: `wait_worker` asserts no transaction is active and (in debug) that blocking is
+        // allowed.
+        unsafe { self.wait_worker(deadline, Interruptible::Yes, signal_mask) }
     }
 
     /// Waits for the event indefinitely without interruption.
     pub fn wait_infinite(&self) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `Event`, kept alive at least until `wait_infinite` returns;
-        // `wait_worker` asserts no transaction is active and (in debug) that blocking is allowed.
-        unsafe { Self::wait_worker(self, &const { Deadline::infinite() }, Interruptible::No, 0) }
+        // SAFETY: `wait_worker` asserts no transaction is active and (in debug) that blocking is
+        // allowed.
+        unsafe { self.wait_worker(&const { Deadline::infinite() }, Interruptible::No, 0) }
     }
 
     /// Wait until a InstantMono deadline.
@@ -251,31 +179,27 @@ impl Event {
         deadline: InstantMono,
         interruptible: Interruptible,
     ) -> Result<(), Status> {
-        // SAFETY: `self` is a valid `Event`, kept alive at least until `wait_deadline` returns;
-        // `wait_worker` asserts no transaction is active and (in debug) that blocking is allowed.
-        unsafe { Self::wait_worker(self, &Deadline::no_slack(deadline.into()), interruptible, 0) }
+        // SAFETY: `wait_worker` asserts no transaction is active and (in debug) that blocking is
+        // allowed.
+        unsafe { self.wait_worker(&Deadline::no_slack(deadline.into()), interruptible, 0) }
     }
 
     /// Internal wait implementation shared by all `wait*` entry points.
     ///
     /// # Safety
-    /// - `this` must point to a valid, initialized `Event` that remains alive at least until the
-    ///   thread either observes the event signaled or is inserted into `wait` and
-    ///   `block_etc_preamble` releases the queue lock.
     /// - If `deadline` is not infinite it must use the monotonic timeline.
     /// - The caller must be in a blockable thread context after threading initialization
     ///   (`!blocking_disallowed()`).
     /// - No `ChainLockTransaction` may be active on the current CPU
     ///   (`TA_EXCL(chainlock_transaction_token)`).
     unsafe fn wait_worker(
-        this: *const Self,
+        &self,
         deadline: &Deadline,
         interruptible: Interruptible,
         signal_mask: u32,
     ) -> Result<(), Status> {
-        // SAFETY: `this` points to a valid, initialized `Event` (caller's contract); `magic` is
-        // immutable while the `Event` is live.
-        debug_assert!(unsafe { *(*this).magic.get() } == MAGIC);
+        // SAFETY: `magic` is immutable while the `Event` is live.
+        debug_assert!(unsafe { *self.magic.get() } == MAGIC);
         debug_assert!(!blocking_disallowed());
         assert_no_transaction_active();
 
@@ -287,8 +211,7 @@ impl Event {
         let do_transaction =
             |token: &ChainLockTransactionToken| -> TransactionResult<Result<(), Status>> {
                 let (preamble_res, mut t_guard) = {
-                    // SAFETY: The caller guarantees `this` points to a valid `Event`.
-                    let event: &Self = unsafe { &*this };
+                    let event: &Self = self;
                     let wq_guard = OwnerGuard::new(&event.wait, token);
 
                     let result = event.result.load(Ordering::Relaxed);
@@ -321,9 +244,9 @@ impl Event {
                         // (`blocking_disallowed()` is false, so we are in blockable thread
                         // context); the transaction is finalized with the queue's and the
                         // thread's locks as the only chain locks held; `deadline` is the caller's
-                        // (`wait`/`wait_mask`/FFI) or built from an `InstantMono`
+                        // (`wait`/`wait_mask`) or built from an `InstantMono`
                         // (`wait_deadline`/`wait_infinite`), and `block_etc_preamble`'s timeline
-                        // requirement is the caller's; `event.wait` is kept alive by `this` until
+                        // requirement is the caller's; `event.wait` is kept alive by `&self` until
                         // `block_etc_preamble` releases the queue lock (nothing reads `event`
                         // after this block).
                         let res = unsafe {
@@ -627,8 +550,6 @@ impl Event {
 
 /// An autounsignal event where signaling releases at most one waiting thread before
 /// atomically resetting to unsignaled.
-///
-/// Same layout as the C++ `AutounsignalEvent`, which adds nothing to `Event`.
 #[pin_data]
 #[repr(transparent)]
 pub struct AutounsignalEvent {
@@ -636,45 +557,7 @@ pub struct AutounsignalEvent {
     event: Event,
 }
 
-static_assert!(size_of::<AutounsignalEvent>() == bindings::EventLayout_kAutounsignalSize);
-static_assert!(align_of::<AutounsignalEvent>() == bindings::EventLayout_kAutounsignalAlign);
-
 impl AutounsignalEvent {
-    /// Domain-specific conversion: returns raw pointer for `AutounsignalEvent`.
-    pub fn as_raw(&self) -> *mut bindings::AutounsignalEvent {
-        core::ptr::from_ref(self).cast_mut().cast()
-    }
-
-    /// Domain-specific conversion: constructs a `&AutounsignalEvent` from a raw bindings pointer.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` must be a valid, non-null, properly aligned pointer to a live, initialized
-    /// `AutounsignalEvent` that remains valid for the duration of `'a`, and no mutable references
-    /// to it may exist for the duration of `'a`.
-    pub unsafe fn from_raw_ref<'a>(ptr: *const bindings::AutounsignalEvent) -> &'a Self {
-        let ptr: *const Self = ptr.cast();
-        // SAFETY: `bindings::AutounsignalEvent` is layout-compatible with `AutounsignalEvent`, and
-        // the caller guarantees `ptr` is valid, aligned, and unaliased by mutable references for
-        // `'a`.
-        unsafe { ptr.as_ref_unchecked() }
-    }
-
-    /// Returns a raw `AutounsignalEvent` pointer from an underlying bindings pointer.
-    ///
-    /// Provides additional type safety when used instead of a `.cast()`.
-    pub fn ptr_from_raw(raw: *mut bindings::AutounsignalEvent) -> *mut AutounsignalEvent {
-        raw.cast()
-    }
-
-    /// Returns a pointer to the underlying `AutounsignalEvent` structure.
-    ///
-    /// This method is helpful when you don't have a reference to the `AutounsignalEvent`. If you
-    /// do, then use `AutounsignalEvent::as_raw` instead.
-    pub fn cast_raw(ptr: *mut AutounsignalEvent) -> *mut bindings::AutounsignalEvent {
-        ptr.cast()
-    }
-
     /// Creates an in-place initializer for `AutounsignalEvent`.
     pub fn init(initial: bool) -> impl PinInit<Self, core::convert::Infallible> {
         pin_init!(Self { event <- Event::init_autounsignal(initial) })
@@ -702,63 +585,6 @@ impl Deref for AutounsignalEvent {
     fn deref(&self) -> &Self::Target {
         &self.event
     }
-}
-
-// Rust implementations of the C++ `Event` methods; the C++ methods of the same name are thin
-// forwarders to these.
-
-/// FFI entry point for `Event::WaitWorker`.
-///
-/// # Safety
-/// `event` must point to a valid, initialized `Event` that stays live through the wait preamble
-/// (see [`Event::wait_worker`]); if `deadline` is not infinite it must use the monotonic timeline;
-/// no `ChainLockTransaction` may be active on this CPU; and the caller must be in blockable thread
-/// context.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_event_wait_worker(
-    event: *const Event,
-    deadline: &Deadline,
-    interruptible: Interruptible,
-) -> zx_status_t {
-    // SAFETY: The caller guarantees `event` points to a valid `Event`, `deadline` is on the
-    // monotonic timeline (if finite), and we are in blockable thread context with no active
-    // `ChainLockTransaction`.
-    Status::result_into_raw(unsafe { Event::wait_worker(event, deadline, interruptible, 0) })
-}
-
-/// FFI entry point for `Event::Signal`.
-///
-/// # Safety
-/// `event` must point to a valid, initialized `Event` that stays live through the signal operation
-/// (see [`Event::signal_worker`]), and no `ChainLockTransaction` may be active on this CPU.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_event_signal(event: *const Event, wait_result: zx_status_t) {
-    // SAFETY: Forwarded from the caller; `event` is passed as `*const Event` so no `&Event`
-    // outlives `wait.lock()` inside `signal_worker`.
-    unsafe { Event::signal_worker(event, Status::ok(wait_result), None) };
-}
-
-/// FFI entry point for `Event::Unsignal`.
-///
-/// # Safety
-/// `event` must be a valid `Event`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_event_unsignal(event: *const Event) -> zx_status_t {
-    // SAFETY: The caller guarantees `event` is valid; only a shared reference is formed.
-    let event = unsafe { &*event };
-    Status::result_into_raw(event.unsignal())
-}
-
-/// The `Event`-specific half of C++ `~Event`; C++ destroys the embedded `WaitQueue` itself.
-///
-/// # Safety
-/// `event` must point to a live `Event` that C++ is destroying and that no other thread can
-/// concurrently read or write.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_event_destroy_fields(event: *mut Event) {
-    // SAFETY: The caller guarantees `event` is a live `Event` being destroyed with exclusive
-    // teardown access to `magic` and `flags`.
-    unsafe { (*event).destroy_fields() };
 }
 
 /// [`Event`] and [`AutounsignalEvent`] unit tests.
@@ -951,7 +777,6 @@ mod tests {
         // SAFETY: `magic` and `flags` are immutable while the `AutounsignalEvent` is live.
         expect_eq!(unsafe { *auto_event.flags.get() }, FLAGS_AUTOUNSIGNAL);
         expect_true!(core::ptr::eq(auto_event.as_event(), &**auto_event));
-        expect_true!(core::ptr::eq(auto_event.as_raw().cast::<Event>(), auto_event.as_event()));
     }
 
     /// Signal, unsignal, custom results, and waits that never block.

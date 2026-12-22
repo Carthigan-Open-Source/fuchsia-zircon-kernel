@@ -16,8 +16,6 @@
 #define PERCPU_SAVED_USER_SP_OFFSET 0x20
 #define PERCPU_IN_RESTRICTED_MODE 0x28
 #define PERCPU_GPF_RETURN_OFFSET 0x50
-#define PERCPU_CPU_NUM_OFFSET 0x58
-#define PERCPU_HIGH_LEVEL_PERCPU_OFFSET 0x68
 #define PERCPU_DEFAULT_TSS_OFFSET 0x70
 #define PERCPU_INTERRUPT_STACKS_NMI_OFFSET 0x20e0
 
@@ -25,30 +23,5 @@
 #define PERCPU_KERNEL_SP_OFFSET (PERCPU_DEFAULT_TSS_OFFSET + 4)
 
 #define INTERRUPT_STACK_SIZE (4096)
-
-#ifndef __ASSEMBLER__
-
-#include <stddef.h>
-#include <stdint.h>
-
-#include <arch/x86.h>
-#include <kernel/cpu.h>
-
-template <typename T, size_t Offset>
-[[gnu::always_inline]] inline T x86_read_percpu_field() {
-  static_assert((Offset & (alignof(T) - 1)) == 0, "Bad offset alignment");
-  if constexpr (sizeof(T) == sizeof(uint32_t)) {
-    return reinterpret_cast<T>(x86_read_gs_offset32(Offset));
-  } else {
-    static_assert(sizeof(T) == sizeof(uint64_t));
-    return reinterpret_cast<T>(x86_read_gs_offset64(Offset));
-  }
-}
-
-inline cpu_num_t arch_curr_cpu_num() {
-  return x86_read_percpu_field<cpu_num_t, PERCPU_CPU_NUM_OFFSET>();
-}
-
-#endif  // !__ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_X86_MP_H_

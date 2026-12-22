@@ -5,28 +5,30 @@
 // https://opensource.org/licenses/MIT
 
 use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
-pub use page_bindings as bindings;
 
 /// Defines the state of a VM page (`VmPage`).
+#[expect(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct VmPageState(pub bindings::vm_page_state);
+#[repr(u8)]
+pub enum VmPageState {
+    FREE = 0,
+    ALLOC = 1,
+    OBJECT = 2,
+    WIRED = 3,
+    HEAP = 4,
+    /// Allocated to serve arch-specific MMU purposes.
+    MMU = 5,
+    /// Allocated for platform-specific IOMMU structures.
+    IOMMU = 6,
+    IPC = 7,
+    CACHE = 8,
+    SLAB = 9,
+    ZRAM = 10,
+    FREE_LOANED = 11,
+}
 
 impl VmPageState {
-    pub const FREE: Self = Self(bindings::vm_page_state::FREE);
-    pub const ALLOC: Self = Self(bindings::vm_page_state::ALLOC);
-    pub const OBJECT: Self = Self(bindings::vm_page_state::OBJECT);
-    pub const WIRED: Self = Self(bindings::vm_page_state::WIRED);
-    pub const HEAP: Self = Self(bindings::vm_page_state::HEAP);
-    pub const MMU: Self = Self(bindings::vm_page_state::MMU);
-    pub const IOMMU: Self = Self(bindings::vm_page_state::IOMMU);
-    pub const IPC: Self = Self(bindings::vm_page_state::IPC);
-    pub const CACHE: Self = Self(bindings::vm_page_state::CACHE);
-    pub const SLAB: Self = Self(bindings::vm_page_state::SLAB);
-    pub const ZRAM: Self = Self(bindings::vm_page_state::ZRAM);
-    pub const FREE_LOANED: Self = Self(bindings::vm_page_state::FREE_LOANED);
-
-    pub const COUNT: usize = bindings::vm_page_state::COUNT_ as usize;
+    pub const COUNT: usize = Self::FREE_LOANED as usize + 1;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::FREE,
@@ -43,15 +45,28 @@ impl VmPageState {
         Self::FREE_LOANED,
     ];
 
+    /// Converts a raw `u8` discriminant into a [`VmPageState`] without bounds checking.
+    ///
+    /// # Safety
+    ///
+    /// `raw` must be a valid [`VmPageState`] discriminant (`< Self::COUNT as u8`).
+    #[inline]
+    pub(super) const unsafe fn from_raw_unchecked(raw: u8) -> Self {
+        debug_assert!((raw as usize) < Self::COUNT);
+        // SAFETY: `VmPageState` is `#[repr(u8)]` with contiguous discriminants `0..Self::COUNT`,
+        // and the caller guarantees `raw` is in range.
+        unsafe { core::mem::transmute::<u8, Self>(raw) }
+    }
+
     /// Returns the index of `self` as a `usize`.
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        self as usize
     }
 
     #[inline]
     pub const fn as_raw(self) -> u8 {
-        self.0 as u8
+        self as u8
     }
 }
 
@@ -65,20 +80,19 @@ pub struct VmPageCounts {
 /// Returns a string description of `state`.
 #[inline]
 pub const fn page_state_to_string(state: VmPageState) -> &'static str {
-    match state.0 {
-        bindings::vm_page_state::FREE => "free",
-        bindings::vm_page_state::ALLOC => "alloc",
-        bindings::vm_page_state::OBJECT => "object",
-        bindings::vm_page_state::WIRED => "wired",
-        bindings::vm_page_state::HEAP => "heap",
-        bindings::vm_page_state::MMU => "mmu",
-        bindings::vm_page_state::IOMMU => "iommu",
-        bindings::vm_page_state::IPC => "ipc",
-        bindings::vm_page_state::CACHE => "cache",
-        bindings::vm_page_state::SLAB => "slab",
-        bindings::vm_page_state::ZRAM => "zram",
-        bindings::vm_page_state::FREE_LOANED => "free_loaned",
-        _ => "unknown",
+    match state {
+        VmPageState::FREE => "free",
+        VmPageState::ALLOC => "alloc",
+        VmPageState::OBJECT => "object",
+        VmPageState::WIRED => "wired",
+        VmPageState::HEAP => "heap",
+        VmPageState::MMU => "mmu",
+        VmPageState::IOMMU => "iommu",
+        VmPageState::IPC => "ipc",
+        VmPageState::CACHE => "cache",
+        VmPageState::SLAB => "slab",
+        VmPageState::ZRAM => "zram",
+        VmPageState::FREE_LOANED => "free_loaned",
     }
 }
 

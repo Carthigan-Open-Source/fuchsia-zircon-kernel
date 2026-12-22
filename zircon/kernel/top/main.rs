@@ -79,8 +79,9 @@ unsafe extern "C" {
 ///
 /// `handoff` must be a valid non-null pointer to the `Handoff` passed by physboot, and this
 /// function must be called once on the boot CPU at kernel entry with interrupts disabled.
-// SAFETY: Exported symbol matches `extern "C" void lk_main(PhysHandoff*) __NO_RETURN` in
-// `<lk/main.h>` and has no other definition.
+// SAFETY: Exported symbol matches `PhysbootHandoff(PhysHandoff*)` in
+// `<phys/handoff/zircon-abi-spec.h>` (aliased via `--defsym=PhysbootHandoff=lk_main` on
+// arm64/riscv64 and called from `arch/x86/start.S` on x64) and has no other definition.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lk_main(handoff: *mut Handoff) -> ! {
     let handoff_time = EarlyTicks::get();
@@ -383,10 +384,7 @@ extern "C" fn bootstrap2(_arg: *mut c_void) -> i32 {
 ///
 /// Must be called at most once per start of a secondary CPU, on its initial bootstrap stack with
 /// interrupts disabled, after `lk_init_secondary_cpus` has completed on the boot CPU.
-// SAFETY: Exported symbol matches `extern "C" void lk_secondary_cpu_entry()` in `<lk/main.h>` and
-// has no other definition.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lk_secondary_cpu_entry() {
+pub unsafe fn lk_secondary_cpu_entry() {
     let cpu = crate::arch_rs::curr_cpu_num();
     debug_assert!(cpu != 0);
 

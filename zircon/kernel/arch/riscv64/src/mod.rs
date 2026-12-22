@@ -25,6 +25,7 @@ pub mod user_copy;
 pub mod vector;
 pub mod vm;
 
+use super::{GeneralRegsSource, UserEntryState};
 use riscv64_aspace_bindings as aspace_bindings;
 
 /// Virtual address where the kernel address space begins.

@@ -1014,11 +1014,6 @@ impl PortDispatcher {
 
 impl crate::object::DispatcherImpl for PortDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -1063,7 +1058,7 @@ impl PortDispatcher {
     }
 
     // Not inlined: acquiring the port lock and tearing down packets/observers would otherwise
-    // inline into `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // inline into `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();

@@ -7,11 +7,29 @@
 #ifndef ZIRCON_KERNEL_PHYS_RUNTIME_ARM64_PSCI_H_
 #define ZIRCON_KERNEL_PHYS_RUNTIME_ARM64_PSCI_H_
 
+#include <lib/arch/arm64/smccc.h>
 #include <lib/zbi-format/driver-config.h>
+#include <stdint.h>
 
-void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg);
+// Zero means disabled so .bss initialization leaves reset disabled from the
+// very first instruction.
+enum class ArmPsciResetMode : uint8_t {
+  kDisabled = 0,
+  kSmc,
+  kHvc,
+};
 
-// This is defined in assembly.
+struct ArmPsciResetState {
+  uint64_t regs[arch::kArmPsciRegisters] = {};
+  ArmPsciResetMode mode = ArmPsciResetMode::kDisabled;
+};
+
+struct ArchInitInfo;
+
+ArchInitInfo ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg);
+
+// Defined in assembly (psci.S).  Reads only gArmPsciReset and does not touch
+// the stack.  Traps with `brk #0` if reset has not been published yet.
 extern "C" [[noreturn]] void ArmPsciReset();
 
 #endif  // ZIRCON_KERNEL_PHYS_RUNTIME_ARM64_PSCI_H_

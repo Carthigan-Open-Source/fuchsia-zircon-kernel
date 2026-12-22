@@ -254,6 +254,7 @@ impl<W: VmarMapsInfoWriter> VmEnumerator for AspaceEnumerator<'_, W> {
         Status::NEXT
     }
 
+    #[inline(never)]
     fn on_vm_address_region(
         &mut self,
         vmar: &VmAddressRegion,
@@ -290,6 +291,9 @@ impl<W: VmarMapsInfoWriter> VmEnumerator for AspaceEnumerator<'_, W> {
 /// Walks `target_aspace` and writes entries that describe it into `maps`, up to `max` entries.
 /// Returns `(actual, available)`, the number of entries written and the number of entries that
 /// could have been written.
+// Kept out of line so LTO does not duplicate or hoist the stack-allocated `zx_info_maps_t`
+// across sequential address-space walks in `ProcessDispatcher::get_aspace_maps`.
+#[inline(never)]
 pub fn get_vm_aspace_maps(
     target_aspace: &VmAspace,
     maps: &mut impl VmarMapsInfoWriter,
@@ -324,6 +328,8 @@ pub fn get_vm_aspace_maps(
 /// Walks `target_vmar` and writes entries that describe it into `maps`, up to `max` entries.
 /// Returns `(actual, available)`, the number of entries written and the number of entries that
 /// could have been written.
+// Kept out of line so LTO does not inline this walk into `sys_object_get_info`'s prologue.
+#[inline(never)]
 pub fn get_vmar_maps(
     target_vmar: &VmAddressRegion,
     maps: &mut impl VmarMapsInfoWriter,
@@ -387,6 +393,9 @@ impl<W: VmoInfoWriter> VmEnumerator for AspaceVmoEnumerator<'_, W> {
 /// Walks `target_aspace` and writes entries that describe its mapped VMOs into `vmos`, up to `max`
 /// entries. Returns `(actual, available)`, the number of entries written and the number of entries
 /// that could have been written.
+// Kept out of line so LTO does not hoist its frame alongside `get_process_vmos` or duplicate
+// sequential walks in `ProcessDispatcher::get_vmos`.
+#[inline(never)]
 pub fn get_vm_aspace_vmos(
     target_aspace: &VmAspace,
     vmos: &mut impl VmoInfoWriter,
@@ -409,6 +418,9 @@ pub fn get_vm_aspace_vmos(
 /// For every VMO in `process`'s handle table, writes an entry into `vmos`, up to `max` entries.
 /// Returns `(actual, available)`, the number of entries written and the number of entries that
 /// could have been written.
+// Kept out of line so LTO does not hoist handle-table enumeration state into
+// `ProcessDispatcher::get_vmos`'s prologue across the subsequent `get_vm_aspace_vmos` walk.
+#[inline(never)]
 pub fn get_process_vmos(
     process: &ProcessDispatcher,
     vmos: &mut impl VmoInfoWriter,

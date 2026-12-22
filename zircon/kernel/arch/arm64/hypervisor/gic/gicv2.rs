@@ -15,7 +15,7 @@ use super::IchState;
 use crate::arm_gicv2::{GICH_REG_SIZE, gich_address, gicv_address};
 use crate::gic_common::{ArmGicHwInterfaceOps, InterruptState, arm_gic_hw_interface_register};
 use crate::kernel::bits::bits_shift;
-use crate::kernel::types::PAddr;
+use crate::kernel::types::{PAddr, VAddr};
 use crate::vm::vm::vaddr_to_paddr;
 
 const NUM_LRS: usize = 64;
@@ -213,7 +213,7 @@ impl ArmGicHwInterfaceOps for Gicv2HwInterface {
         if gich_address().is_none() {
             return Err(Status::NOT_SUPPORTED);
         }
-        Ok(vaddr_to_paddr(gicv_addr.as_ptr()))
+        Ok(vaddr_to_paddr(VAddr(gicv_addr.addr().get())))
     }
 
     unsafe fn read_gich_state(&self, state: &mut IchState) {

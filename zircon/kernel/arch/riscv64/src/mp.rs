@@ -10,10 +10,10 @@ use crate::kernel::mp::{MpIpi, MpIpiTarget, MpUnplugEvent, SMP_MAX_CPUS};
 use crate::kernel::thread::{Thread, current_get, secondary_cpu_init_early};
 use crate::kernel::types::{PAddr, cpu_mask_t, cpu_num_t};
 use crate::pdev_power::power_cpu_on;
+use crate::top::handoff::kernel_physical_address_of;
 use crate::top::init::lk_init_level;
 use crate::top::main::lk_secondary_cpu_entry;
 use crate::vm::kstack::KernelStack;
-use crate::vm::vm::kernel_physical_address_of;
 use crate::vm::vm_aspace::VmAspace;
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
@@ -42,7 +42,7 @@ static RISCV64_NUM_CPUS: AtomicU32 = AtomicU32::new(1);
 /// Per-CPU structure, pointed to by the fixed register `s11` while in kernel mode.
 ///
 /// Aligned on the maximum architectural cache line (64 bytes) to avoid cache line sharing between
-/// CPUs. Offsets shared with assembly and C++ live in `<arch/riscv64/mp.h>`.
+/// CPUs.
 #[repr(C, align(64))]
 pub(super) struct Riscv64Percpu {
     /// CPU number.
@@ -72,17 +72,6 @@ pub(super) struct Riscv64Percpu {
 
 zr::static_assert!(core::mem::size_of::<Riscv64Percpu>() == 2 * super::MAX_CACHE_LINE);
 zr::static_assert!(core::mem::align_of::<Riscv64Percpu>() == super::MAX_CACHE_LINE);
-zr::static_assert!(
-    offset_of!(Riscv64Percpu, cpu_num) == riscv64_asm_bindings::PERCPU_CPU_NUM_OFFSET as usize
-);
-zr::static_assert!(
-    offset_of!(Riscv64Percpu, high_level_percpu)
-        == riscv64_asm_bindings::PERCPU_HIGH_LEVEL_PERCPU_OFFSET as usize
-);
-zr::static_assert!(
-    offset_of!(Riscv64Percpu, in_restricted_mode)
-        == riscv64_asm_bindings::PERCPU_IN_RESTRICTED_MODE as usize
-);
 zr::static_assert!(offset_of!(Riscv64Percpu, ipi_data) == super::MAX_CACHE_LINE);
 
 const CPU_NUM_OFFSET: usize = core::mem::offset_of!(Riscv64Percpu, cpu_num);
@@ -144,9 +133,8 @@ pub(super) fn riscv64_read_percpu_ptr() -> *mut Riscv64Percpu {
 // the compiler could copy s11 into another register and access it after a
 // reschedule.
 //
-// In Rust, none of the `asm!` blocks below is `pure`, `nomem` or `readonly`, which is what
-// `__asm__ volatile` gives the C++ accessors, and each accesses the field relative to `s11`
-// itself rather than through a copy of the pointer.
+// In Rust, none of the `asm!` blocks below is `pure`, `nomem` or `readonly`, and each accesses
+// the field relative to `s11` itself rather than through a copy of the pointer.
 
 /// Reads a 32-bit field directly from the `s11` per-CPU pointer register.
 ///
@@ -178,8 +166,8 @@ unsafe fn read_percpu_u32<const OFFSET: usize>() -> u32 {
 ///
 /// # Safety
 ///
-/// As for [`read_percpu_u32`]. Also, `val` must be valid for the field: C++ and assembly read
-/// these fields and rely on what they hold.
+/// As for [`read_percpu_u32`]. Also, `val` must be valid for the field: other kernel code reads
+/// these fields and relies on what they hold.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
@@ -786,7 +774,7 @@ impl PhysicalBootstrap {
         // address of `ArchThread::sp` (the thread pointer location) without reading it, and
         // exposes the allocation's provenance for `current_get()` on the secondary hart.
         let tp = unsafe {
-            let arch = super::thread::thread_arch(thread_ptr.cast());
+            let arch = super::thread::thread_arch(thread_ptr);
             (&raw const (*arch).sp).expose_provenance() as u64
         };
         #[cfg(sanitize = "shadow-call-stack")]
@@ -817,9 +805,8 @@ impl PhysicalBootstrap {
     fn sbi_entry_paddr() -> PAddr {
         // Translate the kernel code address to a physical address.
         // This part really could be done once and cached.
-        // SAFETY: `sbi_entry` is code in the kernel load image inside
-        // `[__executable_start, __data_end)`.
-        unsafe { kernel_physical_address_of((Self::sbi_entry as *const ()).addr()) }
+        // `sbi_entry` is code in the kernel load image inside `[__executable_start, __data_end)`.
+        kernel_physical_address_of((Self::sbi_entry as *const ()).addr())
     }
 
     /// Assembly entry point whose physical address is where a secondary CPU starts from SBI.

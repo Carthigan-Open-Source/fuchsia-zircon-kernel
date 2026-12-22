@@ -305,8 +305,8 @@ class Resource {
   Resource() = default;
   ~Resource() = default;
 
-  Lock<Mutex>* lock() const TA_RET_CAP(lock_) { return &lock_; }
-  Lock<Mutex>& lock_ref() const TA_RET_CAP(lock_) { return lock_; }
+  lockdep::Lock<Mutex>* lock() const TA_RET_CAP(lock_) { return &lock_; }
+  lockdep::Lock<Mutex>& lock_ref() const TA_RET_CAP(lock_) { return lock_; }
 
   struct State {
     State() = default;
@@ -328,14 +328,16 @@ class Object {
   explicit Object(Resource* resource) : resource_{resource} { AddStateToResource(); }
   ~Object() { RemoveStateFromResource(); }
 
-  Lock<Mutex>* lock() const TA_RET_CAP(resource_->lock()) { return resource_->lock(); }
-  Lock<Mutex>& lock_ref() const TA_RET_CAP(resource_->lock()) { return resource_->lock_ref(); }
+  lockdep::Lock<Mutex>* lock() const TA_RET_CAP(resource_->lock()) { return resource_->lock(); }
+  lockdep::Lock<Mutex>& lock_ref() const TA_RET_CAP(resource_->lock()) {
+    return resource_->lock_ref();
+  }
 
   void HazardousMerge(Object* other) {
     ZX_DEBUG_ASSERT(resource_ == other->resource_);
     {
-      Guard<Mutex> guard{lock()};
-      AssertHeld(other->lock_ref());
+      lockdep::Guard<Mutex> guard{lock()};
+      lockdep::AssertHeld(other->lock_ref());
       MergeLocked(other);
     }
     // Static analysis cannot tell this is dangerous, since lock assertions don't respect scopes
@@ -346,7 +348,7 @@ class Object {
   void SafeMerge(Object* other) {
     ZX_DEBUG_ASSERT(resource_ == other->resource_);
     {
-      Guard<Mutex> guard{AliasedLock, lock(), other->lock()};
+      lockdep::Guard<Mutex> guard{lockdep::AliasedLock, lock(), other->lock()};
       MergeLocked(other);
     }
 #if TEST_WILL_NOT_COMPILE || 0
@@ -355,18 +357,18 @@ class Object {
   }
 
   void Operation() TA_EXCL(lock()) {
-    Guard<Mutex> guard{lock()};
+    lockdep::Guard<Mutex> guard{lock()};
     state_.Operation();
   }
   void OperationLocked() TA_REQ(lock()) { state_.Operation(); }
 
  private:
   void AddStateToResource() {
-    Guard<Mutex> guard{lock()};
+    lockdep::Guard<Mutex> guard{lock()};
     resource_->Add(&state_);
   }
   void RemoveStateFromResource() {
-    Guard<Mutex> guard{lock()};
+    lockdep::Guard<Mutex> guard{lock()};
     resource_->Remove(&state_);
   }
   void MergeLocked(Object* other) TA_REQ(lock()) TA_REQ(other->lock()) {
@@ -382,6 +384,7 @@ class Object {
 static bool lock_dep_dynamic_analysis_tests() {
   BEGIN_TEST;
 
+  using lockdep::AliasedLock;
   using lockdep::AssertNoLocksHeld;
   using lockdep::AssertOrderedLock;
   using lockdep::Guard;

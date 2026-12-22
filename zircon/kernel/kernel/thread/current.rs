@@ -282,7 +282,7 @@ impl Drop for ScopedThreadExceptionContext {
 ///
 /// * `current_get()` must point to a valid, initialized running user [`Thread`]
 ///   (`!user_thread().is_null()`).
-/// * `context` must be a valid, initialized `arch_exception_context_t` for the current thread.
+/// * `context` must be a valid, initialized `ArchExceptionContext` for the current thread.
 /// * If `context.frame` is non-null, it must point to a valid, initialized, writable `iframe_t`
 ///   that outlives this call with no conflicting Rust references while installed.
 /// * Neither the current thread's lock nor an active `ChainLockTransaction` may be held on the
@@ -603,7 +603,7 @@ unsafe fn current_fault(
     // SAFETY: `t` is the running current thread on this CPU, and only the current thread mutates
     // its own `restricted_state` and `in_restricted` flag.
     let containing_aspace: &VmAspace = if user_thread.is_null() || unsafe { in_restricted(t) } {
-        let aspace = t_ref.aspace.load(Ordering::Relaxed).cast::<VmAspace>().cast_const();
+        let aspace = t_ref.aspace.load(Ordering::Relaxed).cast_const();
         debug_assert!(!aspace.is_null(), "fault on pure kernel thread with no aspace");
         // SAFETY: By caller's `# Safety` contract (and rules #1 and #3 on
         // `Thread::get_aspace_ref`), `aspace` is non-null and kept alive by the thread's process
@@ -864,7 +864,7 @@ pub unsafe fn current_restricted_state() -> *mut RestrictedState {
     debug_assert!(!t.is_null());
     // SAFETY: Caller guarantees `t` is the running current thread on this CPU, and
     // `restricted_state` is only mutated by the current thread itself.
-    unsafe { (*(*t).restricted_state.get()).cast::<RestrictedState>() }
+    unsafe { *(*t).restricted_state.get() }
 }
 
 /// Returns the currently active address space, which is the address space currently hosting page
@@ -994,8 +994,8 @@ pub(super) unsafe fn switch_aspace_raw(
     // SAFETY: Caller guarantees `thread` is the live current `Thread`; raw field projection avoids
     // forming `&Thread`.
     unsafe {
-        let old = (*thread).aspace.load(Ordering::Relaxed).cast::<VmAspace>();
-        (*thread).aspace.store(aspace.cast::<c_void>(), Ordering::Release);
+        let old = (*thread).aspace.load(Ordering::Relaxed);
+        (*thread).aspace.store(aspace, Ordering::Release);
         old
     }
 }
@@ -1015,10 +1015,7 @@ pub unsafe fn current_set_restricted_state(raw_rs: *mut RestrictedState) {
     // SAFETY: Caller guarantees `t` is the running current thread on this CPU, and
     // `restricted_state` is only mutated by the current thread itself. Replacing the pointer before
     // dropping `old` matches `ktl::unique_ptr::reset`.
-    let old = unsafe {
-        core::ptr::replace((*t).restricted_state.get(), raw_rs.cast::<c_void>())
-            .cast::<RestrictedState>()
-    };
+    let old = unsafe { core::ptr::replace((*t).restricted_state.get(), raw_rs) };
     if !old.is_null() {
         // SAFETY: `old` was previously installed via `current_set_restricted_state` from a
         // `Box<RestrictedState>` and is no longer referenced.

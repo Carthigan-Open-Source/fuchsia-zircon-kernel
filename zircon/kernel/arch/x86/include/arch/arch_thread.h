@@ -9,25 +9,14 @@
 #ifndef ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ARCH_THREAD_H_
 #define ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ARCH_THREAD_H_
 
-// Layout of `ArchThread`, validated at compile time in
-// `//zircon/kernel/arch/x86/src/thread.rs`.
+// Whether `ArchThread` and the context switch ABI carry an unsafe stack pointer, validated at
+// compile time in `//zircon/kernel/arch/x86/src/thread.rs`.
 // NOLINTBEGIN(modernize-macro-to-enum)
-#define ARCH_THREAD_SIZE 1152
-#define ARCH_THREAD_ALIGN 64
 #if __has_feature(safe_stack)
 #define ARCH_THREAD_HAS_UNSAFE_SP 1
 #else
 #define ARCH_THREAD_HAS_UNSAFE_SP 0
 #endif
 // NOLINTEND(modernize-macro-to-enum)
-
-#ifndef __ASSEMBLER__
-
-// Opaque storage for `ArchThread`, embedded in `Thread`.
-struct alignas(ARCH_THREAD_ALIGN) arch_thread {
-  unsigned char bytes[ARCH_THREAD_SIZE];
-};
-
-#endif  // !__ASSEMBLER__
 
 #endif  // ZIRCON_KERNEL_ARCH_X86_INCLUDE_ARCH_ARCH_THREAD_H_

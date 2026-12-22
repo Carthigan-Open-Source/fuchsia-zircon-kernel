@@ -66,7 +66,7 @@ pub type ChainLock = concurrent::ChainLock<ChainLockTransaction>;
 /// Concrete kernel `ChainLockGuard` type.
 pub type ChainLockGuard<'a> = concurrent::ChainLockGuard<'a, ChainLockTransaction>;
 
-// Layout parity with C++ `ChainLock` embedded in `Thread` and `WaitQueueBase` (`thread_ffi.cc`).
+// A `ChainLock` is a 16-byte pair of atomics (the lock token and the contention state).
 zr::static_assert!(size_of::<ChainLock>() == 16);
 zr::static_assert!(align_of::<ChainLock>() == 8);
 

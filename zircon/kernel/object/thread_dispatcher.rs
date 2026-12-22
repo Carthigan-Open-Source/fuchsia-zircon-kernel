@@ -311,11 +311,6 @@ impl ThreadDispatcher {
 
 impl crate::object::DispatcherImpl for ThreadDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -2104,8 +2099,8 @@ impl ThreadDispatcher {
 /// being operated on.
 pub type ThreadDispatcherLockClass = ThreadDispatcherStateLockClass;
 
-/// Optional RAII guard for a [`ThreadDispatcher`]'s critical mutex, mirroring C++
-/// `NullLockPolicy` / `Guard<CriticalMutex>::NullLock`.
+/// Optional RAII guard for a [`ThreadDispatcher`]'s critical mutex, which may hold no lock when
+/// constructed with `None`.
 pub struct NullableThreadDispatcherGuard<'a> {
     thread: Option<&'a ThreadDispatcher>,
     should_clear: bool,

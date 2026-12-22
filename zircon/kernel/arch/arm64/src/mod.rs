@@ -248,8 +248,7 @@ zr::static_assert!(
         == core::mem::offset_of!(Iframe, usp)
 );
 
-#[allow(unused_imports)]
-pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
+use super::{GeneralRegsSource, UserEntryState};
 
 /// Virtual address where the kernel address space begins.
 /// Below this is the user address space.

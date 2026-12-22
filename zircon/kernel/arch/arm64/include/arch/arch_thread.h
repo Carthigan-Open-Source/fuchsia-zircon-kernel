@@ -23,22 +23,4 @@
 #define FPSTATE_P_REGS_OFFSET 520
 #define FPSTATE_FFR_OFFSET 552
 
-// Layout of `ArchThread`, shared with C++ `Thread` and `arch_get_current_thread()`.
-// Validated at compile time in `//zircon/kernel/arch/arm64/src/thread.rs`.
-// NOLINTBEGIN(modernize-macro-to-enum)
-#define ARCH_THREAD_SIZE 1184
-#define ARCH_THREAD_ALIGN 16
-#define ARCH_THREAD_TP_OFFSET 16
-// NOLINTEND(modernize-macro-to-enum)
-
-#ifndef __ASSEMBLER__
-
-// Opaque storage for `Thread::arch_`; layout is owned by `ArchThread` in
-// `//zircon/kernel/arch/arm64/src/thread.rs`.
-struct alignas(ARCH_THREAD_ALIGN) arch_thread {
-  unsigned char bytes[ARCH_THREAD_SIZE];
-};
-
-#endif  // __ASSEMBLER__
-
 #endif  // ZIRCON_KERNEL_ARCH_ARM64_INCLUDE_ARCH_ARCH_THREAD_H_

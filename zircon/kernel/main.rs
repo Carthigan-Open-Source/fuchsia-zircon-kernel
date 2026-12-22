@@ -192,6 +192,9 @@ pub mod rust_panic;
 #[path = "vm/mod.rs"]
 pub mod vm;
 
+#[path = "../third_party/lib/jitterentropy/jitterentropy.rs"]
+pub mod jitterentropy;
+
 // Target/board-specific modules:
 
 #[cfg(target_arch = "x86_64")]

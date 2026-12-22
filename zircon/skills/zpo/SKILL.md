@@ -73,3 +73,9 @@ After `zpo ui start` returns, its server keeps running in the background:
 - Pass `--yes`, or use `zpo ui restart`, to replace it. The new server keeps the
   old one's sessions dir, port, address and checkout unless you pass them again;
   `zpo ui stop` then `zpo ui start` goes back to the defaults.
+
+## Bugs and feedback
+
+File zpo bugs and feature requests under component `1478280` ([file a
+bug](https://issues.fuchsia.dev/issues/new?component=1478280); tracking bug:
+https://fxbug.dev/598623777).

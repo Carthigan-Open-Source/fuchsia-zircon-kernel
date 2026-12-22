@@ -15,6 +15,7 @@ use super::interrupts::{X86_INT_BREAKPOINT, X86InterruptVector};
 use super::x86::x86_lidt;
 use crate::arch_rs::curr_cpu_num;
 use crate::kernel::mp;
+use crate::kernel::types::VAddr;
 use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_READ;
 use crate::vm::vm::vaddr_to_paddr;
 use crate::vm::vm_aspace::{Commit, VmAspace};
@@ -255,7 +256,7 @@ pub(super) unsafe fn idt_load(idt: *const Idt) {
 pub(super) unsafe fn idt_setup_readonly() {
     debug_assert!(curr_cpu_num() == 0);
     debug_assert!(mp::get_online_mask() == 1);
-    let paddr = vaddr_to_paddr(_idt.get().cast());
+    let paddr = vaddr_to_paddr(VAddr(_idt.get().addr()));
     // SAFETY: The cache policy in the flags is appropriate for all mappings of the physical range,
     // and creating this mapping is sound.
     let base = unsafe {

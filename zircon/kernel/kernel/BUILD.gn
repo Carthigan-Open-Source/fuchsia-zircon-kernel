@@ -4,22 +4,13 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
-import("//build/zircon/zircon_cpu.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-import("//zircon/kernel/params.gni")
 
-source_set("kernel") {
-  public_deps = [ ":headers" ]
-
-  sources = [
-    "mp_ffi.cc",
-    "thread_ffi.cc",
-    "wait.cc",
-    "wait_ffi.cc",
-  ]
-
+# There are no C++ sources left in this directory. This group keeps the former
+# source_set's dependencies, some of which (such as cxxabi-dynamic-init and
+# control-region) the kernel image reaches only through this target.
+group("kernel") {
   deps = [
     "//sdk/lib/fit",
     "//src/lib/lazy_init",
@@ -33,13 +24,11 @@ source_set("kernel") {
     "//zircon/kernel/lib/heap",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/jtrace",
-    "//zircon/kernel/lib/kconcurrent:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/page",
     "//zircon/kernel/lib/userabi",
     "//zircon/kernel/object",
-    "//zircon/kernel/vm",
     "//zircon/system/ulib/affine",
     "//zircon/system/ulib/explicit-memory",
     "//zircon/system/ulib/zircon-internal",
@@ -47,119 +36,10 @@ source_set("kernel") {
   ]
 }
 
-library_headers("headers") {
-  headers = []
-}
-
-kernel_bindgen_crate("event-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "//zircon/kernel/include/kernel/event_layout.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-
-  # Layout contract only: the opaque `Event`/`AutounsignalEvent` types and the
-  # `EventLayout` constants the Rust `Event` asserts its layout against.
-  function_blocklist = [ ".*" ]
-  var_allowlist = [ "EventLayout_k.*" ]
-  type_allowlist = [
-    "Event",
-    "AutounsignalEvent",
-  ]
-  opaque_types = [
-    "Event",
-    "AutounsignalEvent",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-  raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("thread-layout-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/thread_layout.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  function_blocklist = [ ".*" ]
-  var_allowlist = [
-    "ThreadLayout_k.*",
-    "PreemptionStateLayout_k.*",
-    "TaskStateLayout_k.*",
-    "MemoryAllocationStateLayout_k.*",
-    "ThreadLinebufferLayout_k.*",
-  ]
-  type_allowlist = [
-    "Thread.*Storage",
-    "PreemptionStateStorage",
-    "TaskStateStorage",
-    "MemoryAllocationStateStorage",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [ "non_upper_case_globals" ]
-  raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("wait-queue-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/wait.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [
-    "Interruptible",
-    "OpaqueStorage",
-    "WaitQueueCollection",
-    "WaitQueueCollection::ThreadState",
-    "WaitQueueCollection_ThreadState",
-    "WaitQueueBase",
-    "WaitQueue",
-  ]
-  var_allowlist = [ "WaitQueue_kMagic" ]
-  opaque_types = [ "OpaqueStorage" ]
-  rustified_enum = [ "Interruptible" ]
-  type_blocklist = [
-    "Thread",
-    "WaitQueueCollection_BlockedThreadTreeTraits",
-    "WaitQueueCollection_PrimaryKey",
-    "WaitQueueCollection_Key",
-    "WaitQueueBase_.*",
-    "WaitQueue_.*",
-    "zx_duration_mono_t",
-    "zx_instant_mono_t",
-    "zx_status_t",
-  ]
-  function_blocklist = [
-    "WaitQueueCollection_.*",
-    "WaitQueueBase_.*",
-    "WaitQueue_.*",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t, zx_status_t};",
-    "pub use zx_types::zx_instant_mono_t as WaitQueueCollection_PrimaryKey;",
-    "pub type Thread = core::ffi::c_void;",
-  ]
-}
-
 kernel_bindgen_crate("mutex-bindings") {
   visibility = [ "//zircon/kernel/*" ]
   headers = [ "//zircon/kernel/include/kernel/mutex.h" ]
-  non_rust_deps = [ ":kernel" ]
+  non_rust_deps = [ "//zircon/system/public" ]
   cpp = true
 
   notice_year = 2026
@@ -267,10 +147,7 @@ kernel_rust_mod("kernel-rs") {
     "wait_queue.rs",
   ]
   deps = [
-    ":event-bindings",
     ":mutex-bindings",
-    ":thread-layout-bindings",
-    ":wait-queue-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/ffl",

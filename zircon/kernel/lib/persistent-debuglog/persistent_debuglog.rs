@@ -21,10 +21,6 @@ use kprint::kprintln;
 #[cfg(console_enabled)]
 use zx_status::Status;
 
-unsafe extern "C" {
-    fn arch_clean_cache_range(start: usize, len: usize);
-}
-
 /// Persistent RAM allocation granularity configured for the kernel build.
 pub const PERSISTENT_RAM_ALLOCATION_GRANULARITY: usize =
     zr::parse_usize(env!("PERSISTENT_RAM_ALLOCATION_GRANULARITY"))
@@ -45,13 +41,24 @@ zr::static_assert!(TARGET_PERSISTENT_DEBUGLOG_SIZE <= u32::MAX as usize);
 
 /// Flushes CPU data cache lines covering `bytes` to main memory so that
 /// persistent debuglog writes survive non-power-cycle warm resets.
+///
+/// # Safety
+///
+/// The caller must ensure that:
+///
+/// - Architectural CPU and cache feature initialization has completed before calling this
+///   function.
+/// - If `!bytes.is_empty()`, the outward range aligned to the architectural data cache line size
+///   covering `[bytes.as_ptr(), bytes.as_ptr() + bytes.len())` does not wrap around `usize` and
+///   remains a valid mapped kernel address range for the duration of the call.
 #[inline]
-fn clean_cache_range(bytes: &[u8]) {
-    // SAFETY: `arch_clean_cache_range` flushes CPU data cache lines covering
-    // `[addr, addr + len)` to main memory and does not dereference or mutate
-    // Rust references.
+unsafe fn clean_cache_range(bytes: &[u8]) {
+    // SAFETY: The caller guarantees both that architectural CPU and cache feature initialization
+    // has completed and that, for non-empty `bytes`, the outward data-cache-line-aligned range
+    // covering `[bytes.as_ptr(), bytes.as_ptr() + bytes.len())` does not wrap around `usize` and
+    // remains a valid mapped kernel address range for the duration of the call.
     unsafe {
-        arch_clean_cache_range(bytes.as_ptr().addr(), bytes.len());
+        crate::arch_rs::ops::clean_cache_range(bytes.as_ptr(), bytes.len());
     }
 }
 
@@ -73,6 +80,7 @@ impl LogHeader {
     /// FourCC `"Plog"` in little-endian byte order (`0x676f_6c50`).
     const MAGIC: u32 = u32::from_le_bytes(*b"Plog");
 
+    /// Returns the exact `size_of::<Self>()`-byte slice covering `self`.
     #[inline]
     fn as_bytes(&self) -> &[u8] {
         // SAFETY: `LogHeader` is `#[repr(C, packed)]` with two `u32` fields and no padding,
@@ -98,37 +106,47 @@ impl LogHeader {
         self.is_magic_valid() && rd_ptr < payload_size
     }
 
+    /// Sets the header magic to [`Self::MAGIC`] and cleans the covering data cache lines.
+    ///
+    /// # Safety
+    ///
+    /// - Architectural CPU and cache feature initialization must have completed.
+    /// - The outward data-cache-line-aligned range covering `self` must not wrap around `usize`
+    ///   and must remain a valid mapped kernel address range for the duration of the call.
     #[inline]
-    fn validate_magic(&mut self) {
+    unsafe fn validate_magic(&mut self) {
         self.magic = Self::MAGIC;
-        clean_cache_range(self.as_bytes());
+        // SAFETY: Caller guarantees architectural CPU and cache feature initialization has
+        // completed and that the outward data-cache-line-aligned range covering `self` does not
+        // wrap around `usize` and remains mapped kernel memory. `self.as_bytes()` returns `self`'s
+        // exact byte range, so its outward data-cache-line-aligned range is identical.
+        unsafe { clean_cache_range(self.as_bytes()) };
     }
 
+    /// Clears the header magic to `0` and cleans the covering data cache lines.
+    ///
+    /// # Safety
+    ///
+    /// - Architectural CPU and cache feature initialization must have completed.
+    /// - The outward data-cache-line-aligned range covering `self` must not wrap around `usize`
+    ///   and must remain a valid mapped kernel address range for the duration of the call.
     #[inline]
-    fn invalidate_magic(&mut self) {
+    unsafe fn invalidate_magic(&mut self) {
         self.magic = 0;
-        clean_cache_range(self.as_bytes());
+        // SAFETY: Caller guarantees architectural CPU and cache feature initialization has
+        // completed and that the outward data-cache-line-aligned range covering `self` does not
+        // wrap around `usize` and remains mapped kernel memory. `self.as_bytes()` returns `self`'s
+        // exact byte range, so its outward data-cache-line-aligned range is identical.
+        unsafe { clean_cache_range(self.as_bytes()) };
     }
 }
 
 /// Info about where the persisted log is in RAM, if we have a persisted log.
-/// Laid out to match the 16-byte C++ `plog` representation when wrapped in
-/// `Option<ActivePersistentLog>`.
-#[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct ActivePersistentLog {
     hdr: NonNull<LogHeader>,
     payload_size: u32,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<ActivePersistentLog>() == 16
-        && core::mem::align_of::<ActivePersistentLog>() == 8
-);
-zr::static_assert!(
-    core::mem::size_of::<Option<ActivePersistentLog>>() == 16
-        && core::mem::align_of::<Option<ActivePersistentLog>>() == 8
-);
 
 // SAFETY: `ActivePersistentLog` encapsulates a persistent RAM mapping owned and
 // synchronized by `PersistentDebugLog`'s spinlock.
@@ -138,10 +156,14 @@ impl ActivePersistentLog {
     /// Creates a new `ActivePersistentLog` over a persistent RAM allocation.
     ///
     /// # Safety
-    /// `hdr` must point to a valid, readable and writable `LogHeader` followed immediately by
-    /// `payload_size` readable and writable bytes within the same persistent RAM allocation,
-    /// and all accesses through this `ActivePersistentLog` must be synchronized by
-    /// `persistent_log_lock`.
+    ///
+    /// - Architectural CPU and cache feature initialization must have completed.
+    /// - `hdr` must point to a valid, readable and writable `LogHeader` followed immediately by
+    ///   `payload_size` readable and writable bytes within the same persistent RAM allocation
+    ///   whose outward data-cache-line-aligned range does not wrap around `usize` and remains a
+    ///   valid mapped kernel address range for as long as this `ActivePersistentLog` is used.
+    /// - All accesses through this `ActivePersistentLog` must be synchronized by
+    ///   `persistent_log_lock`.
     const unsafe fn new(hdr: NonNull<LogHeader>, payload_size: u32) -> Self {
         Self { hdr, payload_size }
     }
@@ -206,7 +228,10 @@ impl ActivePersistentLog {
     /// end up producing an unnecessary crashlog.
     #[inline]
     fn invalidate(&mut self) {
-        self.header_mut().invalidate_magic();
+        // SAFETY: `ActivePersistentLog::new` guarantees that architectural CPU and cache feature
+        // initialization has completed and that the outward data-cache-line-aligned range covering
+        // the header does not wrap around `usize` and remains mapped kernel memory.
+        unsafe { self.header_mut().invalidate_magic() };
     }
 }
 
@@ -214,18 +239,12 @@ impl ActivePersistentLog {
 /// during early boot while we are still running on a single core.  After that,
 /// the recovered data is only ever accessed in a read only fashion, so there
 /// is no real need to provide any explicit synchronization.
-#[repr(C)]
 #[derive(Debug)]
 struct RecoveredPersistentLog {
     data: Option<NonNull<u8>>,
     capacity: u32,
     size: u32,
 }
-
-zr::static_assert!(
-    core::mem::size_of::<RecoveredPersistentLog>() == 16
-        && core::mem::align_of::<RecoveredPersistentLog>() == 8
-);
 
 // SAFETY: `RecoveredPersistentLog` points to recovery storage (a static buffer or a leaked heap
 // allocation) populated during single-core early boot (or under test control) and read-only
@@ -375,9 +394,12 @@ impl PersistentDebugLog {
     /// recovering as much as it can into the recovery buffer.
     ///
     /// # Safety
-    /// If `virt` is non-null and `len > size_of::<LogHeader>()`, `virt` must point to a valid,
-    /// readable and writable persistent RAM mapping of `len` bytes that remains valid while this
-    /// `PersistentDebugLog` is active (or until `force_reset` is called in tests).
+    /// - Architectural CPU and cache feature initialization must have completed.
+    /// - If `virt` is non-null and `len > size_of::<LogHeader>()`, `virt` must point to a valid,
+    ///   readable and writable persistent RAM mapping of `len` bytes whose outward
+    ///   data-cache-line-aligned range does not wrap around `usize` and remains mapped kernel
+    ///   memory while this `PersistentDebugLog` is active (or until `force_reset` is called in
+    ///   tests).
     unsafe fn set_location(&self, virt: *mut u8, len: usize) {
         // The location of the persistent dlog must be compatible with the header's
         // alignment, and the amount of space for the log payload must be positive,
@@ -414,9 +436,11 @@ impl PersistentDebugLog {
         // deferred recovery at `LK_INIT_LEVEL_HEAP` uses a heap buffer.
         let header_ptr = virt_ptr.cast::<LogHeader>();
         let payload_size = core::cmp::min(u32::MAX as usize, len - header_size) as u32;
-        // SAFETY: Caller guarantees `virt` points to a valid persistent RAM buffer of `len`
-        // bytes (`>= size_of::<LogHeader>() + payload_size`), and all accesses to `active_log`
-        // are synchronized by `persistent_log_lock`.
+        // SAFETY: Caller guarantees architectural CPU and cache feature initialization has
+        // completed, `virt` points to a valid persistent RAM buffer of `len` bytes
+        // (`>= size_of::<LogHeader>() + payload_size`) whose outward data-cache-line-aligned range
+        // does not wrap around `usize` and remains mapped kernel memory while active, and all
+        // accesses to `active_log` are synchronized by `persistent_log_lock`.
         let mut active_log = unsafe { ActivePersistentLog::new(header_ptr, payload_size) };
 
         let header = active_log.header();
@@ -438,12 +462,18 @@ impl PersistentDebugLog {
 
         // Reset the log, then install it, and we are done.
         let header = active_log.header_mut();
-        header.validate_magic();
+        // SAFETY: `ActivePersistentLog::new` guarantees architectural CPU and cache feature
+        // initialization has completed and that the outward data-cache-line-aligned range covering
+        // `header` and `payload` does not wrap around `usize` and remains mapped kernel memory.
+        unsafe { header.validate_magic() };
         header.rd_ptr = 0;
-        clean_cache_range(header.as_bytes());
+        // SAFETY: Same as above; `header` lies within `active_log`'s persistent RAM allocation,
+        // and `header.as_bytes()` returns `header`'s exact byte range.
+        unsafe { clean_cache_range(header.as_bytes()) };
         let payload = active_log.payload_mut();
         payload.fill(0);
-        clean_cache_range(payload);
+        // SAFETY: Same as above; `payload` lies within `active_log`'s persistent RAM allocation.
+        unsafe { clean_cache_range(payload) };
         *guard.as_mut().plog_mut() = Some(active_log);
     }
 
@@ -519,17 +549,30 @@ impl PersistentDebugLog {
 
         let space = payload_size - rd_ptr;
         if space > todo {
-            clean_cache_range(&payload[rd_ptr..rd_ptr + todo]);
+            // SAFETY: `ActivePersistentLog::new` guarantees architectural CPU and cache feature
+            // initialization has completed and that the outward data-cache-line-aligned range
+            // covering `payload` does not wrap around `usize` and remains mapped kernel memory;
+            // this subslice lies within `payload`.
+            unsafe { clean_cache_range(&payload[rd_ptr..rd_ptr + todo]) };
         } else {
-            clean_cache_range(&payload[rd_ptr..rd_ptr + space]);
+            // SAFETY: `ActivePersistentLog::new` guarantees architectural CPU and cache feature
+            // initialization has completed and that the outward data-cache-line-aligned range
+            // covering `payload` does not wrap around `usize` and remains mapped kernel memory;
+            // this subslice lies within `payload`.
+            unsafe { clean_cache_range(&payload[rd_ptr..rd_ptr + space]) };
             if todo > space {
-                clean_cache_range(&payload[..todo - space]);
+                // SAFETY: Same as above; this subslice lies within `payload`.
+                unsafe { clean_cache_range(&payload[..todo - space]) };
             }
         }
 
         debug_assert_eq!(wr_ptr, if space > todo { rd_ptr + todo } else { todo - space });
         hdr.rd_ptr = wr_ptr as u32;
-        clean_cache_range(hdr.as_bytes());
+        // SAFETY: `ActivePersistentLog::new` guarantees architectural CPU and cache feature
+        // initialization has completed and that the outward data-cache-line-aligned range covering
+        // `hdr` does not wrap around `usize` and remains mapped kernel memory, and `hdr.as_bytes()`
+        // returns `hdr`'s exact byte range.
+        unsafe { clean_cache_range(hdr.as_bytes()) };
     }
 
     /// Fetch a string view which references the recovered crashlog (if any).
@@ -669,18 +712,21 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
     /// processing, before we start up the secondary CPUs.
     ///
     /// # Safety
-    /// - Must be called on a single CPU, before `init_heap`, because it writes
-    ///   `deferred_location` without synchronization.
+    /// - Must be called on a single CPU, after architectural CPU and cache feature initialization
+    ///   has completed and before `init_heap`, because it writes `deferred_location` without
+    ///   synchronization and cleans cache lines on active logs.
     /// - If `vaddr` is non-null and `len > size_of::<LogHeader>()`, `vaddr` must point to a
-    ///   persistent RAM mapping that is valid for reads and writes of `len` bytes for the rest
-    ///   of the kernel's lifetime.
+    ///   persistent RAM mapping that is valid for reads and writes of `len` bytes, whose outward
+    ///   data-cache-line-aligned range does not wrap around `usize` and remains mapped kernel
+    ///   memory for the lifetime of `self`.
     unsafe fn set_location(&self, vaddr: *mut u8, len: usize) {
         let instance = self.instance();
         let header_size = core::mem::size_of::<LogHeader>();
         if STORAGE_SIZE != 0 && len.saturating_sub(header_size) <= STORAGE_SIZE {
-            // SAFETY: `PersistentDebugLog::set_location` requires `vaddr` to be valid for `len`
-            // bytes while the log is active, which our caller guarantees for the rest of the
-            // kernel's lifetime.
+            // SAFETY: `PersistentDebugLog::set_location` requires architectural CPU and cache
+            // feature initialization to have completed and `vaddr` to be valid for `len` bytes
+            // with a non-wrapping, mapped outward data-cache-line-aligned range while active, all
+            // of which our caller guarantees.
             unsafe {
                 instance.set_location(vaddr, len);
             }
@@ -708,12 +754,17 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
     /// slice.
     ///
     /// # Safety
-    /// Must be called on a single CPU, before `init_heap`.
+    /// - Must be called on a single CPU, after architectural CPU and cache feature initialization
+    ///   has completed and before `init_heap`.
+    /// - If `!buffer.is_empty()`, the outward data-cache-line-aligned range covering `buffer` must
+    ///   not wrap around `usize` and must remain mapped kernel memory for the lifetime of `self`.
     unsafe fn set_location_slice(&self, buffer: &'static mut [u8]) {
-        // SAFETY: `set_location` requires a single CPU before `init_heap`, which our caller
-        // guarantees. It also requires `vaddr` to be valid for reads and writes of `len` bytes
-        // for the rest of the kernel's lifetime, which holds because `buffer` is a
-        // `&'static mut [u8]` of `buffer.len()` bytes.
+        // SAFETY: `set_location` requires a single CPU after architectural CPU and cache feature
+        // initialization and before `init_heap`, plus a non-wrapping outward
+        // data-cache-line-aligned range mapped for the lifetime of `self` when
+        // `buffer.len() > size_of::<LogHeader>()` (strictly weaker than `!buffer.is_empty()`), all
+        // of which our caller guarantees. `buffer` is a `&'static mut [u8]` of `buffer.len()`
+        // bytes, so `vaddr` is valid for reads and writes for the lifetime of `self`.
         unsafe {
             self.set_location(buffer.as_mut_ptr(), buffer.len());
         }
@@ -751,7 +802,7 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
         let payload_size = core::cmp::min(u32::MAX as usize, len - header_size) as u32;
         // SAFETY: `set_location` only stores `(vaddr, len)` in `deferred_location` when its
         // caller guarantees that `vaddr` is valid for `len > size_of::<LogHeader>()` bytes for
-        // the rest of the kernel's lifetime, and `LogHeader` has alignment 1.
+        // the lifetime of `self`, and `LogHeader` has alignment 1.
         let header = unsafe { vaddr.cast::<LogHeader>().read() };
         if header.is_recoverable(payload_size) {
             let max_bytes = core::cmp::min(max_recovery_bytes, HEAP_MAX_ALLOC_SIZE);
@@ -786,9 +837,11 @@ impl<const STORAGE_SIZE: usize> PersistentDebuglogGlobals<STORAGE_SIZE> {
             }
         }
 
-        // SAFETY: `PersistentDebugLog::set_location` requires `vaddr` to be valid for `len`
-        // bytes while the log is active. `deferred_location` only holds ranges for which
-        // `set_location`'s caller guaranteed that for the rest of the kernel's lifetime.
+        // SAFETY: `deferred_location` is populated only by
+        // `PersistentDebuglogGlobals::set_location`, whose caller already guaranteed both that
+        // architectural CPU and cache feature initialization has completed and that `vaddr` is
+        // valid for `len` bytes with a non-wrapping outward data-cache-line-aligned range that
+        // remains mapped kernel memory for the lifetime of `self`.
         unsafe {
             instance.set_location(vaddr.as_ptr(), len);
         }
@@ -896,10 +949,16 @@ pub unsafe fn persistent_dlog_init_early() {
 /// `buffer` for the life of the kernel.
 ///
 /// # Safety
-/// Must be called on a single CPU, before `LK_INIT_LEVEL_HEAP`.
+/// - Must be called on a single CPU, after architectural CPU and cache feature initialization has
+///   completed and before `LK_INIT_LEVEL_HEAP`.
+/// - If `!buffer.is_empty()`, the outward data-cache-line-aligned range covering `buffer` must not
+///   wrap around `usize` and must remain mapped kernel memory for the rest of the kernel's
+///   lifetime.
 pub unsafe fn persistent_dlog_set_location(buffer: &'static mut [u8]) {
-    // SAFETY: `set_location_slice` requires a single CPU before `init_heap`. Our caller
-    // guarantees a single CPU before `LK_INIT_LEVEL_HEAP`, and `init_heap` only runs from the
+    // SAFETY: `set_location_slice` requires a single CPU after architectural CPU and cache feature
+    // initialization and before `init_heap`, plus a non-wrapping outward data-cache-line-aligned
+    // range mapped for the lifetime of `GLOBAL_PERSISTENT_DEBUGLOG` (`'static`). Our caller
+    // guarantees these before `LK_INIT_LEVEL_HEAP`, and `init_heap` only runs from the
     // `LK_INIT_LEVEL_HEAP` hook.
     unsafe { GLOBAL_PERSISTENT_DEBUGLOG.set_location_slice(buffer) };
 }
@@ -984,7 +1043,7 @@ mod tests {
     use core::pin::Pin;
     use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use unittest::{assert_eq, assert_false, assert_ge, assert_true, unwrap_some};
+    use unittest::{assert_eq, assert_false, assert_ge, assert_true, unwrap_ok, unwrap_some};
 
     struct Buffer {
         storage: NonNull<[u8]>,
@@ -1033,8 +1092,11 @@ mod tests {
         }
 
         fn set_location(&mut self) {
-            // SAFETY: `self.log_buffer.storage` is a valid heap buffer of
-            // `self.log_buffer.capacity` bytes that outlives `self.log`.
+            // SAFETY: Kernel unit tests run after architectural CPU and cache feature
+            // initialization has completed. `self.log_buffer.storage` is a live, page-mapped
+            // kernel heap allocation of `self.log_buffer.capacity` bytes, so its outward
+            // data-cache-line-aligned range does not wrap around `usize` and remains mapped while
+            // `self.log` is active.
             unsafe {
                 self.log
                     .set_location(self.log_buffer.as_mut_ptr(), self.log_buffer.capacity as usize);
@@ -1273,7 +1335,10 @@ mod tests {
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
             let globals = runtime.get();
-            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+            // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+            // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned
+            // range does not wrap around `usize` and remains mapped for the lifetime of `globals`.
             unsafe { globals.set_location(log_ptr, log_len) };
             globals.write(b"dropped before the heap\n");
             assert_false!(read_hdr().is_magic_valid());
@@ -1294,7 +1359,10 @@ mod tests {
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
             let globals = runtime.get();
-            // SAFETY: log_buffer is valid for log_len bytes and outlives globals.
+            // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+            // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+            // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned
+            // range does not wrap around `usize` and remains mapped for the lifetime of `globals`.
             unsafe { globals.set_location(log_ptr, log_len) };
             assert_true!(read_hdr().is_magic_valid());
             assert_eq!(rd_ptr_before, read_hdr().rd_ptr);
@@ -1314,7 +1382,10 @@ mod tests {
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
             let globals = runtime.get();
-            // SAFETY: log_buffer is valid for log_len bytes and outlives globals.
+            // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+            // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+            // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned
+            // range does not wrap around `usize` and remains mapped for the lifetime of `globals`.
             unsafe { globals.set_location(log_ptr, log_len) };
             // SAFETY: Single-threaded test.
             unsafe { globals.init_heap() };
@@ -1341,7 +1412,10 @@ mod tests {
         // A 16 byte static buffer cannot hold the 120 byte payload.
         let runtime = unwrap_some!(RuntimeGlobals::<16>::setup());
         let globals = runtime.get();
-        // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+        // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+        // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+        // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned range
+        // does not wrap around `usize` and remains mapped for the lifetime of `globals`.
         unsafe { globals.set_location(log_ptr, log_len) };
         assert_eq!(15u32, read_hdr().rd_ptr);
         assert_true!(globals.recovered_log().is_none());
@@ -1366,7 +1440,10 @@ mod tests {
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
             let globals = runtime.get();
-            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+            // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+            // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned
+            // range does not wrap around `usize` and remains mapped for the lifetime of `globals`.
             unsafe { globals.set_location(log_ptr, log_len) };
             // SAFETY: Single-threaded test.
             unsafe { globals.init_heap() };
@@ -1379,7 +1456,10 @@ mod tests {
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
             let globals = runtime.get();
-            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+            // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+            // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned
+            // range does not wrap around `usize` and remains mapped for the lifetime of `globals`.
             unsafe { globals.set_location(log_ptr, log_len) };
             // SAFETY: Single-threaded test.
             unsafe { globals.init_heap_with_limit(15) };
@@ -1429,7 +1509,10 @@ mod tests {
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
             let globals = runtime.get();
-            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+            // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+            // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned
+            // range does not wrap around `usize` and remains mapped for the lifetime of `globals`.
             unsafe { globals.set_location(log_ptr, log_len) };
             globals.write_vectored(&[b"before ", b"heap\n"]);
             // SAFETY: Single-threaded test.
@@ -1440,7 +1523,10 @@ mod tests {
         {
             let runtime = unwrap_some!(RuntimeGlobals::<0>::setup());
             let globals = runtime.get();
-            // SAFETY: `log_buffer` is valid for `log_len` bytes and outlives `globals`.
+            // SAFETY: Single-threaded kernel unit test running after architectural CPU and cache
+            // feature initialization and before `init_heap`; `log_buffer` is a live, page-mapped
+            // kernel heap allocation of `log_len` bytes, so its outward data-cache-line-aligned
+            // range does not wrap around `usize` and remains mapped for the lifetime of `globals`.
             unsafe { globals.set_location(log_ptr, log_len) };
             // SAFETY: Single-threaded test.
             unsafe { globals.init_heap() };
@@ -1578,8 +1664,7 @@ mod tests {
                 DEFAULT_PRIORITY,
             )
         };
-        assert_true!(worker.is_ok());
-        let worker = worker.unwrap();
+        let worker = unwrap_ok!(worker);
         // SAFETY: `worker` was just created and has not been resumed yet.
         unsafe { worker.resume() };
 
@@ -1593,7 +1678,8 @@ mod tests {
         // SAFETY: `worker` was resumed above and is joined once here before `worker_args` or `env`
         // is dropped.
         let join_res = unsafe { worker.join(InstantMono::INFINITE) };
-        assert!(join_res.is_ok(), "failed to join pdlog-vec-writer");
+        let ret = unwrap_ok!(join_res, "failed to join pdlog-vec-writer");
+        assert_eq!(0, ret);
 
         env.log.force_reset();
         env.set_location();

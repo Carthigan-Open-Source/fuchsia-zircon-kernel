@@ -615,8 +615,7 @@ pub unsafe extern "C" fn arch_enter_idle_state() {
 /// # Safety
 ///
 /// `out` is valid for writes of an `Iframe`. It need not be initialized; every field is written.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_prepare_uspace(state: &UserEntryState, out: *mut Iframe) {
+pub unsafe fn arch_prepare_uspace(state: &UserEntryState, out: *mut Iframe) {
     let mut iframe = Iframe {
         elr: state.pc,
 
@@ -650,8 +649,7 @@ pub unsafe extern "C" fn arch_prepare_uspace(state: &UserEntryState, out: *mut I
 ///
 /// `iframe` points to an `Iframe` that `arch_prepare_uspace` (or restricted mode) filled in for
 /// the current thread. Interrupts are disabled.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
+pub unsafe fn arch_enter_uspace(iframe: *const Iframe) -> ! {
     debug_assert!(crate::arch_rs::ints_disabled());
 
     let ct = thread::current_get();

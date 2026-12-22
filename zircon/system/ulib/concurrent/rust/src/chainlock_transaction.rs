@@ -30,8 +30,8 @@ const MAX_TOKEN_VALUE: u64 = u64::MAX;
 // an initialized `std::atomic<uint64_t>`. Compile-time `static_assert`s in
 // `chainlock_transaction_common.cc` verify that `std::atomic<uint64_t>` is lock-free, its size
 // equals `sizeof(uint64_t)`, its declared type alignment equals `alignof(uint64_t)` (matching
-// `AtomicU64`), and in `_KERNEL` builds `__CPU_ALIGN_EXCLUSIVE` aligns the variable itself to at
-// least `MAX_CACHE_LINE` (`>= align_of::<AtomicU64>()`). All C++ and Rust accesses are 64-bit
+// `AtomicU64`), and in `_KERNEL` builds `__ALIGNED(MAX_CACHE_LINE)` aligns the variable itself to
+// at least `MAX_CACHE_LINE` (`>= align_of::<AtomicU64>()`). All C++ and Rust accesses are 64-bit
 // lock-free atomic operations.
 unsafe extern "C" {
     // Shared global atomic token generator defined in `chainlock_transaction_common.cc` so that

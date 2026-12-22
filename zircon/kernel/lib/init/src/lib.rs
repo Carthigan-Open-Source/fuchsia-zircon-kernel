@@ -62,7 +62,7 @@ pub const LK_INIT_LEVEL_ARCH_LATE: LkInitLevel = LkInitLevel(0xd0000);
 
 // At this level we wait for secondary CPUs to finish booting and "check-in" as ready.
 //
-// See also mp_wait_for_all_cpus_ready.
+// See also `mp::wait_for_all_cpus_ready`.
 pub const LK_INIT_LEVEL_SMP_WAIT: LkInitLevel = LkInitLevel(0xd4000);
 
 // At this level the secondary CPUs have checked-in.

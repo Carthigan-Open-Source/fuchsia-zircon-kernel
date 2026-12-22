@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Range checking and interval arithmetic utilities mirroring `<kernel/range_check.h>`.
+//! Range checking and interval arithmetic utilities.
 
 #![no_std]
 

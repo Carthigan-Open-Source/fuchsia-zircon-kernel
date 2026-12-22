@@ -111,7 +111,7 @@ mod console_tests {
         parse_c_style_int, static_command, tokenize_command,
     };
     use crate::kernel::deferred_deleter::tests::channel_owning_event_handle;
-    use crate::object::{ChannelDispatcher, DispatcherOps, EventDispatcher, KernelHandle};
+    use crate::object::{ChannelDispatcher, EventDispatcher, KernelHandle};
     use core::ffi::CStr;
     use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
     use fbl::RefPtr;

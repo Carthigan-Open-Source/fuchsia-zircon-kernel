@@ -888,60 +888,6 @@ pub unsafe fn timer_set_ticks_to_time_ratio(ticks_to_time: Ratio) {
     }
 }
 
-/// C++ FFI entry point for [`current_mono_time`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`; `InstantMono` is `#[repr(transparent)]` over `i64`,
-// matching `zx_instant_mono_t` (`int64_t`).
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_current_mono_time() -> InstantMono {
-    current_mono_time()
-}
-
-/// C++ FFI entry point for [`current_boot_time`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`; `InstantBoot` is `#[repr(transparent)]` over `i64`,
-// matching `zx_instant_boot_t` (`int64_t`).
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_current_boot_time() -> InstantBoot {
-    current_boot_time()
-}
-
-/// C++ FFI entry point for [`current_mono_ticks`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`; `InstantMonoTicks` is `#[repr(transparent)]` over
-// `i64`, matching `zx_instant_mono_ticks_t` (`int64_t`).
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_current_mono_ticks() -> InstantMonoTicks {
-    current_mono_ticks()
-}
-
-/// C++ FFI entry point for [`current_boot_ticks`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`; `InstantBootTicks` is `#[repr(transparent)]` over
-// `i64`, matching `zx_instant_boot_ticks_t` (`int64_t`).
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_current_boot_ticks() -> InstantBootTicks {
-    current_boot_ticks()
-}
-
-/// C++ FFI entry point for [`ticks_per_second`].
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/platform/timer.h`.
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_ticks_per_second() -> zx_ticks_t {
-    ticks_per_second()
-}
-
 /// Sets the initial ticks value using the underlying hardware register value. This value is used to
 /// ensure that both the boot and monotonic timelines start at 0.
 ///
@@ -1075,9 +1021,7 @@ mod tests {
         current_mono_and_boot_ticks_with, current_mono_and_boot_time, current_mono_ticks,
         current_mono_ticks_with, current_mono_time, current_mono_time_and_boot_ticks,
         is_monotonic_paused_with, pause_monotonic_with, platform_current_raw_ticks,
-        rust_current_boot_ticks, rust_current_boot_time, rust_current_mono_ticks,
-        rust_current_mono_time, rust_ticks_per_second, ticks_per_second,
-        timer_convert_mono_to_raw_ticks, timer_current_boot_ticks_synchronized,
+        ticks_per_second, timer_convert_mono_to_raw_ticks, timer_current_boot_ticks_synchronized,
         timer_current_mono_and_boot_ticks, timer_current_mono_ticks_synchronized,
         timer_get_boot_ticks_offset, timer_get_mono_ticks_offset, timer_get_ticks_to_time_ratio,
         timer_is_monotonic_paused, unpause_monotonic_with, zx_sec,
@@ -1267,7 +1211,7 @@ mod tests {
         assert_true!(InstantMono::INFINITE_PAST - InstantMono(1) == DurationMono::INFINITE_PAST);
     }
 
-    /// Test ticks-to-time ratio, `ticks_per_second`, current time conversions, and FFI shims.
+    /// Test ticks-to-time ratio, `ticks_per_second`, and current time conversions.
     #[test]
     fn test_ticks_to_time_and_current_time() {
         let ratio = timer_get_ticks_to_time_ratio();
@@ -1276,7 +1220,6 @@ mod tests {
 
         let tps = ticks_per_second();
         assert_gt!(tps, 0);
-        assert_eq!(tps, rust_ticks_per_second());
         assert_eq!(tps, ratio.inverse().scale::<{ Round::DOWN }>(zx_sec(1)));
 
         let obs_start = timer_current_mono_and_boot_ticks();
@@ -1285,11 +1228,11 @@ mod tests {
         let boot_ticks_1 = current_boot_ticks();
         timer_read_barrier();
         let mono_time_1 = current_mono_time();
-        let ffi_mono_time = rust_current_mono_time();
+        let mono_time_2 = current_mono_time();
         timer_read_barrier();
         let boot_time_1 = current_boot_time();
         timer_read_barrier();
-        let ffi_boot_time = rust_current_boot_time();
+        let boot_time_2 = current_boot_time();
         timer_read_barrier();
         let both_time = current_mono_and_boot_time();
         let mixed = current_mono_time_and_boot_ticks();
@@ -1306,20 +1249,20 @@ mod tests {
         assert_le!(boot_ticks_1.0, obs_end.boot_now);
 
         assert_ge!(mono_time_1.0, expected_start_mono.0);
-        assert_le!(mono_time_1.0, ffi_mono_time.0);
-        assert_le!(ffi_mono_time.0, both_time.mono_time.0);
+        assert_le!(mono_time_1.0, mono_time_2.0);
+        assert_le!(mono_time_2.0, both_time.mono_time.0);
         assert_le!(both_time.mono_time.0, mixed.mono_time.0);
         assert_le!(mixed.mono_time.0, expected_end_mono.0);
 
         assert_ge!(boot_time_1.0, expected_start_boot.0);
-        assert_le!(boot_time_1.0, ffi_boot_time.0);
-        assert_le!(ffi_boot_time.0, both_time.boot_time.0);
+        assert_le!(boot_time_1.0, boot_time_2.0);
+        assert_le!(boot_time_2.0, both_time.boot_time.0);
         assert_le!(both_time.boot_time.0, ratio.scale::<{ Round::DOWN }>(mixed.boot_ticks.0));
         assert_le!(mixed.boot_ticks.0, obs_end.boot_now);
         assert_le!(ratio.scale::<{ Round::DOWN }>(mixed.boot_ticks.0), expected_end_boot.0);
     }
 
-    /// Test tick offset/pause accessors, synchronized tick reads, raw ticks, and FFI tick shims.
+    /// Test tick offset/pause accessors, synchronized tick reads, and raw ticks.
     #[test]
     fn test_ticks_offsets_and_synchronized_reads() {
         // Exact value of 2^63 - (floor(365.2422 * 10 * 86400) * 10_000_000_000).
@@ -1357,7 +1300,7 @@ mod tests {
                     | GET_TICKS_SYNC_FLAG_BEFORE_SUBSEQUENT_STORES
             },
         >();
-        let ffi_mono_ticks = rust_current_mono_ticks();
+        let mono_ticks_2 = current_mono_ticks();
         timer_read_barrier();
         let boot_none_sync =
             timer_current_boot_ticks_synchronized::<{ GET_TICKS_SYNC_FLAG_NONE }>();
@@ -1369,7 +1312,7 @@ mod tests {
             },
         >();
         timer_read_barrier();
-        let ffi_boot_ticks = rust_current_boot_ticks();
+        let boot_ticks_2 = current_boot_ticks();
         timer_read_barrier();
         let obs_end = timer_current_mono_and_boot_ticks();
 
@@ -1381,13 +1324,13 @@ mod tests {
         assert_le!(mono_load_sync.0, mono_after_stores.0);
         assert_le!(mono_after_stores.0, mono_before_stores.0);
         assert_le!(mono_before_stores.0, mono_store_sync.0);
-        assert_le!(mono_store_sync.0, ffi_mono_ticks.0);
-        assert_le!(ffi_mono_ticks.0, obs_end.mono_now);
+        assert_le!(mono_store_sync.0, mono_ticks_2.0);
+        assert_le!(mono_ticks_2.0, obs_end.mono_now);
 
         assert_ge!(boot_none_sync.0, obs_start.boot_now);
         assert_le!(boot_none_sync.0, boot_load_sync.0);
-        assert_le!(boot_load_sync.0, ffi_boot_ticks.0);
-        assert_le!(ffi_boot_ticks.0, obs_end.boot_now);
+        assert_le!(boot_load_sync.0, boot_ticks_2.0);
+        assert_le!(boot_ticks_2.0, obs_end.boot_now);
 
         assert_eq!(
             unwrap_some!(timer_convert_mono_to_raw_ticks(mono_load_sync)),

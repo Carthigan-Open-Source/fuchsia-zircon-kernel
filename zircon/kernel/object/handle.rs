@@ -12,7 +12,7 @@ use crate::counters::define_kcounter;
 use crate::gparena::GPArena;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use fbl::{DoublyLinkedListNode, HasRefCount, Recyclable, RefPtr};
+use fbl::{DoublyLinkedListNode, RefPtr};
 use lazy_init::LazyInit;
 use relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64};
 use zx_status::Status;
@@ -621,18 +621,15 @@ impl HandleOwner {
     }
 
     /// Allocates a new `HandleOwner` wrapping `handle` with `rights`.
-    pub fn make<T>(handle: KernelHandle<T>, rights: zx_rights_t) -> Option<Self>
-    where
-        T: HasRefCount + Recyclable + DispatcherOps,
-    {
+    pub fn make<T: DispatcherOps>(handle: KernelHandle<T>, rights: zx_rights_t) -> Option<Self> {
         Handle::make_from_kernel_handle(handle.cast(), rights)
     }
 
     /// Allocates a new `HandleOwner` wrapping `dispatcher` with `rights`.
-    pub fn make_from_ref<T>(dispatcher: RefPtr<T>, rights: zx_rights_t) -> Option<Self>
-    where
-        T: HasRefCount + Recyclable + DispatcherOps,
-    {
+    pub fn make_from_ref<T: DispatcherOps>(
+        dispatcher: RefPtr<T>,
+        rights: zx_rights_t,
+    ) -> Option<Self> {
         // SAFETY: `T` implements `DispatcherOps` (embeds `Dispatcher` at offset 0 and shares the
         // same `HasRefCount` and `Recyclable` implementation).
         let generic = unsafe { dispatcher.cast::<Dispatcher>() };
@@ -686,35 +683,23 @@ unsafe impl Send for HandleOwner {}
 ///
 /// This class is thread-unsafe and must be externally synchronized if used
 /// across multiple threads.
-pub struct KernelHandle<T>
-where
-    T: HasRefCount + Recyclable + DispatcherOps,
-{
+pub struct KernelHandle<T: DispatcherOps> {
     dispatcher: Option<RefPtr<T>>,
 }
 
-impl<T> Default for KernelHandle<T>
-where
-    T: HasRefCount + Recyclable + DispatcherOps,
-{
+impl<T: DispatcherOps> Default for KernelHandle<T> {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl<T> core::fmt::Debug for KernelHandle<T>
-where
-    T: HasRefCount + Recyclable + DispatcherOps,
-{
+impl<T: DispatcherOps> core::fmt::Debug for KernelHandle<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KernelHandle").field("is_valid", &self.is_valid()).finish()
     }
 }
 
-impl<T> KernelHandle<T>
-where
-    T: HasRefCount + Recyclable + DispatcherOps,
-{
+impl<T: DispatcherOps> KernelHandle<T> {
     /// Creates a new `KernelHandle` owning `dispatcher`.
     pub fn new(dispatcher: RefPtr<T>) -> Self {
         debug_assert!(dispatcher.current_handle_count() == 0);
@@ -769,10 +754,7 @@ where
     }
 }
 
-impl<T> Drop for KernelHandle<T>
-where
-    T: HasRefCount + Recyclable + DispatcherOps,
-{
+impl<T: DispatcherOps> Drop for KernelHandle<T> {
     fn drop(&mut self) {
         if let Some(disp) = self.dispatcher.take() {
             disp.on_zero_handles();

@@ -19,7 +19,8 @@
 
 #include <ktl/enforce.h>
 
-void InitMemory(const void* zbi_ptr, ktl::optional<EarlyBootZbi> zbi, AddressSpace* aspace) {
+void InitMemory(const void* zbi_ptr, ktl::optional<EarlyBootZbi> zbi, const ArchInitInfo& init_info,
+                AddressSpace* aspace) {
   ktl::span<zbi_mem_range_t> zbi_ranges;
   ktl::optional<memalloc::Range> nvram_range;
 
@@ -77,5 +78,5 @@ void InitMemory(const void* zbi_ptr, ktl::optional<EarlyBootZbi> zbi, AddressSpa
     special_ranges = special_ranges.subspan(0, special_ranges.size() - 1);
   }
 
-  InitMemoryFromRanges(memalloc::AsRanges(zbi_ranges), special_ranges, aspace);
+  InitMemoryFromRanges(memalloc::AsRanges(zbi_ranges), special_ranges, init_info, aspace);
 }

@@ -11,15 +11,13 @@
 #include <phys/boot-options.h>
 #include <phys/output/stdout.h>
 #include <phys/runtime/early-boot.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 #include <phys/zbi-runtime/main.h>
 
 #include <ktl/enforce.h>
 
 void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
-  // Perform any architecture-specific set-up dependent on machine state.
-  ArchSetUpCpu();
-
   BootOptions& boot_options = BootOptions::GetMut();
 
   // Move default uart into the boot options, so its properly overriden (if any) by the different
@@ -46,8 +44,8 @@ void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   gPhysStdout.set_verbosity(boot_options.phys_verbose);
 
   // Perform any architecture-specific set-up dependent on ZBI state.
-  ArchSetUpZbi(early_zbi);
+  const ArchInitInfo init_info = ArchInitFromZbi(early_zbi);
 
   // Call the real entry point now that it can use printf!  It does not return.
-  ZbiMain(zbi_ptr, early_zbi, ticks);
+  ZbiMain(zbi_ptr, early_zbi, ticks, init_info);
 }

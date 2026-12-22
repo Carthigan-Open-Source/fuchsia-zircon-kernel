@@ -28,7 +28,39 @@ pub mod arch_x86;
 #[allow(unused_imports)]
 pub use arch_x86::{self as x86, *};
 
-pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
+/// Entry state for a user thread: the machine-independent view that each architecture's
+/// `arch_prepare_uspace` translates into its `Iframe`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UserEntryState {
+    pub pc: u64,
+    pub sp: u64,
+    pub arg1: u64,
+    pub arg2: u64,
+    pub tp: u64,
+    pub abi_reg: u64,
+}
+
+/// Where a user thread's general registers were saved when it entered the kernel.
+///
+/// On x86, they are stored in an `Iframe` if the thread entered the kernel via an interrupt or
+/// exception, or in a `SyscallRegs` if it entered via a syscall. On arm64 and riscv64, they are
+/// always stored in an `Iframe`.
+// `#[repr(u32)]` with `None = 0` guarantees all-zero bytes represent `GeneralRegsSource::None`,
+// upholding the `pin_init::Zeroable` implementation below (relied on by x86 `ArchThread`).
+#[repr(u32)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum GeneralRegsSource {
+    #[default]
+    None = 0,
+    Iframe = 1,
+    #[cfg(target_arch = "x86_64")]
+    Syscall = 2,
+}
+
+// SAFETY: `#[repr(u32)]` fixes the representation to `u32` (no padding bytes), and
+// `GeneralRegsSource::None` has discriminant `0`, so all-zero bytes are a valid initialized
+// `GeneralRegsSource::None`.
+unsafe impl pin_init::Zeroable for GeneralRegsSource {}
 
 #[macro_use]
 pub mod api;

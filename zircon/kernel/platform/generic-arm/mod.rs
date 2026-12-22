@@ -4,8 +4,8 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The generic ARM64 platform: `<platform.h>` entry points and dispatch of the
-//! physboot driver handoff.
+//! The generic ARM64 platform: platform entry points and dispatch of the physboot
+//! driver handoff.
 
 pub mod dev_init;
 pub mod platform;

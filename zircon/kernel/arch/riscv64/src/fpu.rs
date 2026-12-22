@@ -10,7 +10,8 @@ use super::arch::{
     RISCV64_CSR_SSTATUS, RISCV64_CSR_SSTATUS_FS_CLEAN, RISCV64_CSR_SSTATUS_FS_INITIAL,
     RISCV64_CSR_SSTATUS_FS_MASK, riscv64_csr_clear, riscv64_csr_set,
 };
-use super::thread::{Riscv64FpuState, thread_arch};
+use super::thread::{Riscv64FpuState, thread_arch, thread_arch_const};
+use crate::kernel::thread::Thread;
 use libarch::riscv64::{ExtensionStatus, SSTATUS};
 
 unsafe extern "C" {
@@ -24,7 +25,7 @@ unsafe extern "C" {
 
 /// Read the current CPU FPU status from `sstatus.fs`.
 #[inline(always)]
-pub fn riscv64_fpu_status() -> ExtensionStatus {
+pub(super) fn riscv64_fpu_status() -> ExtensionStatus {
     SSTATUS.read().fs()
 }
 
@@ -32,8 +33,11 @@ pub fn riscv64_fpu_status() -> ExtensionStatus {
 /// the current HW status in the sstatus register.
 ///
 /// # Safety
-/// Caller guarantees `thread` is a valid Thread pointer.
-pub unsafe fn riscv64_thread_fpu_save(thread: *mut core::ffi::c_void, status: ExtensionStatus) {
+///
+/// - Interrupts must be disabled on the calling hart (`arch_ints_disabled()`).
+/// - `thread` must point to a live [`Thread`] with exclusive access to its FPU state (holding
+///   `thread.lock()`).
+pub(super) unsafe fn riscv64_thread_fpu_save(thread: *mut Thread, status: ExtensionStatus) {
     debug_assert!(!thread.is_null());
     match status {
         ExtensionStatus::Dirty => {
@@ -74,15 +78,15 @@ pub unsafe fn riscv64_thread_fpu_save(thread: *mut core::ffi::c_void, status: Ex
 /// in the sstatus.fs bits as an optimization to avoid re-reading sstatus any more than necessary.
 ///
 /// # Safety
-/// Caller guarantees `thread` is a valid Thread pointer.
-pub unsafe fn riscv64_thread_fpu_restore(
-    thread: *const core::ffi::c_void,
-    status: ExtensionStatus,
-) {
+///
+/// - Interrupts must be disabled on the calling hart (`arch_ints_disabled()`).
+/// - `thread` must point to a live [`Thread`] with shared access to its FPU state (holding
+///   `thread.lock()`).
+pub(super) unsafe fn riscv64_thread_fpu_restore(thread: *const Thread, status: ExtensionStatus) {
     debug_assert!(!thread.is_null());
     // SAFETY: Caller guarantees `thread` is valid; raw-pointer field projection avoids creating
     // `&ArchThread` over the full arch struct.
-    let arch = unsafe { thread_arch(thread.cast_mut()) };
+    let arch = unsafe { thread_arch_const(thread) };
     // SAFETY: Caller guarantees `thread` is valid and `arch` points to its `ArchThread`.
     let fpu_dirty = unsafe { (*arch).fpu_dirty };
     if fpu_dirty {

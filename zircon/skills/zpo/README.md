@@ -414,6 +414,12 @@ no "why" link.
     The function table is a ranking over many jobs, not a per-job timeline.
     Frames without symbols show as `[unmapped]`.
 
+## Bugs and feedback
+
+File bugs and feature requests under component `1478280`
+([file a bug](https://issues.fuchsia.dev/issues/new?component=1478280)).
+Post-launch work and open issues are tracked under https://fxbug.dev/598623777.
+
 ## For developers
 
 ```sh

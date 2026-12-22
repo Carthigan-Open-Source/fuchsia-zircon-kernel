@@ -308,6 +308,14 @@
   .endm
   iframe.on_stash_regs user_exc.tspill
 
+  // Zero all the other registers holding user values, to constrain
+  // speculative execution in the kernel with user-controlled values.  The
+  // kernel reads them, including syscall numbers and arguments, from the
+  // iframe.  (a1..a3 hold the arguments below; ra is set by the call.)
+  .irp reg,t0,t1,t2,t3,t4,t5,t6,s0,s1,s2,s3,s4,s5,s6,s7,s8,s9,s10,a4,a5,a6,a7
+    mv \reg, zero
+  .endr
+
   // Now call into higher-level code with the iframe_t* as argument.
   mv a0, sp
   call Riscv64UserException

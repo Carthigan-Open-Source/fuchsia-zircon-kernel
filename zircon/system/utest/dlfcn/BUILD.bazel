@@ -1,0 +1,60 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@fuchsia_rules_common//packages:clang_package_resources.bzl", "get_variant_dest_select_map")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
+
+package(default_applicable_licenses = ["//:license"])
+
+_LIBPREFIX_DEFINES = select({
+    variant: ['LIBPREFIX=\\"/boot/{}/\\"'.format(dest)]
+    for variant, dest in get_variant_dest_select_map("@prebuilt_clang//").items()
+})
+
+fx_cc_shared_library(
+    name = "test-dso-no-note",
+    testonly = True,
+    srcs = ["test-dso-no-note.cc"],
+    shared_lib_name = "test-dso-no-note.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    user_link_flags = ["-Wl,--build-id=none"],
+    visibility = ["//visibility:private"],
+)
+
+fx_cc_shared_library(
+    name = "test-dso-relocated-phdr",
+    testonly = True,
+    srcs = ["test-dso-no-note.cc"],
+    shared_lib_name = "test-dso-relocated-phdr.so",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+)
+
+fx_cc_test_binary(
+    name = "dlfcn",
+    srcs = ["dlfcn.cc"],
+    data = [
+        ":test-dso-no-note",
+        ":test-dso-relocated-phdr",
+    ],
+    local_defines = _LIBPREFIX_DEFINES,
+    deps = [
+        "//sdk/lib/async",
+        "//sdk/lib/async-loop:async-loop-cpp",
+        "//sdk/lib/async-loop:async-loop-default",
+        "//sdk/lib/fdio",
+        "//src/lib/loader_service",
+        "//zircon/system/ulib/zx",
+        "//zircon/system/ulib/zxtest",
+    ],
+)
+
+fx_bootfs_test(
+    name = "dlfcn-bootfs-test",
+    binary = ":dlfcn",
+    test_name = "dlfcn",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)

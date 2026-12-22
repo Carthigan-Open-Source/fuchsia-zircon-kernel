@@ -1387,9 +1387,3 @@ impl WaitQueueInheritedSchedulerState {
         ep
     }
 }
-
-// Layout assertions against C++ opaque storage in `WaitQueueCollection::ThreadState`
-// (`OpaqueStorage<64, 8> inherited_scheduler_state_storage_`). `SchedulerState` and
-// `SchedulerQueueState` are validated against C++ bindgen storage in `thread/mod.rs`.
-zr::static_assert!(core::mem::size_of::<WaitQueueInheritedSchedulerState>() == 64);
-zr::static_assert!(core::mem::align_of::<WaitQueueInheritedSchedulerState>() == 8);

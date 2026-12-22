@@ -540,7 +540,8 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
 
 [[noreturn]] void HandoffPrep::DoHandoff(UartDriver& uart, ktl::span<ktl::byte> zbi,
                                          const KernelStorage::Bootfs& kernel_package,
-                                         const ArchPatchInfo& patch_info, PhysBootTimes& times) {
+                                         const ArchPatchInfo& patch_info,
+                                         const ArchInitInfo& init_info, PhysBootTimes& times) {
   // Hand off a copy of the boot options first.  The copy is prepared for the
   // kernel alone: fix-ups made to it need not be reflected in the instance
   // that BootOptions::Get() continues to return here.
@@ -603,7 +604,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
   handoff()->times = times;
 
   // Now for the remaining arch-specific settings and the actual hand-off...
-  ArchDoHandoff(abi, patch_info);
+  ArchDoHandoff(abi, patch_info, init_info);
 }
 
 void HandoffPrep::SetInitArray() {

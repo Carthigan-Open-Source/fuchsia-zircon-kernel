@@ -84,7 +84,6 @@ if (toolchain_environment == "kernel") {
     sources = [
       "abi_type_validator.cc",
       "alloc_checker_tests.cc",
-      "interrupt_disable_tests.cc",
       "ksync_tests.cc",
       "lock_dep_tests.cc",
       "variant_tests.cc",

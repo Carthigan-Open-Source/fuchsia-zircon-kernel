@@ -4,15 +4,11 @@
 
 #include <lib/concurrent/chainlock_transaction_common.h>
 
-#ifdef _KERNEL
-#include <align.h>
-#endif
-
 extern "C" std::atomic<uint64_t> concurrent_chainlock_transaction_token_generator
 #ifdef _KERNEL
-    __CPU_ALIGN_EXCLUSIVE
+    __ALIGNED(MAX_CACHE_LINE) __SECTION(".data.cpu_align_exclusive")
 #endif
-    {concurrent::ChainLockTransactionCommon::kInitialTokenValue};
+        {concurrent::ChainLockTransactionCommon::kInitialTokenValue};
 
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 static_assert(sizeof(concurrent_chainlock_transaction_token_generator) == sizeof(uint64_t));

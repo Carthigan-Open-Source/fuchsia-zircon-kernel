@@ -24,11 +24,12 @@ mod state;
 mod tests;
 
 pub use diagnostics::{can_dump_registers_and_backtrace, dump_registers_and_backtrace};
-pub use inline_impl::{lockup_begin, lockup_begin_raw_on_cpu, lockup_end};
+pub use inline_impl::{lockup_begin, lockup_begin_on_cpu, lockup_end};
 
 #[cfg(any(ktest, console_enabled))]
 use core::ffi::CStr;
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -50,7 +51,7 @@ use diagnostics::{FailureSeverity, dump_common_diagnostics};
 use inline_impl::{call_if_outer_and_leave, enter};
 use state::LockupDetectorState;
 
-use crate::arch_rs::curr_cpu_num as arch_curr_cpu_num;
+use crate::arch_rs::{curr_cpu_num as arch_curr_cpu_num, ints_disabled as arch_ints_disabled};
 use crate::counters::{Counter, define_kcounter};
 use crate::crashlog::STDOUT_PANIC_BUFFER;
 use crate::crypto::global_prng;
@@ -217,8 +218,10 @@ impl HeartbeatLockupChecker {
     // TODO(johngro): once state.current_checker_id becomes a more formal
     // spinlock, come back here and require its token.
     fn perform_check(state: &LockupDetectorState, cpu: cpu_num_t, now_boot: zx_instant_boot_t) {
-        // If the heartbeat mechanism is currently not active for this CPU, just skip
-        // all of the checks.
+        // Re-check `active` even though `check_peer_cpu` already gated on it: this narrows the
+        // window against a concurrent `stop_heartbeats()`, and skipping the tick if an aborting
+        // `idle_enter_on` transiently cleared `active` before seeing our `current_checker_id` is
+        // benign.
         let hb_state = &state.heartbeat;
         if !hb_state.active.load(Ordering::SeqCst) {
             return;
@@ -299,10 +302,15 @@ impl HeartbeatLockupChecker {
             // - Terminal panic path: `FATAL_CONDITION_REPORTER_ROLE.acquire()` succeeded,
             //   `platform_panic_start_with_option` ran, and `platform_halt` follows.
             // - On `aarch64`, `cpu` is powered up: `do_heartbeat_and_check_peer_cpus` checks only
-            //   online, active peers, this check returned early unless `cpu`'s heartbeats were
-            //   active, and the kernel's power-down paths (unplug, `platform_suspend_cpu`,
-            //   `platform_suspend_system`) stop a CPU's heartbeats before powering it down. The
-            //   console's `power cpu-off` does not, and nothing in its contract covers a report
+            //   online, active peers and delegates to `check_peer_cpu`, which claims
+            //   `current_checker_id` (`SeqCst`) and checks `heartbeat.active` (`SeqCst`) before
+            //   entering either checker. Every kernel power-down path either stops heartbeats
+            //   before powering down (unplug, `platform_suspend_cpu`, `platform_suspend_system`) or
+            //   completes the `SeqCst` Dekker handshake in `lockup_percpu_idle_enter` (clearing
+            //   `heartbeat.active` and checking `current_checker_id == INVALID_CPU`, aborting to
+            //   shallow idle if a checker holds `current_checker_id`) so runtime deep idle cannot
+            //   power down `cpu` while a checker holds `current_checker_id` past the active check.
+            //   The console's `power cpu-off` does not, and nothing in its contract covers a report
             //   that follows: not shown. The read's EDPRSR check refuses such a CPU only while its
             //   debug power domain stays on. A CPU past the fatal threshold is taken to be wedged,
             //   not partway into one of the other paths.
@@ -521,13 +529,15 @@ impl CriticalSectionLockupChecker {
                 }
 
                 // SAFETY: As for the `dump_common_diagnostics` call in
-                // `HeartbeatLockupChecker::perform_check`, with this argument for power: on
-                // `aarch64`, `cpu` is powered up for a fatal report because `begin_ticks` is set
-                // only while a timed critical section is open, `lockup_timed_begin`'s `# Safety`
-                // keeps preemption or interrupts disabled on `cpu` until the matching
-                // `lockup_timed_end`, and every path that powers a CPU down runs on another
-                // thread. The operator who holds a section past the fatal threshold vouches that
-                // nothing powers `cpu` down during the report.
+                // `HeartbeatLockupChecker::perform_check`: `check_peer_cpu` claims
+                // `current_checker_id` (`SeqCst`) and verifies `heartbeat.active` (`SeqCst`)
+                // before invoking this check, excluding runtime deep idle power-down via the
+                // `lockup_percpu_idle_enter` Dekker handshake. In addition, on `aarch64`,
+                // `begin_ticks` is set only while a timed critical section is open,
+                // `lockup_timed_begin`'s `# Safety` keeps preemption or interrupts disabled on
+                // `cpu` until the matching `lockup_timed_end`, and every other path that powers a
+                // CPU down runs on another thread. The operator who holds a section past the fatal
+                // threshold vouches that nothing powers `cpu` down during the report.
                 unsafe { dump_common_diagnostics(cpu, output_target, severity) };
             };
 
@@ -609,6 +619,61 @@ fn deadline_with_jitter_after(duration: zx_duration_boot_t, percent: u32) -> Dea
     Deadline::after_boot(DurationBoot(duration.saturating_add(delta)), TimerSlack::none())
 }
 
+/// Attempts to claim the exclusive checker role on `state` as `checker_cpu` and, if `state` has
+/// active heartbeats, runs both the critical-section and heartbeat lockup checks for `cpu`.
+///
+/// The `SeqCst` ordering between claiming `current_checker_id` and loading `heartbeat.active`
+/// forms the checker half of the Dekker handshake with [`lockup_percpu_idle_enter`]. Gating both
+/// checkers on `heartbeat.active` also skips critical-section checks after `stop_heartbeats` /
+/// `lockup_percpu_shutdown`, ensuring peers do not issue ARM64 DAP reads against a powering-down
+/// CPU.
+fn check_peer_cpu(
+    state: &LockupDetectorState,
+    checker_cpu: cpu_num_t,
+    cpu: cpu_num_t,
+    now_ticks: zx_instant_boot_ticks_t,
+    now_boot: zx_instant_boot_t,
+) {
+    // Attempt to claim the role of the "checker" for this CPU. If we fail to
+    // do so, then another CPU is checking this CPU already, so we will just
+    // skip our checks this time. Note that this leaves a small gap in
+    // detection ability.
+    //
+    // If the other checker has discovered no trouble and is just about to drop
+    // the role of checker, but time has progressed to the point where a failure
+    // would now be detected. In this case, we would have reported the problem
+    // had we been able to assume the checker role, but since it had not been
+    // released yet, we will miss it.
+    //
+    // This gap is an acknowledged limitation. Never stalling in these threads
+    // is a more important property to maintain then having perfect gap free
+    // coverage. Presumably, some other core will check again in a short while
+    // (or, we will do so ourselves next time around).
+    //
+    // `SeqCst` is required for the Dekker handshake with `lockup_percpu_idle_enter`.
+    if state
+        .current_checker_id
+        .compare_exchange(INVALID_CPU, checker_cpu, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        // Check `heartbeat.active` after claiming `current_checker_id` (`SeqCst`) so the Dekker
+        // handshake with `lockup_percpu_idle_enter` excludes both critical-section and heartbeat
+        // checks (and any fatal ARM64 DAP reads they issue) whenever `cpu` has paused or stopped
+        // heartbeats (runtime deep idle or CPU power-down).
+        if state.heartbeat.active.load(Ordering::SeqCst) {
+            // Now that we are the assigned "checker", perform the checks. Start with the
+            // CriticalSection check. If there is a fatal condition to be reported, we would rather
+            // start with the CriticalSection fatal condition as it can provide more specific
+            // details about the lockup than the heartbeat checker can.
+            CriticalSectionLockupChecker::perform_check(state, cpu, now_ticks);
+            HeartbeatLockupChecker::perform_check(state, cpu, now_boot);
+        }
+
+        // Next, release our role as checker for this CPU.
+        state.current_checker_id.store(INVALID_CPU, Ordering::SeqCst);
+    }
+}
+
 /// Record that the current CPU is still alive by having it update its last
 /// heartbeat.  Then, check all of current CPU's peers to see if they have
 /// tripped any of our low level lockup detectors. This currently consists of:
@@ -651,44 +716,7 @@ unsafe extern "C" fn do_heartbeat_and_check_peer_cpus(
         if cpu == current_cpu || !is_cpu_online(cpu) || !scheduler::peek_is_active(cpu) {
             continue;
         }
-        let state = LockupDetectorState::get(cpu);
-
-        // Attempt to claim the role of the "checker" for this CPU.  If we fail to
-        // do so, then another CPU is checking this CPU already, so we will just
-        // skip our checks this time.  Note that this leaves a small gap in
-        // detection ability.
-        //
-        // If the other checker has discovered no trouble and is just about to drop
-        // the role of checker, but time has progressed to the point where a failure
-        // would now be detected.  In this case, we would have reported the problem
-        // had we been able to assume the checker role, but since it had not been
-        // released yet, we will miss it.
-        //
-        // This gap is an acknowledged limitation.  Never stalling in these threads
-        // is a more important property to maintain then having perfect gap free
-        // coverage.  Presumably, some other core will check again in a short while
-        // (or, we will do so ourselves next time around).
-        //
-        // TODO(johngro): either just replace this with a spin-try-lock, or spend
-        // some time reviewing the memory order here.  CST seems like overkill, but
-        // then again, checks are currently only performed once per second, so I
-        // would rather be correct than fast for the time being.
-        if state
-            .current_checker_id
-            .compare_exchange(INVALID_CPU, current_cpu, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            // Now that we are the assigned "checker", perform the checks.  Start with
-            // the CriticalSection check.  If there is a fatal condition to be
-            // reported, we would rather start with the CriticalSection fatal
-            // condition as it can provide more specific details about the lockup
-            // than the heartbeat checker can.
-            CriticalSectionLockupChecker::perform_check(state, cpu, now_ticks);
-            HeartbeatLockupChecker::perform_check(state, cpu, now_boot);
-
-            // Next, release our role as checker for this CPU.
-            state.current_checker_id.store(INVALID_CPU, Ordering::SeqCst);
-        }
+        check_peer_cpu(LockupDetectorState::get(cpu), current_cpu, cpu, now_ticks, now_boot);
     }
 
     // If heartbeats are still enabled for this core, schedule the next check.
@@ -996,6 +1024,144 @@ pub unsafe fn lockup_percpu_shutdown() {
     unsafe { stop_heartbeats() };
 }
 
+/// Credits the duration spent sleeping (`wake_boot - sleep_start_boot`, clamped to `>= 0`) onto
+/// `last_heartbeat`, clamped to `<= wake_boot`.
+///
+/// Advancing `last_heartbeat` by the sleep duration rather than resetting it to `wake_boot`
+/// preserves pre-sleep active age so a broken local timer on a lightly loaded CPU still crosses
+/// the heartbeat threshold once active runtime accumulates.
+#[inline]
+fn credit_sleep_duration(
+    last_heartbeat: zx_instant_boot_t,
+    sleep_start_boot: zx_instant_boot_t,
+    wake_boot: zx_instant_boot_t,
+) -> zx_instant_boot_t {
+    let slept = wake_boot.saturating_sub(sleep_start_boot).max(0);
+    last_heartbeat.saturating_add(slept).min(wake_boot)
+}
+
+/// Borrowed RAII guard backing [`IdleLockupGuard`] so unit tests can exercise the Dekker
+/// handshake hermetically against an isolated [`LockupDetectorState`].
+///
+/// `!Send + !Sync`: must be dropped on the same CPU with interrupts still disabled.
+#[must_use = "dropping IdleLockupGuardRef immediately re-enables lockup detection before idle"]
+struct IdleLockupGuardRef<'a> {
+    state: &'a LockupDetectorState,
+    cpu: cpu_num_t,
+    sleep_start_boot: zx_instant_boot_t,
+    was_active: bool,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl Drop for IdleLockupGuardRef<'_> {
+    fn drop(&mut self) {
+        debug_assert!(arch_ints_disabled());
+        debug_assert!(arch_curr_cpu_num() == self.cpu);
+        if self.was_active {
+            let wake_boot = current_boot_time().0;
+            // Only this CPU writes `last_heartbeat`, and interrupts are disabled.
+            let prev = self.state.heartbeat.last_heartbeat.load(Ordering::Relaxed);
+            let credited = credit_sleep_duration(prev, self.sleep_start_boot, wake_boot);
+            // Store `last_heartbeat` before re-enabling `active` (`SeqCst`) so any peer checker
+            // that observes `active == true` after wakeup sees the credited timestamp.
+            self.state.heartbeat.last_heartbeat.store(credited, Ordering::SeqCst);
+            self.state.heartbeat.active.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+/// RAII guard pausing per-CPU lockup detection across a runtime deep idle entry.
+///
+/// Created by [`lockup_percpu_idle_enter`] after completing a `SeqCst` Dekker handshake with peer
+/// checkers ([`check_peer_cpu`]) so that while this guard is live, no peer CPU can run
+/// critical-section or heartbeat checks (or issue ARM64 DAP reads) against the calling CPU.
+/// Dropping the guard credits the elapsed sleep duration to `last_heartbeat` and re-enables
+/// heartbeat checking if it was active on entry. Note that while paused, a CPU stuck in deep idle
+/// (for example due to a lost wakeup) is not detected by peer heartbeat checks.
+///
+/// `!Send + !Sync`: must be dropped on the same CPU with interrupts still disabled.
+#[must_use = "dropping IdleLockupGuard immediately re-enables lockup detection before idle"]
+pub struct IdleLockupGuard(IdleLockupGuardRef<'static>);
+
+/// Core implementation of [`lockup_percpu_idle_enter`] parameterized on `state` for hermetic
+/// unit tests.
+///
+/// # Safety
+///
+/// Interrupts and preemption must remain continuously disabled on `cpu` (`== arch_curr_cpu_num()`)
+/// until the returned guard (if `Some`) is dropped, `state` must be owned by `cpu` outside any
+/// timed critical section (`begin_ticks == 0`), no other guard may be live for `state`, neither
+/// [`lockup_percpu_init`] nor [`lockup_percpu_shutdown`] may run on `state` while the guard is
+/// live, and the guard must not be leaked.
+unsafe fn idle_enter_on<'a>(
+    state: &'a LockupDetectorState,
+    cpu: cpu_num_t,
+) -> Option<IdleLockupGuardRef<'a>> {
+    debug_assert!(arch_ints_disabled());
+    debug_assert!(arch_curr_cpu_num() == cpu);
+    debug_assert!(state.critical_section.begin_ticks.load(Ordering::Relaxed) == 0);
+
+    // Only this CPU writes `heartbeat.active`, and interrupts are disabled, so a relaxed load
+    // observes our own latest value.
+    let was_active = state.heartbeat.active.load(Ordering::Relaxed);
+    if was_active {
+        // Dekker step S1: publish `active = false` (`SeqCst`) before loading `current_checker_id`
+        // (`SeqCst`) below; pairs with `check_peer_cpu` claiming `current_checker_id` (`SeqCst`)
+        // before loading `active` (`SeqCst`).
+        state.heartbeat.active.store(false, Ordering::SeqCst);
+    }
+
+    // Dekker step S2: abort deep idle if a peer checker already claimed `current_checker_id`
+    // (including when `!was_active`, e.g. immediately after `stop_heartbeats`).
+    if state.current_checker_id.load(Ordering::SeqCst) != INVALID_CPU {
+        core::hint::cold_path();
+        if was_active {
+            state.heartbeat.active.store(true, Ordering::SeqCst);
+        }
+        return None;
+    }
+
+    let sleep_start_boot = if was_active { current_boot_time().0 } else { 0 };
+    Some(IdleLockupGuardRef {
+        state,
+        cpu,
+        sleep_start_boot,
+        was_active,
+        _not_send_sync: PhantomData,
+    })
+}
+
+/// Pauses per-CPU lockup detection on the calling CPU for a runtime deep idle entry.
+///
+/// Uses a lock-free `SeqCst` Dekker handshake with peer checkers ([`check_peer_cpu`]) to exclude
+/// both critical-section and heartbeat checks (including any fatal ARM64 DAP reads) without
+/// acquiring `TimerLock` or canceling `lockup_detector_timer`.
+///
+/// Returns `Some(IdleLockupGuard)` when no peer checker currently holds `current_checker_id` for
+/// this CPU. Returns `None` if a peer checker is currently inspecting this CPU (restoring
+/// `heartbeat.active` if it was active); callers must not power down the CPU on `None` and should
+/// fall back to shallow architectural idle.
+///
+/// # Safety
+///
+/// - [`lockup_init`] and the calling CPU's `PerCpu` must have been initialized.
+/// - Interrupts and preemption must be disabled on the calling CPU and remain continuously
+///   disabled on the same CPU until the returned [`IdleLockupGuard`] (if `Some`) is dropped.
+/// - Must not be called from `do_heartbeat_and_check_peer_cpus`, nor while inside a timed critical
+///   section (`begin_ticks` must remain `0` for the lifetime of the guard).
+/// - Must not be called while another [`IdleLockupGuard`] is live on the calling CPU, and neither
+///   [`lockup_percpu_init`] nor [`lockup_percpu_shutdown`] may be called while the guard is live.
+/// - A returned [`IdleLockupGuard`] must not be leaked (e.g. via `core::mem::forget`) before the
+///   calling CPU returns to active execution.
+pub unsafe fn lockup_percpu_idle_enter() -> Option<IdleLockupGuard> {
+    debug_assert!(arch_ints_disabled());
+    let cpu = arch_curr_cpu_num();
+    // SAFETY: `arch_curr_cpu_num()` is always `< SMP_MAX_CPUS`.
+    let state = unsafe { LockupDetectorState::get_unchecked(cpu) };
+    // SAFETY: Caller upholds all preconditions of `idle_enter_on` for the current CPU's state.
+    unsafe { idle_enter_on(state, cpu) }.map(IdleLockupGuard)
+}
+
 /// Same as [`lockup_begin`] except the critical section is timed.
 ///
 /// # Safety
@@ -1172,7 +1338,7 @@ mod console {
 
             let hb_state = &LockupDetectorState::get(cpu).heartbeat;
             if !hb_state.active.load(Ordering::SeqCst) {
-                kprintln!("CPU-{} heartbeats disabled", cpu);
+                kprintln!("CPU-{} heartbeats disabled or paused in deep idle", cpu);
                 continue;
             }
             let last_heartbeat: zx_instant_boot_t = hb_state.last_heartbeat.load(Ordering::SeqCst);

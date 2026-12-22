@@ -181,7 +181,7 @@ pub(super) struct LockupDetectorState {
 impl LockupDetectorState {
     /// Creates the initial state of a CPU that is not being checked, not emitting heartbeats,
     /// and not in a critical section.
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             _align: CpuAlignMarker,
             current_checker_id: AtomicU32::new(INVALID_CPU),

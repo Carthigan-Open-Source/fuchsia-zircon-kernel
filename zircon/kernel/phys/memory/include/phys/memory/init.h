@@ -12,6 +12,7 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <phys/runtime/early-boot.h>
+#include <phys/runtime/init-info.h>
 
 // Defined in <phys/address-space/address-space.h>.
 class AddressSpace;
@@ -29,7 +30,7 @@ class AddressSpace;
 // via boot options), it will be used to install an identity-mapped virtual
 // address space.
 void InitMemory(const void* bootloader_data, ktl::optional<EarlyBootZbi> zbi,
-                AddressSpace* aspace = nullptr);
+                const ArchInitInfo& init_info, AddressSpace* aspace = nullptr);
 
 // Performs the protocol-agnostic core of physical memory and address space
 // bring-up from discovered memory and special ranges:
@@ -40,7 +41,7 @@ void InitMemory(const void* bootloader_data, ktl::optional<EarlyBootZbi> zbi,
 // * When `aspace` is non-null (and MMU use is not disabled via boot options),
 //   sets up the identity-mapped address space.
 void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
-                          ktl::span<memalloc::Range> special_ranges,
+                          ktl::span<memalloc::Range> special_ranges, const ArchInitInfo& init_info,
                           AddressSpace* aspace = nullptr);
 
 #endif  // ZIRCON_KERNEL_PHYS_MEMORY_INCLUDE_PHYS_MEMORY_INIT_H_

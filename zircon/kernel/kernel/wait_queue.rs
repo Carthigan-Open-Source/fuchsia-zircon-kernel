@@ -22,15 +22,11 @@ use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::ffi::c_void;
-use core::marker::{PhantomData, PhantomPinned};
-use core::mem::{align_of, offset_of, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pinned_drop};
-use wait_queue_bindings as bindings;
-use zr::static_assert;
 use zx_status::Status;
 use zx_types::{zx_instant_mono_t, zx_status_t};
 
@@ -46,7 +42,6 @@ pub enum WaitQueueLockClass {}
 
 /// Magic value identifying a standard [`WaitQueue`].
 pub const MAGIC: u32 = fbl::magic(b"wait");
-static_assert!(MAGIC == bindings::WaitQueue_kMagic);
 
 /// When blocking, this enum indicates the kind of resource ownership that is being waited for
 /// that is causing the block.
@@ -67,10 +62,6 @@ pub enum Interruptible {
     No,
     Yes,
 }
-static_assert!(Interruptible::No as u8 == bindings::Interruptible::No as u8);
-static_assert!(Interruptible::Yes as u8 == bindings::Interruptible::Yes as u8);
-static_assert!(size_of::<Interruptible>() == size_of::<bindings::Interruptible>());
-static_assert!(align_of::<Interruptible>() == align_of::<bindings::Interruptible>());
 
 impl Interruptible {
     pub const NO: Self = Self::No;
@@ -94,26 +85,6 @@ impl From<bool> for Interruptible {
     #[inline]
     fn from(b: bool) -> Interruptible {
         if b { Self::Yes } else { Self::No }
-    }
-}
-
-impl From<Interruptible> for bindings::Interruptible {
-    #[inline]
-    fn from(i: Interruptible) -> Self {
-        match i {
-            Interruptible::No => Self::No,
-            Interruptible::Yes => Self::Yes,
-        }
-    }
-}
-
-impl From<bindings::Interruptible> for Interruptible {
-    #[inline]
-    fn from(i: bindings::Interruptible) -> Self {
-        match i {
-            bindings::Interruptible::No => Self::No,
-            bindings::Interruptible::Yes => Self::Yes,
-        }
     }
 }
 
@@ -222,10 +193,8 @@ pub(crate) type BlockedThreadTree = fbl::WavlTree<
     fbl::WavlTreeAugmentedInvariantObserver<BlockedThreadTreeTag, MinRelativeDeadlineTraits>,
 >;
 
-/// Encapsulation of all the per-thread state for the [`WaitQueueCollection`] data structure,
-/// matching C++ `WaitQueueCollection::ThreadState`.
+/// Encapsulation of all the per-thread state for the [`WaitQueueCollection`] data structure.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ThreadState {
     /// If blocked, a pointer to the `WaitQueueBase` the `Thread` is on.
     // Safety invariant: Points to the active `WaitQueueBase` while
@@ -263,51 +232,7 @@ pub struct ThreadState {
     // queue's lock (whether or not the queue currently uses it as its storage); otherwise it is
     // accessed only while holding the enclosing `Thread`'s lock.
     inherited_scheduler_state_storage: UnsafeCell<WaitQueueInheritedSchedulerState>,
-    /// Preserves `!Unpin` because `blocked_threads_tree_node` holds intrusive links to `self`.
-    #[pin]
-    _pin: PhantomData<PhantomPinned>,
 }
-
-/// Alias for [`ThreadState`].
-pub type WaitQueueCollectionThreadState = ThreadState;
-
-// Compile-time layout assertions against the C++ `WaitQueueCollection::ThreadState` type via
-// bindgen.
-static_assert!(size_of::<ThreadState>() == size_of::<bindings::WaitQueueCollection_ThreadState>());
-static_assert!(
-    align_of::<ThreadState>() == align_of::<bindings::WaitQueueCollection_ThreadState>()
-);
-static_assert!(
-    offset_of!(ThreadState, blocking_wait_queue)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocking_wait_queue_)
-);
-static_assert!(
-    offset_of!(ThreadState, blocked_threads_tree_node)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocked_threads_tree_node_)
-);
-static_assert!(
-    offset_of!(ThreadState, blocked_threads_tree_sort_key)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocked_threads_tree_sort_key_)
-);
-static_assert!(
-    offset_of!(ThreadState, subtree_min_deadline)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, subtree_min_deadline_)
-);
-static_assert!(
-    offset_of!(ThreadState, blocked_status)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocked_status_)
-);
-static_assert!(
-    offset_of!(ThreadState, interruptible)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, interruptible_)
-);
-static_assert!(
-    offset_of!(ThreadState, inherited_scheduler_state_storage)
-        == offset_of!(
-            bindings::WaitQueueCollection_ThreadState,
-            inherited_scheduler_state_storage_
-        )
-);
 
 impl ThreadState {
     /// Returns an in-place initializer for a default [`ThreadState`].
@@ -323,7 +248,6 @@ impl ThreadState {
             inherited_scheduler_state_storage: UnsafeCell::new(
                 WaitQueueInheritedSchedulerState::default(),
             ),
-            _pin: PhantomData,
         })
     }
 
@@ -589,18 +513,10 @@ fn wq_trace_depth(collection: *const WaitQueueCollection, depth: u32) {
 // reference only exists while the containing `WaitQueueBase`'s `ChainLock`
 // (`WaitQueueLockClass`) is held (or under exclusive access in unit tests).
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub(crate) struct WaitQueueCollection {
     #[pin]
     threads: BlockedThreadTree,
 }
-
-// Compile-time layout assertions against the C++ WaitQueueCollection type via bindgen.
-static_assert!(size_of::<WaitQueueCollection>() == size_of::<bindings::WaitQueueCollection>());
-static_assert!(align_of::<WaitQueueCollection>() == align_of::<bindings::WaitQueueCollection>());
-static_assert!(
-    offset_of!(WaitQueueCollection, threads) == offset_of!(bindings::WaitQueueCollection, threads_)
-);
 
 #[pinned_drop]
 impl PinnedDrop for WaitQueueCollection {
@@ -815,34 +731,20 @@ pub(crate) fn assert_in_wait_queue(
 
 /// Base type for wait queue types, providing common functionality.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct WaitQueueBase {
-    /// The lock guarding `collection`; `ClassedChainLock` is `repr(transparent)` over `ChainLock`,
-    /// so C++ sees a plain `ChainLock` at offset 0.
+    /// The lock guarding `collection`.
     lock: ClassedChainLock<WaitQueueLockClass>,
     // Safety invariant: Initialized to `MAGIC` (for `WaitQueue`) or `OWNED_MAGIC` (for the base
-    // subobject of `OwnedWaitQueue`), and zeroed during `teardown`. Wrapped in `UnsafeCell` so
-    // `&WaitQueueBase` / `&WaitQueue` contains no `Freeze` bytes if a woken thread on another CPU
-    // begins tearing down the wait queue while the waking CPU unwinds from `scheduler::unblock`.
+    // subobject of `OwnedWaitQueue`), and zeroed during `PinnedDrop::drop`. Wrapped in
+    // `UnsafeCell` so `&WaitQueueBase` / `&WaitQueue` contains no `Freeze` bytes if a woken thread
+    // on another CPU begins tearing down the wait queue while the waking CPU unwinds from
+    // `scheduler::unblock`.
     magic: UnsafeCell<u32>,
     // Safety invariant: Must be empty when dropped. Accessed only through `ChainLockProof`
     // accessors on `WaitQueueBase`, `WaitQueue`, and `OwnedWaitQueue`.
     #[pin]
     pub(super) collection: KCell<WaitQueueCollection, WaitQueueLockClass>,
-    // Wrapped in `PhantomData` so `Thread`, which embeds a `WaitQueue` and is named in `extern`
-    // signatures, stays FFI-safe (`improper_ctypes` rejects a bare `PhantomPinned`).
-    #[pin]
-    _pin: PhantomData<PhantomPinned>,
 }
-
-// Compile-time layout assertions against the C++ WaitQueueBase type via bindgen.
-static_assert!(size_of::<WaitQueueBase>() == size_of::<bindings::WaitQueueBase>());
-static_assert!(align_of::<WaitQueueBase>() == align_of::<bindings::WaitQueueBase>());
-static_assert!(offset_of!(WaitQueueBase, lock) == 0);
-static_assert!(offset_of!(WaitQueueBase, magic) == offset_of!(bindings::WaitQueueBase, magic_));
-static_assert!(
-    offset_of!(WaitQueueBase, collection) == offset_of!(bindings::WaitQueueBase, collection_)
-);
 
 // SAFETY: `WaitQueueBase` has no thread-local ownership invariants and is `!Unpin`, so ownership
 // of a pinned `WaitQueueBase` can be transferred across threads.
@@ -1161,59 +1063,16 @@ impl WaitQueueBase {
             lock: ClassedChainLock::new(),
             magic: UnsafeCell::new(magic),
             collection <- KCell::pin_init(WaitQueueCollection::init()),
-            _pin: PhantomData,
         })
-    }
-
-    /// Domain-specific conversion: returns raw pointer for [`WaitQueueBase`].
-    #[inline]
-    pub fn as_raw(&self) -> *mut bindings::WaitQueueBase {
-        (self as *const Self).cast_mut().cast()
-    }
-
-    /// Returns a raw mutable pointer to the underlying C++ `WaitQueueBase`.
-    #[inline]
-    pub fn as_ptr(&self) -> *mut c_void {
-        self.as_raw().cast()
     }
 
     /// Returns the magic value of this wait queue.
     #[inline]
     pub fn magic(&self) -> u32 {
-        // SAFETY: `magic` is initialized on construction and only mutated during `teardown` after
-        // all threads have been dequeued and no new operations may be initiated on this queue.
+        // SAFETY: `magic` is initialized on construction and only mutated during
+        // `PinnedDrop::drop` after all threads have been dequeued and no new operations may be
+        // initiated on this queue.
         unsafe { *self.magic.get() }
-    }
-
-    /// Tears down a wait queue.
-    ///
-    /// This panics if any threads were waiting on this queue, because that
-    /// would indicate a race condition for most uses of wait queues. If a
-    /// thread is currently waiting, it could have been scheduled later, in
-    /// which case it would have called `block()` on an invalid wait
-    /// queue.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that this wait queue is being destroyed with no concurrent accesses
-    /// to `magic` or `collection`.
-    unsafe fn teardown(&self) {
-        self.debug_assert_magic_check();
-
-        // SAFETY: The caller guarantees exclusive teardown access to `collection`.
-        let proof = unsafe { ChainLockProof::assume_held_unchecked(self) };
-        let count = proof.count();
-        assert!(
-            count == 0,
-            "~WaitQueue() called on non-empty WaitQueue, count={}, magic={:#010x}",
-            count,
-            self.magic(),
-        );
-
-        // SAFETY: The caller guarantees exclusive teardown access to `magic`.
-        unsafe {
-            self.magic.get().write(0);
-        }
     }
 
     /// Wake a specific thread from a specific wait queue.
@@ -1567,10 +1426,40 @@ impl WaitQueueBase {
 
 #[pinned_drop]
 impl PinnedDrop for WaitQueueBase {
+    /// Tears down a wait queue.
+    ///
+    /// This panics if any threads were waiting on this queue, because that
+    /// would indicate a race condition for most uses of wait queues. If a
+    /// thread is currently waiting, it could have been scheduled later, in
+    /// which case it would have called `block()` on an invalid wait
+    /// queue.
     fn drop(self: Pin<&mut Self>) {
-        // SAFETY: `drop` has exclusive teardown access to `self`.
+        let this = self.as_ref().get_ref();
+        this.debug_assert_magic_check();
+
+        // SAFETY: `this`'s lock is not held, `this` is being torn down with no concurrent writes
+        // to `collection` (any waking CPU unwinding from `scheduler::unblock` no longer accesses
+        // `collection` after releasing `this.lock`), and `proof` is used only for a shared read
+        // (`count()`). `self.project()` cannot replace this access because projecting creates a
+        // unique (`&mut`) borrow of `magic` (an `Unpin` field), which would conflict if a waking
+        // CPU still holds a `&WaitQueueBase` shared borrow while unwinding from
+        // `scheduler::unblock`.
+        let proof = unsafe { ChainLockProof::assume_synchronized_read_only(this) };
+        let count = proof.count();
+        assert!(
+            count == 0,
+            "~WaitQueue() called on non-empty WaitQueue, count={}, magic={:#010x}",
+            count,
+            this.magic(),
+        );
+
+        // SAFETY: No other CPU reads or writes `magic` during teardown, and `this.magic.get()` is
+        // valid and aligned for writing a `u32`. `self.project()` / `UnsafeCell::get_mut()` cannot
+        // replace this write because they create a unique (`&mut`) borrow of `magic`, which would
+        // conflict if a waking CPU still holds a `&WaitQueueBase` shared borrow while unwinding
+        // from `scheduler::unblock` (whereas writing through `UnsafeCell::get()` does not).
         unsafe {
-            self.as_ref().get_ref().teardown();
+            this.magic.get().write(0);
         }
     }
 }
@@ -1584,11 +1473,6 @@ pub struct WaitQueue {
     #[pin]
     base: WaitQueueBase,
 }
-
-// Compile-time layout assertions against the C++ WaitQueue type via bindgen.
-static_assert!(size_of::<WaitQueue>() == size_of::<bindings::WaitQueue>());
-static_assert!(align_of::<WaitQueue>() == align_of::<bindings::WaitQueue>());
-static_assert!(offset_of!(WaitQueue, base) == offset_of!(bindings::WaitQueue, _base));
 
 // SAFETY: `WaitQueue` has no thread-local ownership invariants and is `!Unpin`, so ownership of a
 // pinned `WaitQueue` can be transferred across threads.
@@ -2186,18 +2070,6 @@ impl WaitQueue {
         })
     }
 
-    /// Domain-specific conversion: returns raw pointer for `WaitQueue`.
-    #[inline]
-    pub fn as_raw(&self) -> *mut bindings::WaitQueue {
-        (self as *const Self).cast_mut().cast()
-    }
-
-    /// Returns a raw mutable pointer to the underlying C++ `WaitQueue`.
-    #[inline]
-    pub fn as_ptr(&self) -> *mut c_void {
-        self.as_raw().cast()
-    }
-
     /// There are a limited number of operations which should never be done on a
     /// [`WaitQueue`] which happens to be an [`OwnedWaitQueue`]. Specifically, blocking.
     /// Blocking on an OWQ should always go through the OWQ specific
@@ -2297,9 +2169,10 @@ impl WaitQueue {
     /// [`WaitQueueBase::block_etc_postamble`].
     ///
     /// Separating the preamble from [`WaitQueueBase::block_etc_postamble`] allows callers (such as
-    /// C++ FFI entry points) to create and consume the `&WaitQueue` reference and [`OwnerGuard`]
-    /// entirely within a shorter lifetime before entering [`WaitQueueBase::block_etc_postamble`],
-    /// so that no `&WaitQueue` borrow lives across [`scheduler::block`].
+    /// `Event::wait_worker`, `Semaphore::wait`, and `TaskState::join`) to create and consume the
+    /// `&WaitQueue` reference and [`OwnerGuard`] entirely within a shorter lifetime before
+    /// entering [`WaitQueueBase::block_etc_postamble`], so that no `&WaitQueue` borrow lives
+    /// across [`scheduler::block`].
     ///
     /// # Safety
     ///
@@ -2640,28 +2513,6 @@ impl WaitQueue {
     }
 }
 
-/// C++ FFI entry point for `WaitQueueBase::~WaitQueueBase()`.
-///
-/// # Safety
-///
-/// `wait_queue` must be a valid non-null pointer to a live [`WaitQueueBase`] being destroyed,
-/// with exclusive access and no threads currently blocked in it.
-// SAFETY: Symbol name is unique across the kernel link unit and matches the C++ declaration in
-// `zircon/kernel/include/kernel/wait.h`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_wait_queue_base_destroy(wait_queue: *mut bindings::WaitQueueBase) {
-    debug_assert!(!wait_queue.is_null());
-    // SAFETY: The caller guarantees `wait_queue` points to a valid `WaitQueueBase` with exclusive
-    // access to `magic` and `collection` during teardown. Using `&WaitQueueBase` avoids forming a
-    // `Unique` (`&mut`) borrow over the queue if a waking CPU is still unwinding from
-    // `scheduler::unblock`.
-    let wq: &WaitQueueBase = unsafe { &*wait_queue.cast::<WaitQueueBase>() };
-    // SAFETY: `wq` is being torn down with no remaining waiters or concurrent mutations.
-    unsafe {
-        wq.teardown();
-    }
-}
-
 /// Timer callback adapter for [`WaitQueueBase::timeout_handler`].
 ///
 /// # Safety
@@ -2800,18 +2651,6 @@ mod tests {
         );
         expect_true!(wake_all_res == Some(0));
         expect_true!(wq_ref.lock().is_unlocked());
-    }
-
-    // TODO: Remove these test-only shims once C++ `WaitQueueCollection`'s `fbl::WAVLTree` read view
-    // is retired.
-    #[allow(improper_ctypes)]
-    unsafe extern "C" {
-        fn cpp_wait_queue_test_tree_size(collection: *const WaitQueueCollection) -> u32;
-        fn cpp_wait_queue_test_tree_front(collection: *const WaitQueueCollection) -> *const Thread;
-        fn cpp_wait_queue_test_tree_nth(
-            collection: *const WaitQueueCollection,
-            n: usize,
-        ) -> *const Thread;
     }
 
     const LOW_WEIGHT: SchedWeight = SchedWeight::from_raw(10 << 10);
@@ -3507,13 +3346,12 @@ mod tests {
         remove_three(&threads, &wq, clt_tag!("test_lock_all_remove_2"));
     }
 
-    /// Tests that the C++ `fbl::WAVLTree` view reads what the Rust tree mutated.
+    /// Tests `WaitQueueCollection` count, front, and in-order iteration across insert and remove.
     #[test]
-    fn test_cpp_view_compat() {
+    fn test_collection_iter_order() {
         let threads = TestThreads::<3>::new();
         unittest::assert_true!(threads.all_allocated());
         pin_init::stack_pin_init!(let wq = WaitQueue::init());
-        let (t0, t1, t2) = (threads.get(0), threads.get(1), threads.get(2));
 
         // Distinct finish times so the expected order is t1, t2, t0 regardless of address.
         // SAFETY: `threads` was just allocated; threads 0..3 are unqueued with no live references
@@ -3524,16 +3362,15 @@ mod tests {
             threads.reset_fair(2, LOW_WEIGHT, NOW - sched_ns(1));
         }
 
-        let mut empty_view = (u32::MAX, ThreadPtr::from(t0).as_ptr());
-        let mut full_view = (u32::MAX, ThreadPtr::from(t0).as_ptr());
-        let mut rust_front: Option<ThreadPtr> = None;
-        // The n-th thread per the C++ walk and per the Rust iterator, for n in 0..3, plus the
-        // past-the-end results of both.
-        let mut cpp_nth: [*const Thread; 4] = [core::ptr::null(); 4];
+        let (t0, t1, t2) = (threads.get(0), threads.get(1), threads.get(2));
+        let mut empty_state = (u32::MAX, false, Some(ThreadPtr::from(t0)), true);
+        let mut full_state = (u32::MAX, true, None);
+        // The n-th thread per the Rust iterator for n in 0..3, plus the past-the-end result.
         let mut rust_nth: [Option<*const Thread>; 4] = [None; 4];
+        let mut after_remove_state = (u32::MAX, false, Some(ThreadPtr::from(t0)), true);
         ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
-            clt_tag!("test_cpp_view_compat"),
+            clt_tag!("test_collection_iter_order"),
             |token| {
                 let mut wq_guard = OwnerGuard::new(&*wq, token);
                 let mut wq_proof = wq_guard.proof();
@@ -3542,53 +3379,37 @@ mod tests {
                 let mut t1_guard = OwnerGuard::acquire_or_backoff(t1, token).expect("uncontended");
                 let mut t2_guard = OwnerGuard::acquire_or_backoff(t2, token).expect("uncontended");
 
-                let empty_ptr: *const WaitQueueCollection = core::ptr::from_ref(&*wqc);
-                // SAFETY: `empty_ptr` points at the live collection whose queue lock `wq_guard`
-                // holds, with no intervening mutation; the shims only read.
-                empty_view = unsafe {
-                    (
-                        cpp_wait_queue_test_tree_size(empty_ptr),
-                        cpp_wait_queue_test_tree_front(empty_ptr),
-                    )
-                };
+                empty_state =
+                    (wqc.count(), wqc.is_empty(), wqc.peek_front(), wqc.iter().next().is_some());
 
-                // SAFETY: Each thread is a live test thread whose lock its `OwnerGuard` holds,
-                // and is not in any queue.
+                // SAFETY: `wq_guard` holds `wq`'s lock; each thread belongs to `threads` (alive
+                // for the entire test), has its lock held by its `OwnerGuard`, and is freshly
+                // initialized and not in any queue.
                 unsafe {
                     wqc.as_mut().insert(&mut t0_guard.proof());
                     wqc.as_mut().insert(&mut t1_guard.proof());
                     wqc.as_mut().insert(&mut t2_guard.proof());
                 }
 
-                // Re-derive the shared pointer after `insert` mutates `wqc` so the C++ reads use
-                // valid `SharedReadOnly` provenance.
-                let full_ptr: *const WaitQueueCollection = core::ptr::from_ref(&*wqc);
-                // SAFETY: `full_ptr` points at the live collection after all mutations above have
-                // completed, under `wq_guard`; the shims only read.
-                full_view = unsafe {
-                    (
-                        cpp_wait_queue_test_tree_size(full_ptr),
-                        cpp_wait_queue_test_tree_front(full_ptr),
-                    )
-                };
-                rust_front = wqc.peek_front();
-
+                full_state = (wqc.count(), wqc.is_empty(), wqc.peek_front());
                 {
                     let mut rust_order = wqc.iter();
-                    for n in 0..4 {
-                        // SAFETY: As for `full_view` above.
-                        cpp_nth[n] = unsafe { cpp_wait_queue_test_tree_nth(full_ptr, n) };
-                        rust_nth[n] = rust_order.next().map(core::ptr::from_ref);
+                    for slot in &mut rust_nth {
+                        *slot = rust_order.next().map(core::ptr::from_ref);
                     }
                 }
 
-                // SAFETY: Each thread is a member of `wqc` and its lock is held by its
-                // `OwnerGuard`.
+                // SAFETY: `wq_guard` holds `wq`'s lock, all queued nodes belong to `threads` and
+                // remain live, and each thread is currently a member of `wqc` with its lock held
+                // by its `OwnerGuard`.
                 unsafe {
                     wqc.as_mut().remove(&mut t0_guard.proof());
                     wqc.as_mut().remove(&mut t1_guard.proof());
                     wqc.as_mut().remove(&mut t2_guard.proof());
                 }
+
+                after_remove_state =
+                    (wqc.count(), wqc.is_empty(), wqc.peek_front(), wqc.iter().next().is_some());
 
                 t0_guard.release();
                 t1_guard.release();
@@ -3599,20 +3420,24 @@ mod tests {
             },
         );
 
-        expect_eq!(empty_view.0, 0u32);
-        expect_true!(empty_view.1.is_null());
+        expect_eq!(empty_state.0, 0u32);
+        expect_true!(empty_state.1);
+        expect_true!(empty_state.2.is_none());
+        expect_false!(empty_state.3);
 
-        expect_eq!(full_view.0, 3u32);
-        expect_true!(core::ptr::eq(full_view.1, t1));
-        expect_true!(same_thread(rust_front, t1));
+        expect_eq!(full_state.0, 3u32);
+        expect_false!(full_state.1);
+        expect_true!(same_thread(full_state.2, t1));
 
-        // The C++ in-order walk must match the Rust iteration order exactly.
-        for (expected, n) in [t1, t2, t0].into_iter().zip(0..3) {
-            expect_true!(core::ptr::eq(cpp_nth[n], expected));
-            expect_true!(rust_nth[n] == Some(core::ptr::from_ref(expected)));
+        for (expected, actual) in [t1, t2, t0].into_iter().zip(&rust_nth[..3]) {
+            expect_true!(*actual == Some(core::ptr::from_ref(expected)));
         }
-        expect_true!(cpp_nth[3].is_null());
         expect_true!(rust_nth[3].is_none());
+
+        expect_eq!(after_remove_state.0, 0u32);
+        expect_true!(after_remove_state.1);
+        expect_true!(after_remove_state.2.is_none());
+        expect_false!(after_remove_state.3);
     }
 
     // ---------------------------------------------------------------------------------------------

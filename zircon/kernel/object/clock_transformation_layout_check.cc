@@ -7,20 +7,19 @@
 #include <lib/arch/intrin.h>
 #include <lib/fasttime/clock.h>
 #include <lib/page/size.h>
-
-#include <platform/timer.h>
+#include <zircon/types.h>
 
 #include <ktl/enforce.h>
 
 namespace fasttime {
 
-// Supply the kernel specific implementation of ArchYield and reference timer
-// accessors in order to describe libfasttime's ClockTransformation class as the
-// kernel instantiates it.
+// Describe libfasttime's ClockTransformation class as the kernel instantiates
+// it. Only its layout is checked below, so the reference timer accessors are
+// declared but never defined or called.
 struct KernelClockTransformationAdapter {
   static inline void ArchYield() { arch::Yield(); }
-  static zx_instant_mono_ticks_t GetMonoTicks() { return current_mono_ticks(); }
-  static zx_instant_boot_ticks_t GetBootTicks() { return current_boot_ticks(); }
+  static zx_instant_mono_ticks_t GetMonoTicks();
+  static zx_instant_boot_ticks_t GetBootTicks();
 };
 
 // The clock transformation for a mappable clock lives in a page which is shared

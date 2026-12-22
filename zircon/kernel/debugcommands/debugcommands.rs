@@ -27,7 +27,7 @@ use crate::kernel::auto_preempt_disabler::AutoPreemptDisabler;
 #[cfg(sanitize = "shadow-call-stack")]
 use crate::kernel::thread::get_shadow_call_top;
 use crate::kernel::thread::{current_get, get_stack_base, get_stack_top, sleep_relative, spawn};
-use crate::kernel::types::PAddr;
+use crate::kernel::types::{PAddr, VAddr};
 use crate::platform_rs::timer::{DurationMono, InstantMono};
 use crate::thread_stack::internal::MACHINE_STACK_SIZE;
 use crate::top::debug::{assert_fail_msg, get_frame, rust_debug_crash_panic};
@@ -117,7 +117,7 @@ unsafe extern "C" fn cmd_display_mem(argc: c_int, argv: *const CmdArgs, _flags: 
     }
 
     // preflight the start address to see if it's mapped
-    if vaddr_to_paddr(with_exposed_provenance::<c_void>(address)).0 == 0 {
+    if vaddr_to_paddr(VAddr(address)).0 == 0 {
         kprintln!("ERROR: address 0x{:x} is unmapped", address);
         return -1;
     }

@@ -19,6 +19,9 @@
 #[cfg(not(debug_assertions))]
 compile_error!("kernel.phys must always enable debug_assertions");
 
+#[cfg(target_arch = "riscv64")]
+pub mod riscv64;
+
 mod boot_options;
 mod panic;
 
@@ -57,6 +60,26 @@ impl BootPayload {
     }
 }
 
+unsafe extern "C" {
+    /// Performs initial set-up dependent solely on CPU state, from
+    /// `<phys/runtime/main.h>`.
+    fn CppArchInitCpu();
+}
+
+/// Calls `CppArchInitCpu()` during entry.  Not part of the public API; only
+/// [`main!`] should call this.
+///
+/// # Safety
+///
+/// Must be called once, from `phys_entry`, before invoking the executable's
+/// main function.
+#[doc(hidden)]
+pub unsafe fn arch_init_cpu() {
+    // SAFETY: Per this function's safety contract, it is called once from
+    // `phys_entry` with the compiler ABI installed and interrupts masked.
+    unsafe { CppArchInitCpu() };
+}
+
 /// Defines the phys executable's entry point.
 ///
 /// `$main` is the executable's main function, of type
@@ -86,6 +109,9 @@ macro_rules! main {
             ptr: *mut ::core::ffi::c_void,
             ticks: $crate::EarlyTicks,
         ) -> ! {
+            // SAFETY: `phys_entry` is called once from `_start` with the
+            // compiler ABI installed and interrupts masked.
+            unsafe { $crate::arch_init_cpu() };
             let main: fn($crate::BootPayload, $crate::EarlyTicks) -> ! = $main;
             // SAFETY: `ptr` is the bootloader-provided argument to `_start`,
             // per this function's own safety contract, and this is the only

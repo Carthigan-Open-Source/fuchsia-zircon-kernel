@@ -14,13 +14,14 @@
 
 // Make sure ZbiMain can't be inlined into PhysMain via LTO, so that
 // tests will have a known machine-level backtrace to TestMain.
-[[gnu::noinline]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks ticks) {
+[[gnu::noinline]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks ticks,
+                               const ArchInitInfo& init_info) {
   // Early boot may have filled the screen with logs. Add a newline to
   // terminate any previous line, and another newline to leave a blank.
   printf("\n\n");
 
   // Run the test.
-  int status = TestMain(zbi_ptr, ktl::move(zbi), ticks);
+  int status = TestMain(zbi_ptr, ktl::move(zbi), ticks, init_info);
   if (status == 0) {
     printf("\n*** Test succeeded ***\n%s\n\n", BOOT_TEST_SUCCESS_STRING);
   } else {

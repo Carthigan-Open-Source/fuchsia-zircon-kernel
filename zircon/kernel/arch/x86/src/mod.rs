@@ -12,7 +12,6 @@ mod arch_ops;
 pub mod bootstrap16;
 mod bootstrap16_ffi;
 pub mod cache;
-mod cache_ffi;
 pub mod cpuid;
 pub mod crashlog;
 pub mod debugger;
@@ -23,7 +22,6 @@ mod exceptions_ffi;
 #[cfg(ktest)]
 mod fake_msr_access;
 pub mod feature;
-mod feature_ffi;
 pub mod handoff;
 mod handoff_ffi;
 mod hwp;
@@ -65,9 +63,10 @@ pub mod x86;
 
 pub use arch::{
     arch_enter_idle_state, arch_flush_state_and_halt, early_init as arch_early_init,
-    init as arch_init, late_init_percpu as arch_late_init_percpu, prevm_init as arch_prevm_init,
+    enter_uspace as arch_enter_uspace, init as arch_init,
+    late_init_percpu as arch_late_init_percpu, prepare_uspace as arch_prepare_uspace,
+    prevm_init as arch_prevm_init,
 };
-pub use arch_ffi::{arch_enter_uspace, arch_prepare_uspace};
 pub use arch_ops::{
     arch_cpu_features, arch_cpu_sve_features, arch_disable_ints, arch_enable_ints,
     arch_interrupt_restore, arch_interrupt_save, arch_ints_disabled, arch_vm_features,
@@ -97,11 +96,12 @@ pub use spinlock::{
 pub use thread::{
     ArchThread, arch_get_current_compiler_thread_pointer, arch_get_current_thread,
     context_switch as arch_context_switch, dump_thread as arch_dump_thread,
+    reset_suspended_general_regs as arch_reset_suspended_general_regs,
+    restore_user_state as arch_restore_user_state, save_user_state as arch_save_user_state,
+    set_suspended_general_regs as arch_set_suspended_general_regs,
+    thread_construct_first as arch_thread_construct_first,
     thread_get_blocked_fp as arch_thread_get_blocked_fp,
-};
-pub use thread_ffi::{
-    arch_reset_suspended_general_regs, arch_restore_user_state, arch_save_user_state,
-    arch_set_suspended_general_regs, arch_thread_construct_first, arch_thread_initialize,
+    thread_initialize as arch_thread_initialize,
 };
 pub use user_copy::{
     arch_copy_from_user, arch_copy_from_user_capture_faults, arch_copy_to_user,
@@ -287,9 +287,7 @@ zr::static_assert!(core::mem::offset_of!(SyscallRegs, rip) == 120);
 zr::static_assert!(core::mem::offset_of!(SyscallRegs, rflags) == 128);
 zr::static_assert!(core::mem::offset_of!(SyscallRegs, rsp) == 136);
 
-/// Entry state for a thread.
-#[allow(unused_imports)]
-pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
+use super::{GeneralRegsSource, UserEntryState};
 
 /// Virtual address where the kernel address space begins.
 /// Below this is the user address space.

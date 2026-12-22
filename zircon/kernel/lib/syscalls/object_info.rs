@@ -8,7 +8,7 @@ use crate::kernel::mp::is_cpu_online;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler::get_projected_cpu_stats;
 use crate::object::{
-    BusTransactionInitiatorDispatcher, ClockDispatcher, Dispatcher, DispatcherOps, HandleValue,
+    BusTransactionInitiatorDispatcher, ClockDispatcher, Dispatcher, HandleValue,
     InterruptDispatcher, IoBufferDispatcher, JobDispatcher, JobEnumerator, MsiDispatcher,
     ProcessDispatcher, ProcessState, ResourceDispatcher, SocketDispatcher, StreamDispatcher,
     ThreadDispatcher, TimerDispatcher, VcpuDispatcher, VmAddressRegionDispatcher,

@@ -49,28 +49,6 @@
 //! syntax-checks the arguments inside the macro block, but eliminates the dead
 //! branch during compilation. Therefore, disabled trace statements incur zero
 //! runtime CPU cost and generate zero string data in `.rodata`.
-//!
-//! # Porting from C++ (`trace.h`)
-//!
-//! When porting C++ kernel code that uses `zircon/kernel/include/trace.h`
-//! (`#define LOCAL_TRACE 0`, `LTRACE_ENTRY`, `LTRACEF`, etc.), trace logging
-//! statements should be preserved using this crate.
-//!
-//! The table below maps C++ `trace.h` macros to their Rust `ltrace` equivalents:
-//!
-//! * `TRACE_ENTRY` -> [`trace_entry!`]
-//! * `TRACE_EXIT` -> [`trace_exit!`]
-//! * `TRACE_ENTRY_OBJ` -> [`trace_entry_obj!`]
-//! * `TRACE_EXIT_OBJ` -> [`trace_exit_obj!`]
-//! * `TRACE` -> [`trace!`]
-//! * `TRACEF(str, x...)` -> [`tracef!`]
-//! * `LTRACE_ENTRY` -> [`ltrace_entry!`]
-//! * `LTRACE_EXIT` -> [`ltrace_exit!`]
-//! * `LTRACE_ENTRY_OBJ` -> [`ltrace_entry_obj!`]
-//! * `LTRACE_EXIT_OBJ` -> [`ltrace_exit_obj!`]
-//! * `LTRACE` -> [`ltrace!`]
-//! * `LTRACEF(x...)` -> [`ltracef!`]
-//! * `LTRACEF_LEVEL(lvl, x...)` -> [`ltracef_level!`]
 
 #[doc(hidden)]
 pub use crate::KernelConsoleWriter;

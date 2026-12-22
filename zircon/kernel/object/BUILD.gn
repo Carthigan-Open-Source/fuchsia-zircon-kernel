@@ -4,46 +4,23 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 source_set("object") {
-  public_deps = [ ":headers" ]
-
-  sources = [
-    "clock_transformation_layout_check.cc",
-    "process_dispatcher_ffi.cc",
-  ]
+  sources = [ "clock_transformation_layout_check.cc" ]
   deps = [
     ":object-rs",
     "//zircon/kernel/dev/iommu",
     "//zircon/kernel/hypervisor",
     "//zircon/kernel/lib/arch",
     "//zircon/kernel/lib/fasttime:headers",
-    "//zircon/kernel/lib/fbl",
     "//zircon/kernel/lib/ktl",
-    "//zircon/kernel/lib/object-constants",
     "//zircon/kernel/lib/page",
     "//zircon/system/ulib/zx",
   ]
   if (current_cpu == "arm64") {
     deps += [ "//zircon/kernel/dev/iommu/arm_smmu" ]
   }
-}
-
-library_headers("headers") {
-  headers = []
-  public_deps = [
-    # <object/shareable_process_state.h> has #include <ktl/atomic.h>.
-    "//zircon/kernel/lib/ktl:headers",
-
-    # <object/handle_table.h> and <object/futex_context.h> have #include
-    # <lib/object-constants.h>.
-    "//zircon/kernel/lib/object-constants:headers",
-
-    # <object/shareable_process_state.h> has #include <vm/vm_aspace.h>.
-    "//zircon/kernel/vm:headers",
-  ]
 }
 
 kernel_rust_mod("object-rs") {
@@ -63,7 +40,6 @@ kernel_rust_mod("object-rs") {
     "executor.rs",
     "fifo_dispatcher.rs",
     "futex_context.rs",
-    "futex_context_ffi.rs",
     "guest_dispatcher.rs",
     "handle.rs",
     "handle_table.rs",
@@ -87,7 +63,6 @@ kernel_rust_mod("object-rs") {
     "pinned_memory_token_dispatcher.rs",
     "port_dispatcher.rs",
     "process_dispatcher.rs",
-    "process_dispatcher_ffi.rs",
     "profile_dispatcher.rs",
     "resource.rs",
     "resource_dispatcher.rs",

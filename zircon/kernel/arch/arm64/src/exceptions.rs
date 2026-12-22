@@ -49,7 +49,7 @@ use crate::arch_rs::{disable_ints, enable_ints};
 use crate::counters;
 use crate::kernel::interrupt::{IntHandlerSavedState, int_handler_finish, int_handler_start};
 use crate::kernel::stats::inc_page_faults;
-use crate::kernel::thread::{current_get, preempt, process_pending_signals};
+use crate::kernel::thread::{Thread, current_get, preempt, process_pending_signals};
 use crate::pdev_interrupt::platform_irq;
 use crate::platform_rs::power::{
     PlatformHaltAction, ZirconCrashReason, platform_halt, platform_panic_start,
@@ -1147,20 +1147,6 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     unsafe { process_pending_signals(GeneralRegsSource::Iframe, iframe.cast()) };
 }
 
-/// Processes the current thread's pending signals on its way back to user mode.
-///
-/// Called from C++ (`ThreadDispatcher::StartRoutine`).
-///
-/// # Safety
-///
-/// Same preconditions as [`iframe_process_pending_signals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: The caller upholds the `iframe_process_pending_signals` preconditions, which are
-    // this function's own.
-    unsafe { iframe_process_pending_signals(iframe) };
-}
-
 /// Dumps `context` to the console, with the bottom of the user stack if it is readable.
 ///
 /// # Safety
@@ -1298,11 +1284,15 @@ pub unsafe fn arch_dispatch_user_policy_exception(
 ///
 /// # Safety
 ///
-/// As for [`arch_set_suspended_general_regs`], and `thread`'s debug state is the caller's too.
-/// `context.frame` is null or stays valid until [`arch_remove_exception_context`].
+/// - `thread` must point to a live [`Thread`] with exclusive access to its
+///   `suspended_general_regs` and `debug_state` fields (holding `thread.lock()`), and
+///   `suspended_general_regs` must currently be null if `context.frame` is non-null.
+/// - `context.frame` must be null or a properly aligned pointer to a live, initialized, writable
+///   [`Iframe`] with no conflicting Rust references that remains valid until
+///   [`arch_remove_exception_context`] is called or the thread exits.
 #[must_use]
 pub unsafe fn arch_install_exception_context(
-    thread: *mut c_void,
+    thread: *mut Thread,
     context: &ArchExceptionContext,
 ) -> bool {
     if context.frame.is_null() {
@@ -1311,13 +1301,15 @@ pub unsafe fn arch_install_exception_context(
         return false;
     }
 
-    // SAFETY: The caller guarantees `thread` and the frame, which is non-null.
+    // SAFETY: The caller guarantees `thread` is live with exclusive access to
+    // `suspended_general_regs` (currently null) and `context.frame` is a non-null, aligned, live,
+    // initialized, writable `Iframe` valid until `arch_remove_exception_context` or thread exit.
     unsafe {
         arch_set_suspended_general_regs(thread, GeneralRegsSource::Iframe, context.frame.cast())
     };
     // SAFETY: The caller guarantees `thread` and access to its debug state, and `thread_arch`
     // only offsets the pointer.
-    let arch = unsafe { thread_arch(thread.cast()) };
+    let arch = unsafe { thread_arch(thread) };
     // SAFETY: As above.
     unsafe { (*arch).debug_state.esr = context.esr };
     // SAFETY: As above.
@@ -1329,8 +1321,9 @@ pub unsafe fn arch_install_exception_context(
 ///
 /// # Safety
 ///
-/// As for [`arch_reset_suspended_general_regs`].
-pub unsafe fn arch_remove_exception_context(thread: *mut c_void) {
+/// As for [`arch_reset_suspended_general_regs`]: `thread` must point to a live [`Thread`] with
+/// exclusive access to its `suspended_general_regs` field (holding `thread.lock()`).
+pub unsafe fn arch_remove_exception_context(thread: *mut Thread) {
     // SAFETY: The caller's guarantees are the callee's.
     unsafe { arch_reset_suspended_general_regs(thread) };
 }

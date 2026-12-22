@@ -36,6 +36,9 @@ struct ArchPatchInfo {
   // This selects the "lse/...", "lse-a55/...", or "llsc/..." alternative for
   // each of the -moutline-atomics functions (never kAuto).
   Arm64Atomics atomics = Arm64Atomics::kLlsc;
+
+  // True if the SMCCC conduit is HVC rather than SMC.
+  bool smccc_use_hvc = false;
 };
 
 // This holds (or points to) all arm64-specific data that is handed off from

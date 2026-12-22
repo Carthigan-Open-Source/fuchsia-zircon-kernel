@@ -7,17 +7,22 @@
 use super::current::current_get;
 use super::lifecycle::{DEFAULT_PRIORITY, create_etc};
 use super::preempt::preempt_hard_disabled;
-use super::{Thread, ThreadPtr};
+use super::{ContextSwitchFn, MigrateFn, Thread, ThreadPtr};
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{blocking_disallowed, curr_cpu_num, ints_disabled};
 use crate::kconcurrent::assert_no_transaction_active;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler;
+use crate::kernel::scheduler_state::{HIGHEST_PRIORITY, LOWEST_PRIORITY};
+use crate::kernel::types::cpu_mask_t;
 use crate::platform_rs::timer::InstantMono;
+use crate::vm::vm_aspace::VmAspace;
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt;
-use core::mem::{ManuallyDrop, align_of, size_of};
+use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 use core::ptr::NonNull;
+use kalloc::prelude::*;
 use zx_status::Status;
 
 /// Outlined cold panic path for context-assertion failures so callers avoid inline formatting
@@ -57,6 +62,28 @@ pub(super) fn assert_blockable_context(op: &str) {
         panic_invalid_context(
             op,
             "called with interrupts disabled, blocking disallowed, or spinlocks held",
+        );
+    }
+    // Interrupts are enabled above, which excludes any active `ChainLockTransaction` per
+    // `KernelTransactionHooks`.
+}
+
+/// Verifies that a returning kernel thread entry point leaves the current CPU in normal blockable
+/// thread context suitable for `rust_thread_trampoline` -> `current_exit`.
+///
+/// # Safety-usable invariant
+///
+/// If this function returns normally:
+///
+/// - `!ints_disabled()`, `!blocking_disallowed()`, and `num_spinlocks_held() == 0`.
+/// - No `ChainLockTransaction` (and therefore no `Thread` chain lock) is active on the current CPU.
+#[inline(never)]
+pub(super) fn assert_thread_exit_context(op: &str) {
+    if ints_disabled() || blocking_disallowed() || num_spinlocks_held() != 0 {
+        core::hint::cold_path();
+        panic_invalid_context(
+            op,
+            "returned with interrupts disabled, blocking disallowed, or spinlocks held",
         );
     }
     // Interrupts are enabled above, which excludes any active `ChainLockTransaction` per
@@ -216,38 +243,54 @@ zr::static_assert!(align_of::<Option<NewThreadHandle>>() == align_of::<*mut Thre
 // thread (its `entry`/`arg` contract is safe to execute on any thread), and `Drop`
 // (`ThreadPtr::forget`) may be invoked from any blockable kernel thread.
 unsafe impl Send for NewThreadHandle {}
-// SAFETY: `NewThreadHandle` has no interior mutability; its only `&self` operations (`as_raw` and
-// `Debug::fmt`) copy/format the `NonNull<Thread>` pointer without dereferencing `self.raw`, and
-// `raw` stays alive while `&self` is borrowed because all consuming transitions take `self` by
-// value.
+// SAFETY: `NewThreadHandle` has no interior mutability; its public `&self` operations (`as_raw`
+// and `Debug::fmt`) copy/format the `NonNull<Thread>` pointer without dereferencing `self.raw`,
+// the private `as_thread` exposes only `&Thread` (and `Thread: Sync`), and `raw` stays alive
+// while `&self` is borrowed because all consuming transitions take `self` by value.
 unsafe impl Sync for NewThreadHandle {}
 
 impl NewThreadHandle {
-    /// Shared core of [`ThreadBuilder::create_raw`]: checks blockable context and creates an
-    /// unstarted kernel thread with [`DEFAULT_PRIORITY`].
+    /// Shared non-generic core of [`ThreadBuilder::create_raw`]: checks blockable context and
+    /// creates an unstarted kernel thread without spilling unused optional builder fields onto the
+    /// caller's stack.
+    ///
+    /// Passing `custom_profile` as `Option<&scheduler::BaseProfile>` alongside `priority` keeps
+    /// all arguments in scalar registers on both x86_64 and aarch64.
     ///
     /// # Safety
     ///
     /// Same as [`ThreadBuilder::create_raw`].
+    ///
+    /// If these preconditions hold and this function returns `Ok`, the returned `NewThreadHandle`
+    /// is in `ThreadStateKind::Initial` with no migration or context-switch callback registered
+    /// yet, and the current CPU remains in blockable context (`!ints_disabled()`,
+    /// `!blocking_disallowed()`, `num_spinlocks_held() == 0`, no active `ChainLockTransaction`).
     #[inline(never)]
     unsafe fn create_raw(
         name: &[u8],
+        priority: i32,
+        custom_profile: Option<&scheduler::BaseProfile>,
         entry: unsafe extern "C" fn(*mut c_void) -> i32,
         arg: *mut c_void,
     ) -> Result<Self, Status> {
         assert_blockable_context("ThreadBuilder::create_raw");
 
-        const DEFAULT_PROFILE: scheduler::BaseProfile =
-            scheduler::BaseProfile::new_fair(DEFAULT_PRIORITY);
+        let fair_profile;
+        let profile = match custom_profile {
+            Some(profile) => profile,
+            None => {
+                fair_profile = scheduler::BaseProfile::new_fair(priority);
+                &fair_profile
+            }
+        };
 
         // SAFETY: `t` is null so `create_etc` allocates a `Thread` with
         // `THREAD_FLAG_FREE_STRUCT`; `entry` and `arg` are guaranteed valid by the caller;
         // `alt_trampoline` is `None`; and `assert_blockable_context` established
         // `!ints_disabled()`, `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
         // `ChainLockTransaction`.
-        let ptr = unsafe {
-            create_etc(core::ptr::null_mut(), name, Some(entry), arg, &DEFAULT_PROFILE, None)
-        }?;
+        let ptr =
+            unsafe { create_etc(core::ptr::null_mut(), name, Some(entry), arg, profile, None) }?;
 
         // `create_etc` with null `t` returned a uniquely owned heap-allocated `Thread` in
         // `ThreadStateKind::Initial` linked in `THREAD_LIST` with no attached `VmAspace` or
@@ -255,6 +298,49 @@ impl NewThreadHandle {
         // sound to execute and leave the thread in normal blockable context on return, satisfying
         // `NewThreadHandle`'s safety invariant.
         Ok(Self { raw: ptr.0 })
+    }
+
+    /// Returns a shared reference to the underlying `Thread`.
+    ///
+    /// Kept private for encapsulation so callers go through handle context checks. Sound because
+    /// `self` owns a live `Thread` that cannot be destroyed while `&self` is borrowed, no `&mut
+    /// Thread` exists while it is live, and every post-publication mutable field of `Thread` lives
+    /// inside `UnsafeCell` (`KCell`, `zr::Opaque`) or atomics.
+    #[inline]
+    fn as_thread(&self) -> &Thread {
+        // SAFETY: `self.raw` is non-null, aligned, and points to a live, initialized `Thread`
+        // that stays alive for the entire `&self` borrow (all consuming transitions take `self`
+        // by value). No `&mut Thread` exists while the thread is live, and every field mutated
+        // after publication lives behind `UnsafeCell` or atomics, so concurrent `&mut` borrows of
+        // interior-mutable subfields do not alias `&Thread`.
+        unsafe { self.raw.as_ref() }
+    }
+
+    /// Attaches `aspace` as the active address space of this unstarted thread.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `aspace` meets the requirements that [`VmAspace::attach_to_thread`]'s `# Safety` section
+    ///   places on `this`, for as long as it is assigned to the thread.
+    /// - No spinlock or `ChainLockTransaction` is active on the current CPU.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an address space is already attached to this thread.
+    #[inline(never)]
+    unsafe fn attach_aspace_inner(&mut self, aspace: NonNull<VmAspace>) {
+        assert!(
+            !self.as_thread().has_aspace(),
+            "NewThreadHandle::attach_aspace called when an address space is already attached"
+        );
+        // SAFETY: `self.raw` points to a live `Thread` that has not started running
+        // (`NewThreadHandle`'s field invariant) and `&mut self` excludes concurrent attachment;
+        // `aspace` meets `VmAspace::attach_to_thread`'s requirements on `this`, and no
+        // `ChainLockTransaction` is active on this CPU (both per this function's `# Safety`
+        // contract).
+        unsafe { VmAspace::attach_to_thread(aspace, ThreadPtr(self.raw)) };
     }
 
     /// Returns a non-owning raw [`ThreadPtr`] to the underlying thread.
@@ -390,6 +476,49 @@ unsafe impl Send for ThreadHandle {}
 unsafe impl Sync for ThreadHandle {}
 
 impl ThreadHandle {
+    /// Returns a shared reference to the underlying `Thread`.
+    ///
+    /// Kept private for encapsulation so callers go through handle context checks. Sound because
+    /// `self` owns a live `Thread` that cannot be destroyed while `&self` is borrowed, no `&mut
+    /// Thread` exists while it is live, and every post-publication mutable field of `Thread` lives
+    /// inside `UnsafeCell` (`KCell`, `zr::Opaque`) or atomics.
+    #[inline]
+    fn as_thread(&self) -> &Thread {
+        // SAFETY: `self.raw` is non-null, aligned, and points to a live, initialized `Thread`
+        // that stays alive for the entire `&self` borrow (all consuming transitions take `self`
+        // by value). No `&mut Thread` exists while the thread is live, and every field mutated
+        // after publication lives behind `UnsafeCell` or atomics, so concurrent `&mut` borrows of
+        // interior-mutable subfields do not alias `&Thread`.
+        unsafe { self.raw.as_ref() }
+    }
+
+    /// Attaches `aspace` as the active address space of this unstarted thread.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `aspace` meets the requirements that [`VmAspace::attach_to_thread`]'s `# Safety` section
+    ///   places on `this`, for as long as it is assigned to the thread.
+    /// - No spinlock or `ChainLockTransaction` is active on the current CPU.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an address space is already attached to this thread.
+    #[inline(never)]
+    unsafe fn attach_aspace_inner(&mut self, aspace: NonNull<VmAspace>) {
+        assert!(
+            !self.as_thread().has_aspace(),
+            "NewThreadHandle::attach_aspace called when an address space is already attached"
+        );
+        // SAFETY: `self.raw` points to a live `Thread` that has not started running
+        // (`NewThreadHandle`'s field invariant) and `&mut self` excludes concurrent attachment;
+        // `aspace` meets `VmAspace::attach_to_thread`'s requirements on `this`, and no
+        // `ChainLockTransaction` is active on this CPU (both per this function's `# Safety`
+        // contract).
+        unsafe { VmAspace::attach_to_thread(aspace, ThreadPtr(self.raw)) };
+    }
+
     /// Returns a non-owning raw [`ThreadPtr`] to the underlying thread.
     ///
     /// Lifecycle ownership remains with `self`; callers must not pass the returned pointer to
@@ -550,11 +679,51 @@ impl Drop for ThreadHandle {
     }
 }
 
+/// Outlined cold panic for internal invariants of the generic `ThreadBuilder::run` and
+/// `ThreadBuilder::spawn_detached` trampolines, shared so each monomorphization does not carry
+/// its own panic formatting.
+#[cold]
+#[inline(never)]
+fn panic_run_task_invariant(msg: &str) -> ! {
+    panic!("{msg}");
+}
+
 /// Builder for configuring and creating kernel threads.
-#[must_use = "ThreadBuilder does nothing until create_raw is called"]
-#[derive(Debug)]
+///
+/// Consolidates thread name, scheduling profile/priority, hard/soft CPU affinity, migration and
+/// context-switch callbacks, and optional address space attachment behind a single typestate-safe
+/// API.
+#[must_use = "ThreadBuilder does nothing until create_raw, create_stateless, spawn_detached, \
+              or run is called"]
 pub struct ThreadBuilder<'a> {
     name: &'a [u8],
+    priority: i32,
+    custom_profile: Option<&'a scheduler::BaseProfile>,
+    hard_affinity: Option<cpu_mask_t>,
+    soft_affinity: Option<cpu_mask_t>,
+    migrate_fn: Option<MigrateFn>,
+    context_switch_fn: Option<ContextSwitchFn>,
+    // Safety invariant: if `Some(aspace)`, the caller of `attach_aspace` guaranteed that `aspace`
+    // points to a valid, live, initialized, undestroyed `Type::User` or `Type::LowKernel`
+    // `VmAspace` that remains undestroyed and is statically allocated or kept alive by an external
+    // strong `RefPtr<VmAspace>` until the created thread is forgotten unstarted, is joined after
+    // exit, or (if detached) finishes its final context switch and destruction.
+    aspace: Option<NonNull<VmAspace>>,
+}
+
+impl fmt::Debug for ThreadBuilder<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ThreadBuilder")
+            .field("name", &self.name)
+            .field("priority", &self.custom_profile.is_none().then_some(self.priority))
+            .field("has_custom_profile", &self.custom_profile.is_some())
+            .field("hard_affinity", &self.hard_affinity)
+            .field("soft_affinity", &self.soft_affinity)
+            .field("has_migrate_fn", &self.migrate_fn.is_some())
+            .field("has_context_switch_fn", &self.context_switch_fn.is_some())
+            .field("has_aspace", &self.aspace.is_some())
+            .finish()
+    }
 }
 
 impl<'a> ThreadBuilder<'a> {
@@ -567,10 +736,104 @@ impl<'a> ThreadBuilder<'a> {
     /// Starts configuring a new kernel thread with raw byte `name` and [`DEFAULT_PRIORITY`].
     #[inline(always)]
     pub const fn new_bytes(name: &'a [u8]) -> Self {
-        Self { name }
+        Self {
+            name,
+            priority: DEFAULT_PRIORITY,
+            custom_profile: None,
+            hard_affinity: None,
+            soft_affinity: None,
+            migrate_fn: None,
+            context_switch_fn: None,
+            aspace: None,
+        }
+    }
+
+    /// Sets a fair scheduling profile with the given `priority` (`0..=31`).
+    ///
+    /// Replaces any profile set earlier with [`Self::profile`]: the last of the two calls wins.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `priority` is outside [`LOWEST_PRIORITY`]..=[`HIGHEST_PRIORITY`].
+    #[inline(always)]
+    pub const fn priority(mut self, priority: i32) -> Self {
+        assert!(
+            priority >= LOWEST_PRIORITY && priority <= HIGHEST_PRIORITY,
+            "ThreadBuilder::priority out of range"
+        );
+        self.priority = priority;
+        self.custom_profile = None;
+        self
+    }
+
+    /// Sets an explicit scheduling base `profile` (fair or deadline).
+    ///
+    /// Replaces any priority set earlier with [`Self::priority`]: the last of the two calls wins.
+    #[inline(always)]
+    pub const fn profile(mut self, profile: &'a scheduler::BaseProfile) -> Self {
+        self.custom_profile = Some(profile);
+        self
+    }
+
+    /// Sets the hard CPU affinity mask before the thread starts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `mask` is `0` (and thread creation/scheduling will also panic in debug builds or
+    /// when the scheduler places the thread if `mask` contains no active CPUs).
+    #[inline(always)]
+    pub const fn cpu_affinity(mut self, mask: cpu_mask_t) -> Self {
+        assert!(mask != 0, "ThreadBuilder::cpu_affinity mask must be non-zero");
+        self.hard_affinity = Some(mask);
+        self
+    }
+
+    /// Sets the soft CPU affinity mask before the thread starts.
+    #[inline(always)]
+    pub const fn soft_cpu_affinity(mut self, mask: cpu_mask_t) -> Self {
+        self.soft_affinity = Some(mask);
+        self
+    }
+
+    /// Installs a migration callback before the thread starts.
+    #[inline(always)]
+    pub fn migrate_fn(mut self, migrate_fn: MigrateFn) -> Self {
+        self.migrate_fn = Some(migrate_fn);
+        self
+    }
+
+    /// Installs a context-switch callback before the thread starts.
+    #[inline(always)]
+    pub fn context_switch_fn(mut self, context_switch_fn: ContextSwitchFn) -> Self {
+        self.context_switch_fn = Some(context_switch_fn);
+        self
+    }
+
+    /// Attaches `aspace` as the thread's active address space before the thread starts.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure that:
+    ///
+    /// - `aspace` points to a valid, live, initialized, undestroyed `Type::User` or
+    ///   `Type::LowKernel` [`VmAspace`] (never `Type::Kernel` or `Type::GuestPhysical`, as
+    ///   required by `vmm::context_switch`).
+    /// - `aspace` remains undestroyed and is either statically allocated (e.g., a
+    ///   `Type::LowKernel` EFI address space) or kept alive by an external strong
+    ///   `fbl::RefPtr<VmAspace>` reference (so `VmAspace::clone_from_ptr` /
+    ///   `Thread::get_aspace_ref` may soundly increment its reference count) until the created
+    ///   thread is forgotten while unstarted, is joined after exit, or (if detached via
+    ///   [`NewThreadHandle::detach_and_resume`], [`Self::spawn_detached`], or
+    ///   [`ThreadHandle::detach`]) has completed its final context switch and been destroyed.
+    #[inline(always)]
+    pub const unsafe fn attach_aspace(mut self, aspace: NonNull<VmAspace>) -> Self {
+        self.aspace = Some(aspace);
+        self
     }
 
     /// Creates a [`NewThreadHandle`] executing raw entry point `entry(arg)`.
+    ///
+    /// Applies any configured affinity, callbacks, and address space before returning.
     ///
     /// # Errors
     ///
@@ -597,14 +860,313 @@ impl<'a> ThreadBuilder<'a> {
     ///
     /// Panics if interrupts are disabled, if blocking is disallowed, if any spinlock is held, or
     /// if a `ChainLockTransaction` is active on the current CPU.
+    // Always inline so LLVM constant-folds unused `None` builder options, eliminates spilling the
+    // `ThreadBuilder` struct onto the caller's stack on x86_64/aarch64, and lets `--gc-sections`
+    // drop unreferenced `#[inline(never)]` option setters (e.g. `set_migrate_fn_inner`).
     #[inline(always)]
     pub unsafe fn create_raw(
         self,
         entry: unsafe extern "C" fn(*mut c_void) -> i32,
         arg: *mut c_void,
     ) -> Result<NewThreadHandle, Status> {
-        // SAFETY: Forwarded from the caller; `NewThreadHandle::create_raw` checks blockable
-        // context.
-        unsafe { NewThreadHandle::create_raw(self.name, entry, arg) }
+        // SAFETY: Forwarded from `ThreadBuilder::create_raw`'s `# Safety` contract;
+        // `NewThreadHandle::create_raw` enforces blockable context at runtime.
+        let mut thread = unsafe {
+            NewThreadHandle::create_raw(self.name, self.priority, self.custom_profile, entry, arg)
+        }?;
+
+        // Every setter below acts on the live, unstarted `Thread` owned by the local `thread`,
+        // which stays live and linked in `THREAD_LIST` (`NewThreadHandle`'s field invariant)
+        // until `thread` is returned.
+        if let Some(mask) = self.hard_affinity {
+            // SAFETY: `thread.raw` points to the live `Thread` owned by `thread`.
+            // `NewThreadHandle::create_raw` returned in blockable context (its postcondition), so
+            // no spinlock (and therefore no scheduler queue lock) is held and no
+            // `ChainLockTransaction` (and therefore no thread lock) is active.
+            let _ = unsafe { ThreadPtr(thread.raw).set_cpu_affinity(mask) };
+        }
+        if let Some(mask) = self.soft_affinity {
+            // SAFETY: `thread.raw` points to the live `Thread` owned by `thread` and has no
+            // migration callback registered yet (`NewThreadHandle::create_raw`'s postcondition),
+            // so by `ThreadPtr::set_cpu_affinity`'s postcondition the current CPU is still in
+            // blockable context: no spinlock is held and no `ChainLockTransaction` is active.
+            let _ = unsafe { ThreadPtr(thread.raw).set_soft_cpu_affinity(mask) };
+        }
+        if let Some(migrate_fn) = self.migrate_fn {
+            // SAFETY: `thread` stays linked in `THREAD_LIST` (`NewThreadHandle`'s field
+            // invariant) and has no migration callback registered yet
+            // (`NewThreadHandle::create_raw`'s postcondition), so by the postconditions of
+            // `ThreadPtr::set_cpu_affinity` and `ThreadPtr::set_soft_cpu_affinity` the current
+            // CPU is still in blockable context: no lock, spinlock, or `ChainLockTransaction` is
+            // held.
+            unsafe { thread.as_thread().set_migrate_fn_inner(Some(migrate_fn), false) };
+        }
+        if let Some(context_switch_fn) = self.context_switch_fn {
+            thread.as_thread().set_context_switch_fn(Some(context_switch_fn));
+        }
+        if let Some(aspace) = self.aspace {
+            // SAFETY: `aspace` meets `ThreadBuilder::attach_aspace`'s `# Safety` contract (the
+            // `aspace` field's safety invariant), which covers what `VmAspace::attach_to_thread`
+            // requires of `this`. `Thread::set_context_switch_fn` replaced no existing callback,
+            // so by its `# Safety-usable invariant` (and the postconditions of the setters above)
+            // the current CPU is still in blockable context: no spinlock is held and no
+            // `ChainLockTransaction` is active.
+            unsafe { thread.attach_aspace_inner(aspace) };
+        }
+
+        Ok(thread)
+    }
+
+    /// Creates a [`NewThreadHandle`] executing a stateless Rust function `entry` with no
+    /// additional heap allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Status::NO_MEMORY`] (or the underlying `OwnedWaitQueuePool` / kernel stack
+    /// initialization error) if thread allocation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are disabled, if blocking is disallowed, if any spinlock is held, or
+    /// if a `ChainLockTransaction` is active on the current CPU.
+    ///
+    /// The new thread panics if `entry` returns with interrupts disabled, blocking disallowed, or
+    /// a spinlock held.
+    #[inline(always)]
+    pub fn create_stateless(self, entry: fn() -> i32) -> Result<NewThreadHandle, Status> {
+        zr::static_assert!(size_of::<fn() -> i32>() == size_of::<*mut c_void>());
+
+        /// # Safety
+        ///
+        /// `arg` must have been created by casting a valid `fn() -> i32` function pointer to
+        /// `*mut c_void` in [`ThreadBuilder::create_stateless`].
+        unsafe extern "C" fn stateless_trampoline(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` was cast from a valid `fn() -> i32` function pointer in
+            // `ThreadBuilder::create_stateless` (this function's `# Safety` contract), so
+            // transmuting it back yields that same non-null function pointer. The `fn` primitive
+            // documentation permits transmuting between raw pointers and function pointers where
+            // the two have the same size, which is asserted above.
+            let entry: fn() -> i32 =
+                unsafe { core::mem::transmute::<*mut c_void, fn() -> i32>(arg) };
+            let ret = entry();
+            assert_thread_exit_context("ThreadBuilder::create_stateless entry");
+            ret
+        }
+
+        let arg = (entry as *const ()).cast_mut().cast::<c_void>();
+        // SAFETY: `arg` is `entry` cast to `*mut c_void`, as `stateless_trampoline`'s `# Safety`
+        // requires, and a `fn() -> i32` is `'static`. For `create_raw`'s return-context clause:
+        // `stateless_trampoline` returns only after `assert_thread_exit_context`, whose
+        // safety-usable invariant gives interrupts enabled, blocking permitted, no spinlock held,
+        // and no active `ChainLockTransaction`; and `entry` is safe code, while activating a
+        // `DeferredDeleteScope` requires `unsafe` (`DeferredDeleteGuard::enter`).
+        unsafe { self.create_raw(stateless_trampoline, arg) }
+    }
+
+    /// Creates, detaches, and resumes a kernel thread running `'static` closure `f`.
+    ///
+    /// Zero-sized closures (including function items and non-capturing closures) incur no extra
+    /// heap allocation beyond the `Thread` itself. Capturing closures are moved into a fallible
+    /// `kalloc::Box` that is freed before `f` executes (so forever-looping closures do not retain
+    /// the box).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Status::NO_MEMORY`] (or the underlying thread/stack creation error) on allocation
+    /// failure, freeing any allocated closure box cleanly.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are disabled, if blocking is disallowed, if any spinlock is held, or
+    /// if a `ChainLockTransaction` is active on the current CPU.
+    ///
+    /// The new thread panics if `f` returns with interrupts disabled, blocking disallowed, or a
+    /// spinlock held.
+    #[inline(always)]
+    pub fn spawn_detached<F>(self, f: F) -> Result<(), Status>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if const { size_of::<F>() == 0 } {
+            /// # Safety
+            ///
+            /// `F` must be zero-sized (`size_of::<F>() == 0`) and logical ownership of one `F`
+            /// value must have been transferred to this thread by
+            /// [`ThreadBuilder::spawn_detached`] (which forgets its `F` without dropping it)
+            /// before this thread is resumed.
+            unsafe extern "C" fn detached_zst_trampoline<F: FnOnce() + Send + 'static>(
+                _arg: *mut c_void,
+            ) -> i32 {
+                if const { size_of::<F>() != 0 } {
+                    core::hint::cold_path();
+                    panic_run_task_invariant("detached_zst_trampoline called with non-ZST closure");
+                }
+                // SAFETY: `F` is zero-sized (`size_of::<F>() == 0`, enforced above),
+                // `NonNull::<F>::dangling()` is non-null and aligned for `F` (valid for a
+                // zero-sized read), and logical ownership of one initialized `F` value was
+                // transferred without dropping it in `spawn_detached::<F>`.
+                let func = unsafe { NonNull::<F>::dangling().as_ptr().read() };
+                func();
+                assert_thread_exit_context("ThreadBuilder::spawn_detached closure");
+                0
+            }
+
+            // SAFETY: `detached_zst_trampoline::<F>`'s `# Safety` holds: `F` is zero-sized
+            // (checked above), and ownership of `f` is transferred with `core::mem::forget`
+            // below, before the thread is resumed. For `create_raw`'s return-context clause: the
+            // trampoline returns only after `assert_thread_exit_context`, whose safety-usable
+            // invariant gives interrupts enabled, blocking permitted, no spinlock held, and no
+            // active `ChainLockTransaction`; and `F` is safe code, while activating a
+            // `DeferredDeleteScope` requires `unsafe` (`DeferredDeleteGuard::enter`).
+            let thread = match unsafe {
+                self.create_raw(detached_zst_trampoline::<F>, core::ptr::null_mut())
+            } {
+                Ok(thread) => thread,
+                Err(status) => {
+                    core::hint::cold_path();
+                    // No thread was created, so `f` is dropped here as an ordinary value.
+                    return Err(status);
+                }
+            };
+            // The unstarted thread now owns `f`: `detached_zst_trampoline::<F>` materializes and
+            // consumes one `F` when it runs.
+            core::mem::forget(f);
+            thread.detach_and_resume();
+            return Ok(());
+        }
+
+        assert_blockable_context("ThreadBuilder::spawn_detached");
+
+        /// # Safety
+        ///
+        /// `arg` must be a uniquely owned pointer produced by `kalloc::Box::into_raw` on a
+        /// `kalloc::Box<F>` (using `DefaultAllocator`) in [`ThreadBuilder::spawn_detached`].
+        unsafe extern "C" fn detached_trampoline<F: FnOnce() + Send + 'static>(
+            arg: *mut c_void,
+        ) -> i32 {
+            // SAFETY: `arg` was produced by `kalloc::Box::into_raw` on `Box<F>` in
+            // `spawn_detached::<F>` and uniquely transferred to this thread. `MaybeUninit<F>` has
+            // identical layout to `F`, so reading `F` out and dropping `boxed` frees the heap
+            // allocation immediately before `f()` runs (so infinite loops do not retain it)
+            // without running `F`'s destructor twice, and before `rust_thread_trampoline` enters
+            // `current_exit` (which does not unwind).
+            let mut boxed = unsafe { kalloc::Box::from_raw(arg.cast::<MaybeUninit<F>>()) };
+            // SAFETY: `boxed` holds an initialized `F` and will not drop it because it is wrapped
+            // in `MaybeUninit`.
+            let func = unsafe { boxed.as_mut_ptr().read() };
+            drop(boxed);
+            func();
+            assert_thread_exit_context("ThreadBuilder::spawn_detached closure");
+            0
+        }
+
+        let boxed = kalloc::Box::try_new(f).map_err(|_| {
+            core::hint::cold_path();
+            Status::NO_MEMORY
+        })?;
+        let raw_f = kalloc::Box::into_raw(boxed);
+
+        // SAFETY: `raw_f` is the uniquely owned `kalloc::Box::into_raw` pointer that
+        // `detached_trampoline::<F>`'s `# Safety` requires, and `F: Send + 'static` lets the new
+        // thread own it for as long as it runs; if `create_raw` returns `Err`, the thread never
+        // starts and `raw_f` is reclaimed below. For `create_raw`'s return-context clause: the
+        // trampoline returns only after `assert_thread_exit_context`, whose safety-usable
+        // invariant gives interrupts enabled, blocking permitted, no spinlock held, and no active
+        // `ChainLockTransaction`; and `F` is safe code, while activating a `DeferredDeleteScope`
+        // requires `unsafe` (`DeferredDeleteGuard::enter`).
+        let thread = match unsafe { self.create_raw(detached_trampoline::<F>, raw_f.cast()) } {
+            Ok(thread) => thread,
+            Err(status) => {
+                core::hint::cold_path();
+                // SAFETY: `create_raw` failed, so no thread ever observed `raw_f`.
+                drop(unsafe { kalloc::Box::from_raw(raw_f) });
+                return Err(status);
+            }
+        };
+
+        thread.detach_and_resume();
+        Ok(())
+    }
+
+    /// Runs closure `f` on a newly configured kernel thread, waits synchronously for it to exit,
+    /// and returns its result.
+    ///
+    /// Stores the closure and return slot directly on the caller's stack with zero extra heap
+    /// allocation, so `f` may borrow stack state from the caller without `'static`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Status::NO_MEMORY`] (or the underlying thread/stack creation error) if thread
+    /// creation fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if interrupts are disabled, if blocking is disallowed, if any spinlock is held, or
+    /// if a `ChainLockTransaction` is active on the current CPU.
+    ///
+    /// The new thread panics if `f` returns with interrupts disabled, blocking disallowed, or a
+    /// spinlock held.
+    pub fn run<F, R>(self, f: F) -> Result<R, Status>
+    where
+        F: FnOnce() -> R + Send,
+        R: Send,
+    {
+        zr::static_assert!(cfg!(panic = "abort"));
+
+        struct RunTask<F, R> {
+            // Safety invariant: written once before `resume()`, taken once by `run_trampoline`.
+            func: UnsafeCell<Option<F>>,
+            // Safety invariant: written once by `run_trampoline` before exit, read once by `run`
+            // after `ThreadHandle::join()` returns (worker write happens-before join completion).
+            result: UnsafeCell<Option<R>>,
+        }
+
+        /// # Safety
+        ///
+        /// `arg` must point to a pinned, live `RunTask<F, R>` on [`ThreadBuilder::run`]'s stack
+        /// frame whose `func` and `result` cells are accessed exclusively by this worker until
+        /// `ThreadHandle::join()` returns.
+        unsafe extern "C" fn run_trampoline<F: FnOnce() -> R + Send, R: Send>(
+            arg: *mut c_void,
+        ) -> i32 {
+            // SAFETY: `arg` points to `task` on `ThreadBuilder::run`'s stack frame, which stays
+            // live and pinned until `ThreadHandle::join()` returns; all fields are `UnsafeCell`.
+            let task = unsafe { &*arg.cast::<RunTask<F, R>>() };
+            // SAFETY: Only this worker thread accesses `task.func` between `resume()` and
+            // `join()`.
+            let Some(func) = (unsafe { (*task.func.get()).take() }) else {
+                core::hint::cold_path();
+                panic_run_task_invariant("run_trampoline invoked with empty task");
+            };
+            let res = func();
+            // SAFETY: Only this worker thread accesses `task.result` between `resume()` and
+            // `join()`.
+            unsafe { *task.result.get() = Some(res) };
+            assert_thread_exit_context("ThreadBuilder::run closure");
+            0
+        }
+
+        let task = RunTask { func: UnsafeCell::new(Some(f)), result: UnsafeCell::new(None) };
+        let task_ptr = core::ptr::from_ref(&task).cast_mut().cast::<c_void>();
+
+        // SAFETY: `task_ptr` points to `task`, which stays pinned on this stack frame until
+        // `handle.join()` completes (kernel builds use `panic = "abort"`, so unwinding cannot pop
+        // `task` early), and `run_trampoline::<F, R>` only accesses `task` between `resume()` and
+        // `join()`, as its `# Safety` requires. For `create_raw`'s return-context clause: the
+        // trampoline returns only after `assert_thread_exit_context`, whose safety-usable
+        // invariant gives interrupts enabled, blocking permitted, no spinlock held, and no active
+        // `ChainLockTransaction`; and `F` is safe code, while activating a `DeferredDeleteScope`
+        // requires `unsafe` (`DeferredDeleteGuard::enter`).
+        let unstarted = unsafe { self.create_raw(run_trampoline::<F, R>, task_ptr) }?;
+        let handle = unstarted.resume();
+        let _ = handle.join();
+
+        // SAFETY: All worker writes to `task.result` happen-before `handle.join()` returns, so
+        // this thread now has exclusive access to `task.result`.
+        let Some(res) = (unsafe { (*task.result.get()).take() }) else {
+            core::hint::cold_path();
+            panic_run_task_invariant("run_trampoline always populates result");
+        };
+        Ok(res)
     }
 }

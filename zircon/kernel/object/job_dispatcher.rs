@@ -126,7 +126,7 @@ struct LiveRefsArray<T: HasRefCount + Recyclable> {
 
 impl<T: HasRefCount + Recyclable> LiveRefsArray<T> {
     /// Creates an empty `LiveRefsArray` without allocating.
-    const fn new() -> Self {
+    fn new() -> Self {
         Self { buf: Box::empty_slice(), len: 0 }
     }
 
@@ -490,11 +490,6 @@ impl JobDispatcher {
 }
 
 impl crate::object::DispatcherImpl for JobDispatcher {
-    #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
     #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE

@@ -59,7 +59,7 @@ enum lk_init_level {
 
   // At this level we wait for secondary CPUs to finish booting and "check-in" as ready.
   //
-  // See also mp_wait_for_all_cpus_ready.
+  // See also `mp::wait_for_all_cpus_ready`.
   LK_INIT_LEVEL_SMP_WAIT = 0xd4000,
 
   // At this level the secondary CPUs have checked-in.

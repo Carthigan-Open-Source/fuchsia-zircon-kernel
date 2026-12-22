@@ -8,6 +8,7 @@
 #define ZIRCON_KERNEL_PHYS_MEMORY_IDENTITY_MAP_H_
 
 class AddressSpace;
+struct ArchInitInfo;
 
 // Identity maps in all RAM as RWX.
 void IdentityMapRam(AddressSpace& aspace);
@@ -20,6 +21,6 @@ void IdentityMapUart(AddressSpace& aspace);
 // assumes that only the boot conditions hold and is expected to be called
 // before "normal work" can proceed.  The AddressSpace object must not go out
 // of scope while installed.  It's usually on the stack of PhysMain.
-void ArchSetUpIdentityMap(AddressSpace& aspace);
+void ArchSetUpIdentityMap(AddressSpace& aspace, const ArchInitInfo& init_info);
 
 #endif  // ZIRCON_KERNEL_PHYS_MEMORY_IDENTITY_MAP_H_

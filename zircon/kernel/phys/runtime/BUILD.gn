@@ -27,6 +27,10 @@ rustc_library("runtime-rs") {
   ]
   non_rust_deps = [ ":runtime" ]
 
+  if (current_cpu == "riscv64") {
+    sources += [ "src/riscv64.rs" ]
+  }
+
   # In a toolchain that enables ubsan, which will be via ubsan-custom since
   # phys environments are standalone, this crate defines the runtime.
   if (is_ubsan) {
@@ -39,10 +43,10 @@ rustc_library("runtime-rs") {
 library_headers("headers") {
   headers = [
     "phys/runtime/$zircon_cpu/early-boot.h",
-    "phys/runtime/$zircon_cpu/info.h",
+    "phys/runtime/$zircon_cpu/init-info.h",
     "phys/runtime/early-boot.h",
     "phys/runtime/exception.h",
-    "phys/runtime/info.h",
+    "phys/runtime/init-info.h",
     "phys/runtime/main.h",
     "phys/runtime/self.h",
     "phys/runtime/stack.h",
@@ -54,12 +58,12 @@ library_headers("headers") {
 
   public_deps = [
     # <phys/runtime/arm64/early-boot.h> has #include <lib/arch/cache.h>.
-    # <phys/runtime/arm64/info.h> has #include <lib/arch/arm64/smccc.h>.
     # <phys/runtime/arm64/smccc.h> has #include <lib/arch/arm64/smccc.h>.
     # <phys/runtime/main.h> has #include <lib/arch/ticks.h>.
-    # <phys/runtime/riscv64/info.h> has #include <lib/arch/riscv64/feature.h>.
-    # <phys/runtime/stack.h> has #include <lib/arch/backtrace.h>.
-    # <phys/runtime/symbolize.h> has #include <lib/arch/backtrace.h>.
+    # <phys/runtime/riscv64/init-info.h> has #include
+    # <lib/arch/riscv64/feature.h>. <phys/runtime/stack.h> has #include
+    # <lib/arch/backtrace.h>. <phys/runtime/symbolize.h> has #include
+    # <lib/arch/backtrace.h>.
     "//zircon/kernel/lib/arch:headers",
 
     # <phys/runtime/early-boot.h> has #include <lib/fit/result.h>.
@@ -123,10 +127,9 @@ if (toolchain_environment == "kernel.phys") {
         "arm64/setup.cc",
       ]
       deps += [
-        ":arm64-info-asm",
+        ":arm64-psci-asm",
         "//sdk/lib/zbi-format",
         "//src/lib/zbitl",
-        "//zircon/system/ulib/zircon-internal",
       ]
     } else if (zircon_cpu == "riscv64") {
       sources += [
@@ -136,7 +139,6 @@ if (toolchain_environment == "kernel.phys") {
         "riscv64/setup.cc",
       ]
       deps += [
-        ":riscv64-info-asm",
         "//sdk/lib/zbi-format",
         "//src/lib/zbitl",
       ]
@@ -147,16 +149,16 @@ if (toolchain_environment == "kernel.phys") {
   }
 }
 
-foreach(cpu,
-        [
-          "arm64",
-          "riscv64",
-        ]) {
-  # Provides "arch-phys-info-asm.h" for assembly.
-  hwreg_asm_header("$cpu-info-asm") {
-    visibility = [ ":*" ]
-    output_name = "arch-phys-info-asm.h"
-    sources = [ "$cpu/gen-arch-phys-info-asm.cc" ]
-    deps = [ ":headers" ]
-  }
+# Provides "psci-asm.h" for assembly.
+hwreg_asm_header("arm64-psci-asm") {
+  visibility = [ ":*" ]
+  output_name = "psci-asm.h"
+  sources = [
+    "arm64/gen-psci-asm.cc",
+    "arm64/psci.h",
+  ]
+  deps = [
+    "//sdk/lib/zbi-format",
+    "//zircon/kernel/lib/arch:headers",
+  ]
 }

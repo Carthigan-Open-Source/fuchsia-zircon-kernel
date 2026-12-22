@@ -38,6 +38,7 @@
 #include <phys/memory/new.h>
 #include <phys/output/uart.h>
 
+struct ArchInitInfo;
 struct ArchPatchInfo;
 struct BootOptions;
 class PhysBootTimes;
@@ -140,7 +141,8 @@ class HandoffPrep {
   // is sampled for kZbiDone and then copied into the hand-off.
   [[noreturn]] void DoHandoff(UartDriver& uart, ktl::span<ktl::byte> zbi,
                               const KernelStorage::Bootfs& kernel_package,
-                              const ArchPatchInfo& patch_info, PhysBootTimes& times);
+                              const ArchPatchInfo& patch_info, const ArchInitInfo& init_info,
+                              PhysBootTimes& times);
 
   // Add an additonal, generic VMO to be simply published to userland.  The
   // kernel proper won't ever look at it.
@@ -508,7 +510,8 @@ class HandoffPrep {
   // safety net until the kernel is able to install its own handlers, this is
   // fraught as, per the previous point, the UART driver has been taken and its
   // state is no longer known.
-  [[noreturn]] void ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info);
+  [[noreturn]] void ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info,
+                                  const ArchInitInfo& init_info);
 
   auto kernel_virtual_entry() const { return abi_spec_->entry; }
 

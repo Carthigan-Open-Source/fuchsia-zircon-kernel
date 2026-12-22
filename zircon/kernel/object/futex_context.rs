@@ -36,7 +36,6 @@ use fbl::{
 };
 use kalloc::prelude::*;
 use ksync::{KCell, KMutex, LockToken, guarded, kcell_init};
-use object_constants_rs::{kFutexContextStorageAlign, kFutexContextStorageSize};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{ZX_HANDLE_INVALID, ZX_KOID_INVALID, ZX_POL_BAD_HANDLE, zx_futex_t, zx_koid_t};
@@ -591,34 +590,26 @@ impl Drop for PendingOpRef<'_> {
 /// thread who was woken if there was a thread to wake, and there are still
 /// threads left in the futex after waking.  Otherwise, set the futex queue
 /// owner to nothing.
-#[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OwnerAction {
     /// Remove any owner regardless of how many threads are woken (including zero threads).
-    Release = 0,
+    Release,
     /// Assign ownership to the woken thread if there are still threads left in the futex after
     /// waking; otherwise clear ownership. Only permitted when `wake_count` is 1.
-    AssignWoken = 1,
+    AssignWoken,
 }
 
 /// See [`FutexContext::init`].
-#[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ProcessType {
+pub(super) enum ProcessType {
     /// A standard standalone process with a single address space.
-    Regular = 0,
+    Regular,
     /// A process belonging to a group of processes sharing a `ShareableProcessState`.
-    Shared = 1,
+    Shared,
 }
 
 type ActiveFutexMap =
     HashTable<FutexId, UniquePtr<FutexState>, DoublyLinkedList<UniquePtr<FutexState>>>;
-
-zr::static_assert_size_and_align!(
-    FutexContext,
-    kFutexContextStorageSize,
-    kFutexContextStorageAlign
-);
 
 /// FutexContext
 ///
@@ -640,7 +631,6 @@ zr::static_assert_size_and_align!(
 /// for further details.
 #[guarded]
 #[pin_data(PinnedDrop)]
-#[repr(C, align(8))]
 pub struct FutexContext {
     // Protects the free futex pool, and active futex table.  This is an
     // irq-disable spin lock because it should _never_ be held during any blocking
@@ -689,7 +679,7 @@ impl PinnedDrop for FutexContext {
 
 impl FutexContext {
     /// Creates an in-place initializer for a [`FutexContext`].
-    pub fn new() -> impl PinInit<Self, core::convert::Infallible> {
+    pub(super) fn new() -> impl PinInit<Self, core::convert::Infallible> {
         ltrace_entry!();
         pin_init!(Self {
             pool_lock <- KMutex::init(),
@@ -701,24 +691,40 @@ impl FutexContext {
     /// Initialize this instance for use in the specified process type.
     ///
     /// Must be called exactly once.
-    pub fn init(self: Pin<&mut Self>, process_type: ProcessType) -> Result<(), Status> {
-        #[allow(unreachable_patterns)]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Status::NO_MEMORY`] if the active futex table cannot be allocated. In that case,
+    /// `self` is left uninitialized.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` has already been initialized by a previous successful call to `init`.
+    pub(super) fn init(&self, process_type: ProcessType) -> Result<(), Status> {
         let num_buckets = match process_type {
             ProcessType::Regular => 37,
             // A FutexContext used by a group of shared processes tends to have *many* active
             // futexes.
             ProcessType::Shared => 1031,
-            _ => panic!("unknown ProcessType {}", process_type as u32),
         };
 
         let active_futexes = ActiveFutexMap::try_new(num_buckets).map_err(|_| Status::NO_MEMORY)?;
 
-        {
+        let mut old = active_futexes;
+        let already_initialized = {
             ksync::lock!(let mut pool_lock_guard = self.lock_pool_lock());
             let current = pool_lock_guard.as_mut().active_futexes_mut();
-            debug_assert!(!current.is_initialized());
-            *current = active_futexes;
-        }
+            if current.is_initialized() {
+                true
+            } else {
+                core::mem::swap(current, &mut old);
+                false
+            }
+        };
+        // Drop `old` (which may free heap buckets) and assert single initialization outside the
+        // IRQ-disable `pool_lock` spinlock.
+        drop(old);
+        assert!(!already_initialized, "FutexContext::init called more than once");
 
         Ok(())
     }
@@ -1961,13 +1967,15 @@ impl FutexContext {
 #[unittest::suite(name = "futex_context")]
 mod tests {
     use pin_init::stack_pin_init;
-    use unittest::{assert_eq, assert_err, assert_false, assert_ne, assert_ok, assert_true};
+    use unittest::{
+        assert_eq, assert_err, assert_false, assert_ne, assert_ok, assert_true, test_helper,
+    };
 
     /// Tests growing/shrinking the `FutexState` pool and `PendingOpRef` reference counting.
     #[test]
     fn pool_grow_shrink_and_pending_op_ref() {
         stack_pin_init!(let ctx = FutexContext::new());
-        assert_ok!(ctx.as_mut().init(ProcessType::Regular));
+        assert_ok!(ctx.init(ProcessType::Regular));
         assert_ok!(ctx.grow_futex_state_pool());
 
         let id1 = FutexId::from_raw(0x1000);
@@ -2003,19 +2011,20 @@ mod tests {
         ctx.shrink_futex_state_pool();
     }
 
-    /// Tests activating and releasing futexes whose IDs hash to the same bucket.
-    #[test]
-    fn colliding_futex_ids() {
+    /// Activates and releases futexes whose IDs hash to the same bucket in a `FutexContext`
+    /// initialized for `process_type`, which has `num_buckets` buckets.
+    #[test_helper]
+    fn check_colliding_futex_ids(process_type: ProcessType, num_buckets: usize) -> bool {
         stack_pin_init!(let ctx = FutexContext::new());
-        assert_ok!(ctx.as_mut().init(ProcessType::Regular));
+        assert_ok!(ctx.init(process_type));
         assert_ok!(ctx.grow_futex_state_pool());
         assert_ok!(ctx.grow_futex_state_pool());
 
-        // A regular process has 37 buckets, so these IDs all hash to the same bucket.
+        // These IDs all hash to the same bucket.
         let ids = [
             FutexId::from_raw(0x1000),
-            FutexId::from_raw(0x1000 + 37),
-            FutexId::from_raw(0x1000 + 2 * 37),
+            FutexId::from_raw(0x1000 + num_buckets),
+            FutexId::from_raw(0x1000 + 2 * num_buckets),
         ];
 
         {
@@ -2041,6 +2050,18 @@ mod tests {
 
         ctx.shrink_futex_state_pool();
         ctx.shrink_futex_state_pool();
+    }
+
+    /// Tests activating and releasing colliding futexes in a regular process (37 buckets).
+    #[test]
+    fn colliding_futex_ids() {
+        assert_true!(check_colliding_futex_ids(ProcessType::Regular, 37));
+    }
+
+    /// Tests activating and releasing colliding futexes in a shared process (1031 buckets).
+    #[test]
+    fn colliding_futex_ids_shared() {
+        assert_true!(check_colliding_futex_ids(ProcessType::Shared, 1031));
     }
 
     /// Tests `validate_futex_pointer` alignment and null checks.

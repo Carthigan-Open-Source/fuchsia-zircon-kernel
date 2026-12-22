@@ -13,15 +13,14 @@ use crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE};
 #[cfg(ktest)]
 use crate::vm::vm::__data_start;
 
-/// Aligns `T` to [`MAX_CACHE_LINE`], mirroring C++ `__CPU_ALIGN`.
+/// Aligns `T` to [`MAX_CACHE_LINE`].
 ///
 /// `CpuAlignMarker` ensures `CpuAligned<T>` starts on a cache-line boundary so no two `CpuAligned`
 /// values can start on the same cache line (for non-ZST `T`, `#[repr(C)]` also rounds
 /// `size_of::<CpuAligned<T>>()` up to a multiple of [`MAX_CACHE_LINE`], whereas for ZST `T` the
-/// size remains `0`). For global statics that require exclusive ownership of their cache line
-/// (mirroring C++ `__CPU_ALIGN_EXCLUSIVE`), use [`cpu_align_exclusive!`], which wraps the static in
-/// `CpuAligned<T>` inside `.data.cpu_align_exclusive` so unaligned variables cannot share the
-/// section.
+/// size remains `0`). For global statics that require exclusive ownership of their cache line,
+/// use [`cpu_align_exclusive!`], which wraps the static in `CpuAligned<T>` inside
+/// `.data.cpu_align_exclusive` so unaligned variables cannot share the section.
 #[repr(C)]
 pub struct CpuAligned<T> {
     _align: CpuAlignMarker,
@@ -59,8 +58,7 @@ zr::static_assert!(align_of::<CpuAligned<u64>>() == MAX_CACHE_LINE);
 zr::static_assert!(size_of::<CpuAligned<u64>>() == MAX_CACHE_LINE);
 zr::static_assert!(offset_of!(CpuAligned<u64>, value) == 0);
 
-/// Declares one or more cache-line-aligned statics in `.data.cpu_align_exclusive`, mirroring C++
-/// `__CPU_ALIGN_EXCLUSIVE`.
+/// Declares one or more cache-line-aligned statics in `.data.cpu_align_exclusive`.
 #[macro_export]
 macro_rules! cpu_align_exclusive {
     ($(

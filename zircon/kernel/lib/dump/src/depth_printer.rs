@@ -56,6 +56,7 @@ impl<W: Write> DepthPrinter<W> {
     ///
     /// Use the [`emit!`] macro to construct the [`core::fmt::Arguments`] and emit an item in one
     /// step.
+    #[inline(never)]
     pub fn emit(&mut self, args: fmt::Arguments<'_>) {
         if self.in_list {
             self.list_emitted += 1;

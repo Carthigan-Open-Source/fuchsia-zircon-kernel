@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <phys/boot-zbi/boot-zbi.h>
-#include <phys/runtime/info.h>
+#include <phys/runtime/riscv64/init-info.h>
 
 void BootZbi::ZbiBoot(uintptr_t entry, void* data) const {
   // Clear the stack and frame pointers and the link register so no misleading
@@ -23,7 +23,7 @@ void BootZbi::ZbiBoot(uintptr_t entry, void* data) const {
       jr %[entry]
       )"""
       :
-      : [entry] "r"(entry), [hartid] "r"(gArchPhysInfo->boot_hart_id), [zbi] "r"(data)
+      : [entry] "r"(entry), [hartid] "r"(rust_riscv_boot_hart_id()), [zbi] "r"(data)
       // The compiler gets unhappy if s0 (fp) is a clobber.  It's never going
       // to be the register used for %[entry] anyway.  The memory clobber is
       // probably unnecessary, but it expresses that this constitutes access to

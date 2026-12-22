@@ -736,6 +736,11 @@ pub unsafe fn create_with_profile(
 /// - `entry`, `arg`, and `alt_trampoline` are valid to execute on the new thread, and if
 ///   `alt_trampoline` is provided it upholds `Scheduler::TrampolineLockHandoff` and never returns.
 /// - The caller may block and does not have an active `ChainLockTransaction`.
+///
+/// If these preconditions hold and this function returns `Ok`, the returned `Thread` is in
+/// `ThreadStateKind::Initial`, linked in `THREAD_LIST`, with no attached `VmAspace`,
+/// `ThreadDispatcher`, migration callback, or context-switch callback, and if the current CPU
+/// was in blockable context on entry it remains in blockable context on return.
 pub unsafe fn create_etc(
     t: *mut Thread,
     name: &[u8],
@@ -1227,9 +1232,9 @@ pub(super) unsafe extern "C" fn rust_thread_trampoline() -> ! {
     // is non-null here; a null `entry` is a caller bug, so panic.
     let entry =
         entry.expect("the default trampoline is only installed for threads created with an entry");
-    // TODO(https://fxbug.dev/528405969): The C++ `thread_start_routine` typedef in
-    // `kernel/thread.h` is `[[clang::cfi_unchecked_callee]]`. Rust has no equivalent opt-out;
-    // revisit this indirect call if kernel Rust ever enables KCFI.
+    // TODO(https://fxbug.dev/528405969): Rust has no equivalent of Clang's
+    // `[[clang::cfi_unchecked_callee]]`; revisit this indirect call if kernel Rust ever enables
+    // KCFI.
     // SAFETY: The caller of `create_etc` / `TaskState::init` guaranteed `entry` and `arg` are
     // valid to invoke on this new thread.
     let ret = unsafe { entry(arg) };

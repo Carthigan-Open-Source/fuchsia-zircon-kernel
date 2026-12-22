@@ -47,8 +47,8 @@ constexpr size_t kBootstrapMemoryBytes = 512 * 1024;
 // Bootstrap memory pool.
 alignas(ZX_MIN_PAGE_SIZE) ktl::array<ktl::byte, kBootstrapMemoryBytes> gBootstrapMemory;
 
-void SetUpAddressSpace(AddressSpace& aspace) {
-  aspace.Init();
+void SetUpAddressSpace(AddressSpace& aspace, const ArchInitInfo& init_info) {
+  aspace.Init(init_info);
   IdentityMapRam(aspace);
   IdentityMapUart(aspace);
   aspace.Install();
@@ -56,7 +56,7 @@ void SetUpAddressSpace(AddressSpace& aspace) {
 
 }  // namespace
 
-void ArchSetUpIdentityMap(AddressSpace& aspace) {
+void ArchSetUpIdentityMap(AddressSpace& aspace, const ArchInitInfo& init_info) {
   // Ensure that executable pages are allowed.
   hwreg::X86MsrIo msr;
   arch::X86ExtendedFeatureEnableRegisterMsr::Get().ReadFrom(&msr).set_nxe(1).WriteTo(&msr);
@@ -83,7 +83,7 @@ void ArchSetUpIdentityMap(AddressSpace& aspace) {
   PruneFromSelf(bootstrap_start, bootstrap_end);
 
   aspace.SetPageTableAllocationBounds(bootstrap_start, bootstrap_end);
-  SetUpAddressSpace(aspace);
+  SetUpAddressSpace(aspace, init_info);
 
   // Our root page table will need to be installed on secondary CPUs in 32-bit
   // protected mode: accordingly we'll want it to be 32-bit addressable. Our

@@ -16,10 +16,11 @@ use super::pmm;
 use super::vm_address_region::{RegionOwner, VmAddressRegion, flag as vmar_flag};
 use super::vm_aspace::VmAspace;
 use crate::arch_rs::vm::is_kernel_address;
+use crate::arch_rs::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE, USER_ASPACE_BASE, USER_ASPACE_SIZE};
 use crate::kernel::types::{PAddr, VAddr};
 use boot_options::BootOptions;
 use core::cell::UnsafeCell;
-use core::ffi::{c_char, c_void};
+use core::ffi::c_char;
 use core::hint;
 use core::mem::ManuallyDrop;
 use core::pin::Pin;
@@ -29,6 +30,12 @@ use lazy_init::{LazyInit, NoCheck};
 use phys_handoff::Handoff;
 
 const LOCAL_TRACE: u32 = 0;
+
+// Kernel address space does not wrap around.
+zr::static_assert!(KERNEL_ASPACE_BASE + (KERNEL_ASPACE_SIZE - 1) > KERNEL_ASPACE_BASE);
+
+// User address space does not wrap around.
+zr::static_assert!(USER_ASPACE_BASE + (USER_ASPACE_SIZE - 1) > USER_ASPACE_BASE);
 
 // SAFETY: All symbols below are linker-defined boundary addresses provided by `kernel.ld` and
 // typed as 1-byte-aligned zero-sized `[c_char; 0]` statics so taking their addresses cannot
@@ -238,16 +245,6 @@ unsafe fn register_vmar(phys_vmar: &phys_handoff::Vmar) -> RefPtr<VmAddressRegio
     vmar
 }
 
-/// Returns the physical address of `va`, a virtual address in the kernel image.
-///
-/// # Safety
-///
-/// `va` must be in `[__executable_start, __data_end)`, the physically contiguous part of the image.
-/// The bss pages are not necessarily contiguous with it.
-pub unsafe fn kernel_physical_address_of(va: usize) -> PAddr {
-    PAddr(crate::top::handoff::KernelPhysicalAddressOf(va))
-}
-
 /// Whether the virtual heap is enabled.
 ///
 /// Must not be called before `vm_init_preheap` has completed.
@@ -435,20 +432,20 @@ pub(crate) unsafe fn vm_end_handoff() {
 }
 
 /// Virtual to physical for kernel addresses.
-pub fn vaddr_to_paddr(va: *const c_void) -> PAddr {
-    if is_physmap_addr(VAddr(va.addr())) {
-        return physmap_to_paddr(VAddr(va.addr()));
+pub fn vaddr_to_paddr(va: VAddr) -> PAddr {
+    if is_physmap_addr(va) {
+        return physmap_to_paddr(va);
     }
 
     // It doesn't make sense to be calling this on a non-kernel address, since we would otherwise
     // be querying some 'random' active user address space, which is unlikely to be what the caller
     // wants.
-    if !is_kernel_address(va.addr()) {
+    if !is_kernel_address(va.0) {
         hint::cold_path();
         return PAddr(0);
     }
 
-    let Ok((pa, _)) = VmAspace::kernel_aspace().arch_aspace().query(va.addr()) else {
+    let Ok((pa, _)) = VmAspace::kernel_aspace().arch_aspace().query(va.0) else {
         hint::cold_path();
         return PAddr(0);
     };

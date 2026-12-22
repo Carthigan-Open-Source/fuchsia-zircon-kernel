@@ -442,19 +442,12 @@ impl InterruptDispatcher {
 
 impl crate::object::DispatcherImpl for InterruptDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
     #[inline]
-    fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), zx_status::Status> {
-        let extra_signals =
-            if self.state().is_virtual() { zx_types::ZX_VIRTUAL_INTERRUPT_UNTRIGGERED } else { 0 };
-        crate::object::dispatcher::user_signal_self_solo(self, clear_mask, set_mask, extra_signals)
+    fn extra_user_signals(&self) -> zx_types::zx_signals_t {
+        if self.state().is_virtual() { zx_types::ZX_VIRTUAL_INTERRUPT_UNTRIGGERED } else { 0 }
     }
 
     #[inline]

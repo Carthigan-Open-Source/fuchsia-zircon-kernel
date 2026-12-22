@@ -20,7 +20,7 @@ library_headers("headers") {
     "//zircon/kernel/lib/ktl:headers",
     "//zircon/kernel/lib/libc:headers",
 
-    # <phys/address-space/riscv64.h> has #include <phys/runtime/main.h>.
+    # <phys/address-space/riscv64.h> has #include <phys/runtime/init-info.h>.
     "../runtime:headers",
 
     # <phys/address-space/address-space.h> has #include <lib/fit/function.h>.

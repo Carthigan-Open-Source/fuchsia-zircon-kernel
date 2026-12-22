@@ -6,12 +6,12 @@
 
 //! Exception handling, trap causes, and exception context helpers for RISC-V 64.
 
+use super::GeneralRegsSource;
 use super::arch::{
     RISCV64_CSR_SSTATUS_SPIE, RISCV64_CSR_SSTATUS_SPP, RISCV64_CSR_STVAL, riscv64_csr_read,
 };
 use super::crashlog::CrashlogRegs;
 use super::restricted::{Iframe, SyscallRegs};
-use super::thread::GeneralRegsSource;
 use super::user_copy::{RISCV_CAPTURE_USER_COPY_FAULTS_BIT, arch_copy_from_user};
 use super::vm::is_user_accessible;
 use crate::counters;
@@ -50,8 +50,6 @@ const RISCV64_EXCEPTION_ENV_CALL_M_MODE: i64 = 11;
 const RISCV64_EXCEPTION_INS_PAGE_FAULT: i64 = 12;
 const RISCV64_EXCEPTION_LOAD_PAGE_FAULT: i64 = 13;
 const RISCV64_EXCEPTION_STORE_PAGE_FAULT: i64 = 15;
-
-pub const VMM_PF_FLAG_NOT_PRESENT: u32 = 1 << 4;
 
 /// Architectural exception context saved during exception handling.
 pub type ArchExceptionContext = riscv64_types_bindings::arch_exception_context;
@@ -319,7 +317,7 @@ unsafe fn try_dispatch_user_exception(
 /// `ChainLockTransaction` held, and no aliasing Rust references to any already-installed
 /// `DeferredDeleteScope`.
 unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, user: bool) {
-    let mut pf_flags = VMM_PF_FLAG_NOT_PRESENT;
+    let mut pf_flags = crate::vm::fault::flag::NOT_PRESENT;
     if cause == RISCV64_EXCEPTION_STORE_PAGE_FAULT {
         pf_flags |= crate::vm::fault::flag::WRITE;
     }
@@ -342,7 +340,7 @@ unsafe fn riscv64_page_fault_handler(cause: i64, tval: u64, frame: *mut Iframe, 
     // is fully constructed by the time any fault can be taken.
     let dfr = unsafe {
         let thread = crate::kernel::thread::current_get();
-        let arch = super::thread::thread_arch(thread.cast());
+        let arch = super::thread::thread_arch(thread);
         (*arch).data_fault_resume
     };
     if !user && dfr == 0 {
@@ -884,17 +882,6 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     }
 }
 
-/// Process pending signals for the current thread from an interrupt frame.
-///
-/// # Safety
-///
-/// Same preconditions as [`iframe_process_pending_signals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: Discharged by this function's `# Safety` contract.
-    unsafe { iframe_process_pending_signals(iframe) };
-}
-
 /// Dumps the architectural exception context and user stack bottom.
 ///
 /// # Safety
@@ -998,7 +985,7 @@ pub unsafe fn arch_dispatch_user_policy_exception(
 /// writable [`Iframe`] that outlives the installed context until [`arch_remove_exception_context`].
 #[must_use]
 pub unsafe fn arch_install_exception_context(
-    thread: *mut core::ffi::c_void,
+    thread: *mut crate::kernel::thread::Thread,
     context: &ArchExceptionContext,
 ) -> bool {
     if context.frame.is_null() {
@@ -1022,8 +1009,8 @@ pub unsafe fn arch_install_exception_context(
 ///
 /// The caller must ensure that `thread` points to a valid, live `Thread` with exclusive access to
 /// its `suspended_general_regs` state.
-pub unsafe fn arch_remove_exception_context(thread: *mut core::ffi::c_void) {
-    // SAFETY: `thread` comes from the caller under this function`s contract.
+pub unsafe fn arch_remove_exception_context(thread: *mut crate::kernel::thread::Thread) {
+    // SAFETY: `thread` comes from the caller under this function's contract.
     unsafe { super::thread::arch_reset_suspended_general_regs(thread) };
 }
 

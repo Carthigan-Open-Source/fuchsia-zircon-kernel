@@ -508,7 +508,7 @@ impl MemoryWatchdog {
                     lower / PAGE_SIZE,
                     upper / PAGE_SIZE,
                     delay_alloc_level,
-                    self.mem_state_signal.as_raw().cast(),
+                    core::ptr::from_ref(self.mem_state_signal.as_event()).cast_mut(),
                 ) {
                     // After having successfully set the event check again for any allocation
                     // failures. This is to ensure that if an allocation failure

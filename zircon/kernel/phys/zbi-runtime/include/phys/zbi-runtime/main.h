@@ -10,11 +10,13 @@
 #include <lib/arch/ticks.h>
 
 #include <phys/runtime/early-boot.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 // In ZBI executables, PhysMain is defined to set up the console on stdout and
 // then hand off to ZbiMain.  So ZbiMain is the main entry point that a ZBI
 // executable defines.  It can use printf (and stdout generally) freely.
-[[noreturn]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks) PHYS_SINGLETHREAD;
+[[noreturn]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks,
+                          const ArchInitInfo&) PHYS_SINGLETHREAD;
 
 #endif  // ZIRCON_KERNEL_PHYS_ZBI_RUNTIME_INCLUDE_PHYS_ZBI_RUNTIME_MAIN_H_

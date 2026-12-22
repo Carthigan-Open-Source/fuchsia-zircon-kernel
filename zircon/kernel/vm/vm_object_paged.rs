@@ -1156,7 +1156,7 @@ impl VmObjectPaged {
             // If the setup of the kernel's address space changes so that the
             // pages are attached to a kernel VMO, this will need to change.
 
-            let start_paddr = vaddr_to_paddr(data.as_ptr().cast());
+            let start_paddr = vaddr_to_paddr(VAddr(data.addr().get()));
             assert!(start_paddr.0 != 0);
             let end_paddr = start_paddr.0.wrapping_add(size);
 
@@ -3404,6 +3404,59 @@ impl VmObjectPaged {
             }
         }
     }
+
+    /// Prints the header and name lines of `VmObjectInterface::dump`.
+    ///
+    /// This does not assert the canary of `self.vmo`: the caller is expected to have asserted it.
+    ///
+    /// # Safety
+    ///
+    /// `token` must witness ownership of `self`'s own VMO lock (not another VMO's).
+    // Kept out of line so that the printers and format arguments of the two lines do not grow the
+    // stack frame of `dump`, which stays live across `VmCowPages::dump_locked`.
+    #[cold]
+    #[inline(never)]
+    unsafe fn dump_header_locked(&self, token: &LockToken<'_, VmObjectLockClass>, depth: u32) {
+        let mut parent_id = 0;
+        // Cache the parent value as a raw pointer as it's not safe to dereference once the
+        // ChildListLock is dropped, but we can still print out its value.
+        let parent_ptr: *const VmObjectPaged = {
+            ksync::lock!(let child_guard = self.vmo.child_list_lock().lock());
+            let child_token = child_guard.token();
+            // SAFETY: `child_token` witnesses `VmObject::ChildListLock` guarding `self.parent`.
+            if let Some(parent) = *unsafe { self.parent.get(child_token) } {
+                // SAFETY: By `VmObjectPaged::parent`'s safety invariant, while
+                // `VmObject::ChildListLock` is held, `parent` points to a live, pinned, fully
+                // initialized `VmObjectPaged` whose `vmo` base subobject and `user_id` atomic
+                // remain valid, with no conflicting mutable borrows.
+                parent_id = unsafe { parent.as_ref() }.vmo.user_id();
+                parent.as_ptr().cast_const()
+            } else {
+                core::ptr::null()
+            }
+        };
+
+        {
+            let mut printer = dump::DepthPrinter::console(depth as usize);
+            dump::emit!(
+                printer,
+                "vmo {:p}/k{} ref {} parent {:p}/k{}",
+                self,
+                self.vmo.user_id_unchecked(),
+                self.ref_count().ref_count_debug(),
+                parent_ptr,
+                parent_id,
+            );
+        }
+
+        // SAFETY: Per `# Safety`, `token` witnesses `self`'s own VMO lock, which is `self.vmo`'s
+        // object lock.
+        let name = unsafe { self.vmo.get_name_locked_unchecked(token) };
+        if !name.as_bytes().is_empty() {
+            let mut printer = dump::DepthPrinter::console(depth as usize + 1);
+            dump::emit!(printer, "name {}", name);
+        }
+    }
 }
 
 // SAFETY: `VmObjectPaged` upholds every `VmObjectInterface` contract relied upon by unsafe code.
@@ -4198,44 +4251,8 @@ impl VmObjectInterface for VmObjectPaged {
         ksync::lock!(let guard = self.lock());
         let token = guard.token();
 
-        let mut parent_id = 0;
-        // Cache the parent value as a raw pointer as it's not safe to dereference once the
-        // ChildListLock is dropped, but we can still print out its value.
-        let parent_ptr: *const VmObjectPaged = {
-            ksync::lock!(let child_guard = self.vmo.child_list_lock().lock());
-            let child_token = child_guard.token();
-            // SAFETY: `child_token` witnesses `VmObject::ChildListLock` guarding `self.parent`.
-            if let Some(parent) = *unsafe { self.parent.get(child_token) } {
-                // SAFETY: By `VmObjectPaged::parent`'s safety invariant, while
-                // `VmObject::ChildListLock` is held, `parent` points to a live, pinned, fully
-                // initialized `VmObjectPaged` whose `vmo` base subobject and `user_id` atomic
-                // remain valid, with no conflicting mutable borrows.
-                parent_id = unsafe { parent.as_ref() }.vmo.user_id();
-                parent.as_ptr().cast_const()
-            } else {
-                core::ptr::null()
-            }
-        };
-
-        {
-            let mut printer = dump::DepthPrinter::console(depth as usize);
-            dump::emit!(
-                printer,
-                "vmo {:p}/k{} ref {} parent {:p}/k{}",
-                self,
-                self.vmo.user_id(),
-                self.ref_count().ref_count_debug(),
-                parent_ptr,
-                parent_id,
-            );
-        }
-
         // SAFETY: `token` witnesses `self`'s own VMO lock.
-        let name = unsafe { self.vmo.get_name_locked(token) };
-        if !name.as_bytes().is_empty() {
-            let mut printer = dump::DepthPrinter::console(depth as usize + 1);
-            dump::emit!(printer, "name {}", name);
-        }
+        unsafe { self.dump_header_locked(token, depth) };
 
         // SAFETY: `token` witnesses `self`'s own VMO lock, which is `self.cow_pages`'s lock.
         unsafe { self.cow_pages().dump_locked(token, depth, verbose) };

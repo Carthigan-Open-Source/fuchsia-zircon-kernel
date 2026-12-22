@@ -1154,8 +1154,7 @@ pub fn set_syscall_return(frame: &mut SyscallRegs, status: u64) {
 //   //zircon/system/utest/core/bad-syscall/syscall.S:x86_syscall_abi,
 // )
 
-/// Processes pending thread signals on the current thread at interrupt/exception exit
-/// (`arch_iframe_process_pending_signals`).
+/// Processes pending thread signals on the current thread at interrupt/exception exit.
 ///
 /// # Safety
 ///
@@ -1171,7 +1170,7 @@ pub fn set_syscall_return(frame: &mut SyscallRegs, status: u64) {
 ///   locks, or active `ChainLockTransaction` are held.
 /// - No `DeferredDeleteScope` is active on the calling thread.
 #[inline(always)]
-pub(super) unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
+unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     debug_assert!(!iframe.is_null());
     // SAFETY: Discharged by this function's `# Safety` contract.
     unsafe {

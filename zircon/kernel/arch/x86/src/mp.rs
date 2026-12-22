@@ -74,11 +74,10 @@ pub const PERCPU_SAVED_USER_SP_OFFSET: usize =
     x86_asm_bindings::PERCPU_SAVED_USER_SP_OFFSET as usize;
 pub const PERCPU_IN_RESTRICTED_MODE: usize = x86_asm_bindings::PERCPU_IN_RESTRICTED_MODE as usize;
 pub const PERCPU_GPF_RETURN_OFFSET: usize = x86_asm_bindings::PERCPU_GPF_RETURN_OFFSET as usize;
-pub const PERCPU_CPU_NUM_OFFSET: usize = x86_asm_bindings::PERCPU_CPU_NUM_OFFSET as usize;
-pub const PERCPU_NUM_SPINLOCKS_OFFSET: usize = offset_of!(X86Percpu, num_spinlocks);
-pub const PERCPU_LAST_USER_ASPACE_OFFSET: usize = offset_of!(X86Percpu, last_user_aspace);
-pub const PERCPU_HIGH_LEVEL_PERCPU_OFFSET: usize =
-    x86_asm_bindings::PERCPU_HIGH_LEVEL_PERCPU_OFFSET as usize;
+pub(super) const PERCPU_CPU_NUM_OFFSET: usize = offset_of!(X86Percpu, cpu_num);
+pub(super) const PERCPU_NUM_SPINLOCKS_OFFSET: usize = offset_of!(X86Percpu, num_spinlocks);
+pub(super) const PERCPU_LAST_USER_ASPACE_OFFSET: usize = offset_of!(X86Percpu, last_user_aspace);
+const PERCPU_HIGH_LEVEL_PERCPU_OFFSET: usize = offset_of!(X86Percpu, high_level_percpu);
 pub const PERCPU_DEFAULT_TSS_OFFSET: usize = x86_asm_bindings::PERCPU_DEFAULT_TSS_OFFSET as usize;
 pub const PERCPU_KERNEL_SP_OFFSET: usize = x86_asm_bindings::PERCPU_KERNEL_SP_OFFSET as usize;
 pub const PERCPU_INTERRUPT_STACKS_NMI_OFFSET: usize =
@@ -174,8 +173,6 @@ zr::static_assert!(offset_of!(X86Percpu, saved_user_sp) == PERCPU_SAVED_USER_SP_
 zr::static_assert!(offset_of!(X86Percpu, in_restricted_mode) == PERCPU_IN_RESTRICTED_MODE);
 zr::static_assert!(offset_of!(X86Percpu, blocking_disallowed) == 0x2c);
 zr::static_assert!(offset_of!(X86Percpu, gpf_return_target) == PERCPU_GPF_RETURN_OFFSET);
-zr::static_assert!(offset_of!(X86Percpu, cpu_num) == PERCPU_CPU_NUM_OFFSET);
-zr::static_assert!(offset_of!(X86Percpu, high_level_percpu) == PERCPU_HIGH_LEVEL_PERCPU_OFFSET);
 zr::static_assert!(offset_of!(X86Percpu, default_tss) == PERCPU_DEFAULT_TSS_OFFSET);
 zr::static_assert!(
     PERCPU_DEFAULT_TSS_OFFSET + offset_of!(super::descriptor::Tss64, rsp0)

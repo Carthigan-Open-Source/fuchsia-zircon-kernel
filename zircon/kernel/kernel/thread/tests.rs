@@ -19,7 +19,8 @@ mod tests {
     use super::super::handle::{NewThreadHandle, ThreadBuilder, TimedOut};
     use super::super::init::format_cpu_name;
     use super::super::lifecycle::{
-        DEFAULT_PRIORITY, LOW_PRIORITY, create_etc, create_with_priority, current_exit,
+        DEFAULT_PRIORITY, HIGH_PRIORITY, LOW_PRIORITY, create_etc, create_with_priority,
+        current_exit,
     };
     use super::super::locked::{ThreadLockGuard, thread_lock_guard};
     use super::super::preempt::eager_resched_disable_count;
@@ -56,14 +57,13 @@ mod tests {
     use core::marker::{PhantomData, PhantomPinned};
     use core::mem::DropGuard;
     use core::pin::Pin;
-    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use fbl::{WavlTreeAugmentedInvariantObserverTraits, WavlTreeContainable, WavlTreeKeyable};
     use kalloc::prelude::*;
     use kprint::kprintln;
     use pin_init::{PinInit, pin_data, pinned_drop};
     use rand::rngs::SmallRng;
     use rand::{RngExt as _, SeedableRng as _};
-    use thread_layout_bindings as layout;
     use unittest::{
         assert_eq, assert_false, assert_gt, assert_ne, assert_true, expect_eq, expect_err,
         expect_false, expect_ge, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
@@ -254,8 +254,6 @@ mod tests {
         let mut user_state_saved = true;
         let mut migrate_pending = true;
         let mut policy_exception = (u32::MAX, u32::MAX);
-        let mut scheduler_state_matches = false;
-        let mut wait_queue_state_matches = false;
         let mut released_in_tx = false;
         ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
@@ -310,13 +308,6 @@ mod tests {
                     *proof.can_own_wait_queues_mut() = can_own_wait_queues;
                     *proof.user_state_saved_mut() = user_state_saved;
                     *proof.migrate_pending_mut() = migrate_pending;
-
-                    // The proof's `SchedulerState` facade and `ThreadState` sit over the members
-                    // at the offsets `<kernel/thread_layout.h>` declares.
-                    scheduler_state_matches = core::ptr::from_ref(proof.scheduler_state()).addr()
-                        == current_ptr.addr() + layout::ThreadLayout_kSchedulerStateOffset;
-                    wait_queue_state_matches = core::ptr::from_ref(proof.wait_queue_state()).addr()
-                        == current_ptr.addr() + layout::ThreadLayout_kWaitQueueStateOffset;
                     guard.release();
                 }
                 // Check release against this transaction's token rather than `is_unlocked()`,
@@ -335,8 +326,6 @@ mod tests {
         expect_false!(migrate_pending);
         expect_eq!(policy_exception.0, 0);
         expect_eq!(policy_exception.1, 0);
-        expect_true!(scheduler_state_matches);
-        expect_true!(wait_queue_state_matches);
         expect_true!(released_in_tx);
     }
 
@@ -3301,5 +3290,182 @@ mod tests {
         expect_ne!(spinlocks_held, 0);
         expect_eq!(handle.join(), 73);
         expect_false!(on_thread_list(tid));
+    }
+
+    /// Verifies `ThreadBuilder` setters, `create_stateless`, callbacks, and `attach_aspace`.
+    #[test]
+    fn test_thread_builder_options_and_stateless() {
+        static STATELESS_RUNS: AtomicI32 = AtomicI32::new(0);
+        static MIGRATE_EXIT_SEEN: AtomicBool = AtomicBool::new(false);
+        static CTX_SWITCH_COUNT: AtomicI32 = AtomicI32::new(0);
+
+        fn stateless_entry() -> i32 {
+            STATELESS_RUNS.fetch_add(1, Ordering::SeqCst);
+            7
+        }
+
+        STATELESS_RUNS.store(0, Ordering::SeqCst);
+        MIGRATE_EXIT_SEEN.store(false, Ordering::SeqCst);
+        CTX_SWITCH_COUNT.store(0, Ordering::SeqCst);
+
+        let online = get_online_mask();
+        let one_cpu = cpu_num_to_mask(lowest_cpu_set(online));
+        let custom_profile = SchedulerStateBaseProfile::fair(LOW_PRIORITY, true);
+        let user_aspace = unwrap_some!(crate::vm::vm_aspace::VmAspace::create(
+            crate::vm::vm_aspace::Type::User,
+            &const { fbl::NameArray::from_bytes(b"thread_ut") },
+        ));
+        let user_aspace = DropGuard::new(user_aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let user_aspace_nn = crate::vm::vm_aspace::VmAspace::as_non_null(&user_aspace);
+
+        let builder = ThreadBuilder::new_bytes(b"builder_cfg")
+            .priority(DEFAULT_PRIORITY)
+            .profile(&custom_profile)
+            .cpu_affinity(one_cpu)
+            .soft_cpu_affinity(online)
+            .migrate_fn(MigrateFn::new(|_t: &Thread, stage: MigrateStage| {
+                if stage == MigrateStage::Exiting {
+                    MIGRATE_EXIT_SEEN.store(true, Ordering::Release);
+                }
+            }))
+            .context_switch_fn(ContextSwitchFn::new(|| {
+                CTX_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+            }));
+        // SAFETY: `user_aspace` is an initialized, undestroyed `Type::User` `VmAspace` kept alive
+        // by the `DropGuard` above until after the thread using it has been joined below.
+        let builder = unsafe { builder.attach_aspace(user_aspace_nn) };
+        let unstarted = unwrap_ok!(builder.create_stateless(stateless_entry));
+        // SAFETY: `unstarted` is live and owns the `Thread`.
+        let thread_ref = unsafe { unstarted.as_raw().as_ref() };
+        expect_eq!(thread_ref.get_cpu_affinity(), one_cpu);
+        expect_eq!(thread_ref.get_soft_cpu_affinity(), online);
+        expect_eq!(
+            thread_ref.snapshot_base_profile().fair_weight().raw_value(),
+            custom_profile.fair_weight().raw_value()
+        );
+        let attached = thread_ref.get_aspace_ref();
+        expect_true!(attached.is_some());
+        if let Some(aspace_ref) = attached {
+            expect_eq!(fbl::RefPtr::as_ptr(&aspace_ref), fbl::RefPtr::as_ptr(&user_aspace));
+        }
+        expect_eq!(unstarted.resume().join(), 7);
+        expect_eq!(STATELESS_RUNS.load(Ordering::SeqCst), 1);
+        expect_true!(MIGRATE_EXIT_SEEN.load(Ordering::Acquire));
+        expect_ge!(CTX_SWITCH_COUNT.load(Ordering::Relaxed), 2);
+        expect_ok!(DropGuard::dismiss(user_aspace).destroy());
+    }
+
+    /// Verifies `ThreadBuilder::run` borrows stack state and returns a typed result.
+    #[test]
+    fn test_thread_builder_run() {
+        let shared = AtomicI32::new(10);
+        let online = get_online_mask();
+        let out = unwrap_ok!(
+            ThreadBuilder::new("builder_run")
+                .priority(DEFAULT_PRIORITY)
+                .soft_cpu_affinity(online)
+                .run(|| {
+                    let prev = shared.fetch_add(5, Ordering::SeqCst);
+                    (prev, true)
+                })
+        );
+        expect_eq!(out.0, 10);
+        expect_true!(out.1);
+        expect_eq!(shared.load(Ordering::SeqCst), 15);
+    }
+
+    /// Verifies `ThreadBuilder::spawn_detached` for both stateless (ZST) and capturing closures.
+    #[test]
+    fn test_thread_builder_spawn_detached() {
+        static ZST_RAN: AtomicBool = AtomicBool::new(false);
+        static ZST_TID: AtomicU64 = AtomicU64::new(0);
+        static CAP_VALUE: AtomicI32 = AtomicI32::new(0);
+        static CAP_DROPPED: AtomicI32 = AtomicI32::new(0);
+        static CAP_TID: AtomicU64 = AtomicU64::new(0);
+
+        ZST_RAN.store(false, Ordering::SeqCst);
+        ZST_TID.store(0, Ordering::SeqCst);
+        CAP_VALUE.store(0, Ordering::SeqCst);
+        CAP_DROPPED.store(0, Ordering::SeqCst);
+        CAP_TID.store(0, Ordering::SeqCst);
+
+        struct DropSignal(i32);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                CAP_DROPPED.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        unwrap_ok!(ThreadBuilder::new("detached_zst").spawn_detached(|| {
+            // SAFETY: Running on a live kernel thread.
+            let tid = unsafe { ThreadPtr::current().tid() };
+            ZST_TID.store(tid, Ordering::Release);
+            ZST_RAN.store(true, Ordering::Release);
+        }));
+        assert_true!(wait_for_cond_bounded(
+            || ZST_RAN.load(Ordering::Acquire),
+            HANDLE_TEST_TIMEOUT,
+        ));
+        let zst_tid = ZST_TID.load(Ordering::Acquire);
+        expect_ne!(zst_tid, 0u64);
+        expect_true!(wait_for_cond_bounded(|| !on_thread_list(zst_tid), HANDLE_TEST_TIMEOUT));
+
+        let payload = DropSignal(77);
+        unwrap_ok!(ThreadBuilder::new("detached_cap").spawn_detached(move || {
+            let payload = payload;
+            // SAFETY: Running on a live kernel thread.
+            let tid = unsafe { ThreadPtr::current().tid() };
+            CAP_TID.store(tid, Ordering::Release);
+            CAP_VALUE.store(payload.0, Ordering::Release);
+        }));
+        assert_true!(wait_for_cond_bounded(
+            || CAP_TID.load(Ordering::Acquire) != 0 && CAP_DROPPED.load(Ordering::Acquire) > 0,
+            HANDLE_TEST_TIMEOUT,
+        ));
+        let cap_tid = CAP_TID.load(Ordering::Acquire);
+        expect_ne!(cap_tid, 0u64);
+        assert_true!(wait_for_cond_bounded(|| !on_thread_list(cap_tid), HANDLE_TEST_TIMEOUT));
+        expect_eq!(CAP_VALUE.load(Ordering::Acquire), 77);
+        expect_eq!(CAP_DROPPED.load(Ordering::Acquire), 1);
+    }
+
+    /// Verifies `ThreadBuilder::priority` forwarding and last-wins order with `profile`.
+    #[test]
+    fn test_thread_builder_priority_profile_last_wins() {
+        fn entry() -> i32 {
+            0
+        }
+
+        let low_profile = SchedulerStateBaseProfile::fair(LOW_PRIORITY, true);
+        let low_weight = low_profile.fair_weight().raw_value();
+        let high_weight =
+            SchedulerStateBaseProfile::fair(HIGH_PRIORITY, true).fair_weight().raw_value();
+        let default_weight =
+            SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true).fair_weight().raw_value();
+        expect_ne!(low_weight, high_weight);
+        expect_ne!(high_weight, default_weight);
+
+        let profile_last = unwrap_ok!(
+            ThreadBuilder::new("builder_prof")
+                .priority(HIGH_PRIORITY)
+                .profile(&low_profile)
+                .create_stateless(entry)
+        );
+        // SAFETY: `profile_last` is live and owns the `Thread`.
+        let base_profile = unsafe { profile_last.as_raw().as_ref() }.snapshot_base_profile();
+        expect_eq!(base_profile.fair_weight().raw_value(), low_weight);
+        drop(profile_last);
+
+        let priority_last = unwrap_ok!(
+            ThreadBuilder::new("builder_prio")
+                .profile(&low_profile)
+                .priority(HIGH_PRIORITY)
+                .create_stateless(entry)
+        );
+        // SAFETY: `priority_last` is live and owns the `Thread`.
+        let base_profile = unsafe { priority_last.as_raw().as_ref() }.snapshot_base_profile();
+        expect_eq!(base_profile.fair_weight().raw_value(), high_weight);
     }
 }

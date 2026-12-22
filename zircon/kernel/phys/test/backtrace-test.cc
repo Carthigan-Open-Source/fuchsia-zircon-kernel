@@ -110,7 +110,7 @@ ptrdiff_t PHYS_SINGLETHREAD CheckAsmMacros() {
 }  // namespace
 
 [[gnu::noinline]] int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi,
-                               arch::EarlyTicks) {
+                               arch::EarlyTicks, const ArchInitInfo&) {
   Symbolize symbolize("backtrace-test");
 
   if (zbi) {

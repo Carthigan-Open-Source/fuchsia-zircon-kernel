@@ -13,16 +13,15 @@ how suspend and kill operations work in the kernel.
 
 Suspend and kill are operations that can be performed on threads.  Both of these
 operations are asynchronous in that the caller must wait for the operation to
-complete.  Inside the kernel, these operations are implemented as instance
-methods on the Thread struct:
+complete.  Inside the kernel, these operations are implemented on `ThreadPtr`:
 
-[`Thread::Suspend`] - Request a thread to suspend its execution until
-it is resumed via Thread::Resume.  Suspend is used to implement
+[`ThreadPtr::suspend()`] - Request a thread to suspend its execution until
+it is resumed via [`ThreadPtr::resume()`].  Suspend is used to implement
 debuggers.  Once suspended, a thread's register state can be
 read/written prior to resuming it.  This operation is exposed to user
 mode via [`zx_task_suspend()`].
 
-[`Thread::Kill`] - Request a thread to terminate itself.  This
+[`ThreadPtr::kill()`] - Request a thread to terminate itself.  This
 operation is not directly exposed to user mode.  That is, attempting
 to [`zx_task_kill()`] a thread is an error.  However, this operation
 is indirectly exposed via process destruction, both voluntary and
@@ -109,12 +108,11 @@ return, propagating that value.
 
 Eventually, when the stack has unwound, the thread will be at the edge, a safe
 point.  It is here, just before returning to user mode, that the thread checks
-its signals once more and acts on them by calling
-[`arch_iframe_process_pending_signals()`] or
-[`x86_syscall_process_pending_signals()`].  Both of these end up in
-[`process_pending_signals()`], which handles kill before suspend
-and keeps going until there are no signals left.  See
-[Processing pending thread signals] for its invariants and detailed operation.
+its signals once more and acts on them via [`iframe_process_pending_signals()`]
+or [`syscall_dispatch()`], which both call [`process_pending_signals()`].
+`process_pending_signals()` handles kill before suspend and keeps going until
+there are no signals left.  See [Processing pending thread signals] for its
+invariants and detailed operation.
 
 One thing worth noting about the blocked case is that unblocking a thread
 requires locking the entire priority inheritance chain that the thread is part
@@ -141,7 +139,7 @@ handlers job is to check for and optionally process pending signals.
 
 If the handler was invoked in a user context, that is, the CPU was in user mode
 at the time of the interrupt, then it's a safe point to suspend/terminate and
-the handler will call [`arch_iframe_process_pending_signals()`].
+the handler will call [`iframe_process_pending_signals()`].
 
 If, however, the handler was invoked in a kernel context, then the handler will
 do nothing because it can't know the state of the thread at the point it was
@@ -207,10 +205,6 @@ vdso
 zx_port_wait()
 user code
 ```
-
-The frame names in the following diagrams are those of the Rust implementation.
-The C++ `WaitQueue::BlockEtc()` and others are thin wrappers over the same
-code.
 
 However, this time the interrupt handler sees that it was invoked in kernel
 context rather than user context so it does not suspend itself.  Instead it
@@ -367,13 +361,13 @@ The key points to take away are:
    periodically check for pending signals and return if any are set.
 
 
-[`Thread::Suspend`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/include/kernel/thread.h;l=858;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
-[`Thread::Kill`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/include/kernel/thread.h;l=868;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
-[`Thread::SuspendOrKillInternal`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/kernel/thread.cc;l=512;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
+[`ThreadPtr::suspend()`]: /zircon/kernel/kernel/thread/signals.rs
+[`ThreadPtr::resume()`]: /zircon/kernel/kernel/thread/lifecycle.rs
+[`ThreadPtr::kill()`]: /zircon/kernel/kernel/thread/signals.rs
 [`process_pending_signals()`]: /zircon/kernel/kernel/thread/signals.rs
-[`Thread::check_kill_or_suspend_signal()`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/kernel/thread.rs;l=1083;drc=f16b887f4148eb346aec8ed4abc5d8825de154f4
-[`arch_iframe_process_pending_signals()`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/arch/arm64/exceptions_c.cc;l=615;drc=b07c2008ea00c1854c66fc30648e518a27b6fd34
-[`x86_syscall_process_pending_signals()`]: https://cs.opensource.google/fuchsia/fuchsia/+/main:zircon/kernel/arch/x86/exceptions_c.cc;l=607;drc=80c3a245853c67fc4dfdc68e6470f26951f506c1
+[`Thread::check_kill_or_suspend_signal()`]: /zircon/kernel/kernel/thread/mod.rs
+[`iframe_process_pending_signals()`]: /zircon/kernel/docs/process_pending_signals.md#call-sites
+[`syscall_dispatch()`]: /zircon/kernel/lib/syscalls/syscalls.rs
 [Processing pending thread signals]: /zircon/kernel/docs/process_pending_signals.md
 [`zx_task_suspend()`]: /reference/syscalls/task_suspend.md
 [`zx_task_kill()`]: /reference/syscalls/task_kill.md
