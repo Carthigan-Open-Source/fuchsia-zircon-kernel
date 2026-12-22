@@ -750,6 +750,17 @@ impl HandleTable {
     where
         F: FnMut(zx_handle_t, zx_rights_t, &Dispatcher) -> Result<(), Status>,
     {
+        self.for_each_handle_batched_impl(&mut func)
+    }
+
+    // Kept out of line and non-generic so the 1 KiB `Batch` buffer is emitted once and never
+    // hoisted under LTO into callers' prologues (such as `ProcessDispatcher::get_vmos` or
+    // `get_handle_table_info`) across unrelated work or user-copy page faults.
+    #[inline(never)]
+    fn for_each_handle_batched_impl(
+        &self,
+        func: &mut dyn FnMut(zx_handle_t, zx_rights_t, &Dispatcher) -> Result<(), Status>,
+    ) -> Result<(), Status> {
         // The cursor is linked into `cursors` by raw pointer, so pin it to the stack for the
         // duration of the iteration. `Drop` unregisters it if `func` returns early.
         let mut cursor = core::pin::pin!(HandleCursor::new(self));
