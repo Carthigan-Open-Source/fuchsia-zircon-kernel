@@ -241,16 +241,14 @@ fn is_out_handle(ty: &syn::Type) -> bool {
 /// Generates the entry point `entry_<name>` of the syscall whose
 /// implementation has signature `sig`.
 ///
-/// The entry point validates the user PC, reads the raw argument registers from the saved user
-/// register frame, sanitizes them into the implementation's parameter types, calls the
-/// implementation, copies out any output handles and returns the raw 64-bit result.
+/// The entry point reads the raw argument registers from the saved user register frame, sanitizes
+/// them into the implementation's parameter types, calls the implementation, copies out any output
+/// handles and returns the raw 64-bit result.
 fn frame_entry(sig: &Signature, base_name: &Ident) -> TokenStream2 {
     // Derive the generated entry symbol (`entry_<name>`) and its syscall number constant
     // (`ZX_SYS_<NAME>`, passed to `invalid_syscall_pc` if PC validation fails).
     let fn_name = &sig.ident;
     let entry_name = quote::format_ident!("entry_{}", base_name.unraw());
-    let syscall_num =
-        quote::format_ident!("ZX_SYS_{}", base_name.unraw().to_string().to_uppercase());
     let syscalls = quote!(crate::syscalls_rs::syscalls);
 
     // Partition per-argument codegen in one pass over the signature:
@@ -352,31 +350,23 @@ fn frame_entry(sig: &Signature, base_name: &Ident) -> TokenStream2 {
         /// # Safety
         ///
         /// The caller must ensure this is called only by `syscall_dispatch`, after
-        /// `do_syscall_pre`, on the syscall path of the current user thread, with `frame`
-        /// non-null, aligned for `SyscallFrame`, pointing to the thread's live, initialized
-        /// syscall register frame, valid for reads and writes, with no aliasing Rust references or
-        /// concurrent accesses (other than the syscall's own exclusive access while running, which
-        /// must keep `frame` initialized and drop any borrow before returning), and `pc_offset`
-        /// equal to the offset of the user program counter from the start of the vDSO code.
+        /// `do_syscall_pre` and after validating the user program counter, on the syscall path of
+        /// the current user thread, with `frame` non-null, aligned for `SyscallFrame`, pointing to
+        /// the thread's live, initialized syscall register frame, valid for reads and writes, with
+        /// no aliasing Rust references or concurrent accesses (other than the syscall's own
+        /// exclusive access while running, which must keep `frame` initialized and drop any borrow
+        /// before returning).
         // SAFETY: `entry_<base_name>` is uniquely named per syscall (enforced by the
         // `syscall_signatures::#base_name` type check and matching `#[cfg]` propagation) and
         // matches the Zither-generated `extern "C"` declaration in `kernel_wrappers.rs`.
         #[unsafe(no_mangle)]
         unsafe extern "C" fn #entry_name(
             #frame_param: *mut #syscalls::SyscallFrame,
-            pc_offset: usize,
         ) -> u64 {
             #[allow(unused_imports)]
             use crate::syscalls_rs::safe_syscall_argument::SafeSyscallArgument;
             #[allow(unused_imports)]
             use #syscalls::SyscallReturn as _;
-            if !crate::userabi::valid_syscall_pc::#base_name(pc_offset) {
-                core::hint::cold_path();
-                return #syscalls::invalid_syscall_pc(
-                    crate::syscalls_rs::syscall_numbers::#syscall_num,
-                    pc_offset,
-                );
-            }
             #loads
             #(#out_handles)*
             #call
@@ -463,8 +453,6 @@ mod tests {
         assert!(body.contains("* mut crate :: syscalls_rs :: syscalls :: SyscallFrame"), "{body}");
         assert!(body.contains("syscall_arg :: < 2usize >"), "{body}");
         assert!(body.contains("out_handle_2"), "{body}");
-        assert!(body.contains("ZX_SYS_EXAMPLE_CALL"), "{body}");
-        assert!(body.contains("valid_syscall_pc :: example_call"), "{body}");
         assert!(body.contains("ZX_EXCP_POLICY_CODE_HANDLE_LEAK"), "{body}");
     }
 

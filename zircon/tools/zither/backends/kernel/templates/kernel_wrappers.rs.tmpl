@@ -11,29 +11,49 @@
 // DO NOT EDIT. Generated from FIDL library zx by zither, a Fuchsia platform tool.
 
 // The syscall dispatch table. The `entry_<syscall>` entry points are generated alongside each
-// `sys_<syscall>` implementation by `#[syscalls_macro::syscall]`; each validates the user program
-// counter, reads and sanitizes the syscall's arguments from the saved user register frame, calls
-// the implementation and copies any output handles back to user memory.
+// `sys_<syscall>` implementation by `#[syscalls_macro::syscall]`; each reads and sanitizes the
+// syscall's arguments from the saved user register frame, calls the implementation and copies any
+// output handles back to user memory.
 
-use super::{SyscallEntry, SyscallFrame, entry_invalid_syscall};
-use crate::syscalls_rs::syscall_numbers::ZX_SYS_COUNT;
+use super::{SyscallEntry, SyscallFrame, SyscallTableEntry, ValidSyscallPC, entry_invalid_syscall};
+use crate::syscalls_rs::syscall_numbers::*;
 
 unsafe extern "C" {
 {{- range . }}
 {{- if not .VdsoCall }}
-    fn entry_{{ LowerCaseWithUnderscores . }}(frame: *mut SyscallFrame, pc_offset: usize) -> u64;
+    fn entry_{{ LowerCaseWithUnderscores . }}(frame: *mut SyscallFrame) -> u64;
 {{- end }}
 {{- end }}
 }
 
-/// Syscall entry points, indexed by syscall number, with a trailing sentinel for out-of-range
-/// syscall numbers.
-pub(super) static SYSCALL_ENTRIES: [SyscallEntry; ZX_SYS_COUNT + 1] = [
+/// Syscall entry points and the vDSO code offset of their (first) valid user PC, indexed by
+/// syscall number, with a trailing sentinel for out-of-range syscall numbers.
+pub(super) static SYSCALL_ENTRIES: [SyscallTableEntry; ZX_SYS_COUNT + 1] = [
 {{- range . }}
 {{- if not .VdsoCall }}
-    entry_{{ LowerCaseWithUnderscores . }},
+    SyscallTableEntry {
+        entry: entry_{{ LowerCaseWithUnderscores . }} as SyscallEntry,
+        pc_offset: ValidSyscallPC::{{ UpperCaseWithUnderscores . }}_PC_OFFSET,
+    },
 {{- end }}
 {{- end }}
-    entry_invalid_syscall,
+    SyscallTableEntry { entry: entry_invalid_syscall as SyscallEntry, pc_offset: usize::MAX },
 ];
+
+/// Returns whether `pc_offset` is the vDSO code offset of any valid user PC for syscall `num`.
+///
+/// This is the slow path of the dispatcher's check against `SYSCALL_ENTRIES`, for the few syscalls
+/// that the vDSO enters from more than one place and for invalid PCs.
+#[cold]
+#[inline(never)]
+pub(super) fn valid_syscall_pc(num: u64, pc_offset: usize) -> bool {
+    match num {
+{{- range . }}
+{{- if not .VdsoCall }}
+        ZX_SYS_{{ UpperCaseWithUnderscores . }} => ValidSyscallPC::{{ LowerCaseWithUnderscores . }}(pc_offset),
+{{- end }}
+{{- end }}
+        _ => false,
+    }
+}
 {{ end }}

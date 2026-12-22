@@ -264,14 +264,21 @@ macro_rules! syscall_category {
 ///     `pub fn <syscall-name>(offset: usize) -> bool`
 /// This tests whether `<start of vDSO code> + offset` is a valid PC
 /// for entering the kernel with `<syscall-name>`'s syscall number.
+///
+/// Also defines `<SYSCALL-NAME>_PC_OFFSET`, the offset of the first such PC (for
+/// nearly every syscall, the only one), for the syscall dispatcher's fast check.
 macro_rules! valid_syscall_pc {
-    ($syscall:ident, [ $($caller:ident),* $(,)? ]) => {
+    ($syscall:ident, [ $first:ident $(, $caller:ident)* $(,)? ]) => {
         paste::paste! {
+            pub const [<$syscall:upper _PC_OFFSET>]: usize =
+                [<VDSO_CODE_SYSRET_zx_ $syscall _VIA_ $first>] - VDSO_CODE_START;
+
             #[inline]
             pub fn $syscall(offset: usize) -> bool {
+                offset == [<$syscall:upper _PC_OFFSET>]
                 $(
-                    offset == [<VDSO_CODE_SYSRET_zx_ $syscall _VIA_ $caller>] - VDSO_CODE_START
-                )||*
+                    || offset == [<VDSO_CODE_SYSRET_zx_ $syscall _VIA_ $caller>] - VDSO_CODE_START
+                )*
             }
         }
     };

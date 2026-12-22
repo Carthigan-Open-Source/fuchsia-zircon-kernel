@@ -75,14 +75,49 @@ pub mod syscalls_rs {
     pub struct SyscallFrame(pub [u64; 8]);
 
     /// Signature of the `entry_<syscall>` entry points.
-    pub type SyscallEntry = unsafe extern "C" fn(*mut SyscallFrame, usize) -> u64;
+    pub type SyscallEntry = unsafe extern "C" fn(*mut SyscallFrame) -> u64;
+
+    /// An entry of the syscall dispatch table.
+    pub struct SyscallTableEntry {
+        pub entry: SyscallEntry,
+        pub pc_offset: usize,
+    }
 
     /// Stub sentinel entry for out-of-range syscall numbers.
-    unsafe extern "C" fn entry_invalid_syscall(
-        _frame: *mut SyscallFrame,
-        _pc_offset: usize,
-    ) -> u64 {
+    unsafe extern "C" fn entry_invalid_syscall(_frame: *mut SyscallFrame) -> u64 {
         syscall_numbers::ZX_SYS_COUNT as u64
+    }
+
+    /// Stub of `crate::userabi::valid_syscall_pc`: each syscall's only valid PC offset is 0x100
+    /// plus its syscall number.
+    #[allow(non_snake_case)]
+    pub mod ValidSyscallPC {
+        macro_rules! stub_valid_pcs {
+            ($($name:ident, $offset:ident => $num:ident),* $(,)?) => {
+                $(
+                    pub const $offset: usize = 0x100 + super::syscall_numbers::$num as usize;
+                    pub fn $name(offset: usize) -> bool {
+                        offset == $offset
+                    }
+                )*
+            };
+        }
+
+        stub_valid_pcs! {
+            channel_create, CHANNEL_CREATE_PC_OFFSET => ZX_SYS_CHANNEL_CREATE,
+            channel_read, CHANNEL_READ_PC_OFFSET => ZX_SYS_CHANNEL_READ,
+            channel_write, CHANNEL_WRITE_PC_OFFSET => ZX_SYS_CHANNEL_WRITE,
+            clock_get_monotonic_via_kernel, CLOCK_GET_MONOTONIC_VIA_KERNEL_PC_OFFSET =>
+                ZX_SYS_CLOCK_GET_MONOTONIC_VIA_KERNEL,
+            handle_close_many, HANDLE_CLOSE_MANY_PC_OFFSET => ZX_SYS_HANDLE_CLOSE_MANY,
+            ktrace_control, KTRACE_CONTROL_PC_OFFSET => ZX_SYS_KTRACE_CONTROL,
+            nanosleep, NANOSLEEP_PC_OFFSET => ZX_SYS_NANOSLEEP,
+            process_exit, PROCESS_EXIT_PC_OFFSET => ZX_SYS_PROCESS_EXIT,
+            syscall_next, SYSCALL_NEXT_PC_OFFSET => ZX_SYS_SYSCALL_NEXT,
+            syscall_test0, SYSCALL_TEST0_PC_OFFSET => ZX_SYS_SYSCALL_TEST0,
+            syscall_test1, SYSCALL_TEST1_PC_OFFSET => ZX_SYS_SYSCALL_TEST1,
+            syscall_test2, SYSCALL_TEST2_PC_OFFSET => ZX_SYS_SYSCALL_TEST2,
+        }
     }
 
     /// Defines a stub `entry_<syscall>` per syscall that returns its own syscall number.
@@ -90,7 +125,7 @@ pub mod syscalls_rs {
         ($($name:ident => $num:ident),* $(,)?) => {
             $(
                 #[unsafe(no_mangle)]
-                extern "C" fn $name(_frame: *mut SyscallFrame, _pc_offset: usize) -> u64 {
+                extern "C" fn $name(_frame: *mut SyscallFrame) -> u64 {
                     syscall_numbers::$num
                 }
             )*
@@ -115,24 +150,42 @@ pub mod syscalls_rs {
     #[cfg(test)]
     mod tests {
         use super::SyscallFrame;
-        use super::kernel_wrappers::SYSCALL_ENTRIES;
+        use super::kernel_wrappers::{SYSCALL_ENTRIES, valid_syscall_pc};
         use super::syscall_numbers::{SYSCALL_NAME_REFS, ZX_SYS_COUNT};
 
-        /// Tests that the dispatch table has one entry per syscall, each at its syscall number,
-        /// followed by the out-of-range sentinel entry.
+        /// Tests that the dispatch table has one entry per syscall, each at its syscall number
+        /// and with that syscall's valid PC offset, followed by the out-of-range sentinel entry.
         #[test]
         fn entries_are_indexed_by_syscall_number() {
             assert_eq!(SYSCALL_ENTRIES.len(), ZX_SYS_COUNT + 1);
             assert_eq!(SYSCALL_NAME_REFS.len(), ZX_SYS_COUNT);
             let mut frame = SyscallFrame([0u64; 8]);
-            for (num, entry) in SYSCALL_ENTRIES.iter().enumerate() {
+            for (num, table_entry) in SYSCALL_ENTRIES[..ZX_SYS_COUNT].iter().enumerate() {
                 // SAFETY: The stub entry points ignore their arguments.
                 assert_eq!(
-                    unsafe { entry(core::ptr::from_mut(&mut frame), 0) },
+                    unsafe { (table_entry.entry)(core::ptr::from_mut(&mut frame)) },
                     num as u64,
                     "entry {num}"
                 );
+                assert_eq!(table_entry.pc_offset, 0x100 + num, "entry {num}");
             }
+            let sentinel = &SYSCALL_ENTRIES[ZX_SYS_COUNT];
+            // SAFETY: The stub sentinel ignores its argument.
+            assert_eq!(
+                unsafe { (sentinel.entry)(core::ptr::from_mut(&mut frame)) },
+                ZX_SYS_COUNT as u64
+            );
+            assert_eq!(sentinel.pc_offset, usize::MAX);
+        }
+
+        /// Tests that the full PC check dispatches on the syscall number.
+        #[test]
+        fn valid_syscall_pc_checks_each_syscall() {
+            for num in 0..ZX_SYS_COUNT {
+                assert!(valid_syscall_pc(num as u64, 0x100 + num), "syscall {num}");
+                assert!(!valid_syscall_pc(num as u64, 0x101 + num), "syscall {num}");
+            }
+            assert!(!valid_syscall_pc(ZX_SYS_COUNT as u64, 0x100 + ZX_SYS_COUNT));
         }
     }
 }
