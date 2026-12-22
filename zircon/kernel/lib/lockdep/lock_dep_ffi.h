@@ -16,8 +16,10 @@
 #include <kernel/ffi.h>
 #include <lockdep/lockdep.h>
 
+#ifdef UNITTESTS_ENABLED
 // Wait for a loop detection pass to complete, or timeout. This is exposed for tests.
 zx_status_t TriggerAndWaitForLoopDetection(zx_instant_mono_t deadline);
+#endif  // UNITTESTS_ENABLED
 
 __BEGIN_CDECLS
 
@@ -28,14 +30,23 @@ const lockdep::LockDependencySet* cpp_lockdep_state_dependency_set(
     const lockdep::ValidatorLockClassState* state);
 lockdep::ValidatorLockClassState* cpp_lockdep_state_connected_set(
     lockdep::ValidatorLockClassState* state);
+#ifdef UNITTESTS_ENABLED
+void cpp_lockdep_state_reset(lockdep::ValidatorLockClassState* state);
+#endif  // UNITTESTS_ENABLED
 void cpp_lockdep_thread_lock_state_init(ffi::Uninitialized<lockdep::ThreadLockState>* out);
 void cpp_lockdep_thread_lock_state_destroy(lockdep::ThreadLockState* state);
+#ifdef UNITTESTS_ENABLED
+lockdep::LockResult cpp_lockdep_thread_lock_state_last_result(
+    const lockdep::ThreadLockState* state);
+#endif  // UNITTESTS_ENABLED
 const lockdep::LockClassState* cpp_lockdep_entry_id(const lockdep::AcquiredLockEntry* entry);
 uintptr_t cpp_lockdep_entry_order(const lockdep::AcquiredLockEntry* entry);
 const char* cpp_lockdep_result_to_string(lockdep::LockResult result);
 void cpp_lockdep_loop_detection_pass();
 
+#ifdef UNITTESTS_ENABLED
 zx_status_t rust_lockdep_trigger_and_wait_for_loop_detection(zx_instant_mono_t deadline);
+#endif  // UNITTESTS_ENABLED
 void rust_lockdep_system_lock_validation_error(const lockdep::AcquiredLockEntry* lock_entry,
                                                const lockdep::AcquiredLockEntry* conflicting_entry,
                                                const lockdep::ThreadLockState* state,

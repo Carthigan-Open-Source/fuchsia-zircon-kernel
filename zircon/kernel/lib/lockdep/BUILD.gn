@@ -27,11 +27,7 @@ kernel_rust_mod("lockdep-rs") {
     "lock_dep_ffi.rs",
   ]
   deps = [
-    "//sdk/rust/zx-status",
-    "//sdk/rust/zx-types",
     "//src/lib/kprint",
-    "//src/lib/ksync",
-    "//src/lib/lazy_init:lazy_init_rs",
     "//src/lib/lockdep/rust:lockdep",
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
@@ -39,6 +35,13 @@ kernel_rust_mod("lockdep-rs") {
     "//zircon/kernel/lib/console:console_rs",
     "//zircon/kernel/lib/debug",
     "//zircon/kernel/lib/init:init_rust",
+  ]
+  test_deps = [
+    "//sdk/rust/zx-status",
+    "//sdk/rust/zx-types",
+    "//src/lib/ksync",
+    "//src/lib/lazy_init:lazy_init_rs",
+    "//zircon/kernel/lib/unittest:unittest-rs",
   ]
 }
 

@@ -7,12 +7,15 @@
 use super::{
     AcquiredLockEntry, LockResult, MAX_LOCK_DEPENDENCIES, ThreadLockState, ValidatorLockClassState,
 };
+#[cfg(ktest)]
 use crate::platform_rs::timer::InstantMono;
 use core::ffi::{c_char, c_void};
 use core::mem::MaybeUninit;
 use core::sync::atomic::AtomicPtr;
 use lockdep::LockFlags;
+#[cfg(ktest)]
 use zx_status::Status;
+#[cfg(ktest)]
 use zx_types::{zx_instant_mono_t, zx_status_t};
 
 unsafe extern "C" {
@@ -60,6 +63,15 @@ unsafe extern "C" {
         state: *mut ValidatorLockClassState,
     ) -> *mut ValidatorLockClassState;
 
+    /// Clears the dependency set of `state` and returns it to its own connected set.
+    ///
+    /// # Safety
+    ///
+    /// `state` must be a non-null, 8-byte-aligned pointer to a live, initialized
+    /// `ValidatorLockClassState` (not a `MetadataLockClassState`) for the duration of this call.
+    #[cfg(ktest)]
+    pub(super) fn cpp_lockdep_state_reset(state: *mut ValidatorLockClassState);
+
     /// Initializes an uninitialized `ThreadLockState` in place.
     ///
     /// # Safety
@@ -74,6 +86,18 @@ unsafe extern "C" {
     /// `state` must be a non-null, aligned pointer to an initialized `ThreadLockState` that is not
     /// used afterwards and has no concurrent readers or writers.
     pub(super) fn cpp_lockdep_thread_lock_state_destroy(state: *mut ThreadLockState);
+
+    /// Returns the result of the most recent validated acquisition recorded in `state`.
+    ///
+    /// # Safety
+    ///
+    /// `state` must be a non-null, `align_of::<ThreadLockState>()`-aligned pointer to a live,
+    /// initialized `ThreadLockState` that is not concurrently modified for the duration of this
+    /// call.
+    #[cfg(ktest)]
+    pub(super) fn cpp_lockdep_thread_lock_state_last_result(
+        state: *const ThreadLockState,
+    ) -> LockResult;
 
     /// Returns the lock class ID stored in `entry`.
     ///
@@ -108,8 +132,14 @@ unsafe extern "C" {
 ///
 /// # Safety
 ///
-/// Must only be called in blockable thread context after `LK_INIT_LEVEL_EARLIEST`
-/// (`lock_dep_event_init`) and threading initialization have completed.
+/// The caller must run in a blockable thread context with no spinlocks held
+/// (`num_spinlocks_held() == 0`) after `LK_INIT_LEVEL_EARLIEST` (`lock_dep_event_init`) and
+/// threading initialization have completed.
+///
+/// # Panics
+///
+/// Panics if a `ChainLockTransaction` is active on the current CPU.
+#[cfg(ktest)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rust_lockdep_trigger_and_wait_for_loop_detection(
     deadline: zx_instant_mono_t,
