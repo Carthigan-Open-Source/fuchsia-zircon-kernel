@@ -406,7 +406,6 @@ kernel_rust_mod("arch-x86-rs") {
     "//src/lib/zr",
     "//third_party/rust_crates:pin-init",
     "//third_party/rust_crates:zerocopy",
-    "//zircon/kernel/arch:arch-types-bindings",
     "//zircon/kernel/lib/acpi_lite/rust:acpi_lite",
     "//zircon/kernel/lib/arch:arch-rs",
     "//zircon/kernel/lib/boot-options:boot-options-rs",

@@ -24,8 +24,8 @@ pub type ArchInitFn = unsafe fn();
 pub type ArchLateInitPercpuFn = unsafe fn();
 pub type ArchEnterIdleStateFn = unsafe extern "C" fn();
 
-pub type ArchPrepareUspaceFn<Iframe> = unsafe extern "C" fn(&UserEntryState, *mut Iframe);
-pub type ArchEnterUspaceFn<Iframe> = unsafe extern "C" fn(*const Iframe) -> !;
+pub type ArchPrepareUspaceFn<Iframe> = unsafe fn(&UserEntryState, *mut Iframe);
+pub type ArchEnterUspaceFn<Iframe> = unsafe fn(*const Iframe) -> !;
 
 pub type ArchThreadInitializeFn = unsafe extern "C" fn(*mut core::ffi::c_void, usize);
 pub type ArchThreadConstructFirstFn = unsafe extern "C" fn(*mut core::ffi::c_void);

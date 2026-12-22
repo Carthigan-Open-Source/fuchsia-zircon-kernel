@@ -6,12 +6,12 @@
 
 //! Exception handling, trap causes, and exception context helpers for RISC-V 64.
 
+use super::GeneralRegsSource;
 use super::arch::{
     RISCV64_CSR_SSTATUS_SPIE, RISCV64_CSR_SSTATUS_SPP, RISCV64_CSR_STVAL, riscv64_csr_read,
 };
 use super::crashlog::CrashlogRegs;
 use super::restricted::{Iframe, SyscallRegs};
-use super::thread::GeneralRegsSource;
 use super::user_copy::{RISCV_CAPTURE_USER_COPY_FAULTS_BIT, arch_copy_from_user};
 use super::vm::is_user_accessible;
 use crate::counters;
@@ -880,17 +880,6 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     unsafe {
         crate::kernel::thread::process_pending_signals(GeneralRegsSource::Iframe, iframe.cast());
     }
-}
-
-/// Process pending signals for the current thread from an interrupt frame.
-///
-/// # Safety
-///
-/// Same preconditions as [`iframe_process_pending_signals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: Discharged by this function's `# Safety` contract.
-    unsafe { iframe_process_pending_signals(iframe) };
 }
 
 /// Dumps the architectural exception context and user stack bottom.

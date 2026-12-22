@@ -180,9 +180,8 @@ impl IWakeRequeueHook for DefaultWakeHooks {}
 
 /// Pinned wrapper around [`UnblockList`] (`DoublyLinkedList<NonNull<Thread>, UnblockListTag>`).
 ///
-/// [`UnblockList`] (and C++ `Thread::UnblockList`, which shares its single-word sentinel-encoded
-/// head pointer layout over `Thread::unblock_list_node`) is self-referential: its end sentinel
-/// encodes the address of the list object itself (`(uintptr_t)this | 1`). Consequently,
+/// [`UnblockList`] is self-referential: its end sentinel encodes the address of the list object
+/// itself (`(uintptr_t)this | 1`). Consequently,
 /// `ThreadUnblockList` is pinned in place via [`ThreadUnblockList::init`] and structurally pins
 /// `list` so it remains `!Unpin`.
 #[repr(C)]

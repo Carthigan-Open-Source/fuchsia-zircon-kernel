@@ -4,34 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
-import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = []
-  public_configs = [ "//zircon/kernel/switch:headers" ]
-  public_deps = [ "//zircon/kernel/lib/libc:headers" ]
-}
-
-kernel_bindgen_crate("arch-types-bindings") {
-  headers = [ "//zircon/kernel/include/arch.h" ]
-  cpp = true
-  non_rust_deps = [ ":headers" ]
-  raw_lines = [ "#![no_std]" ]
-  type_allowlist = [
-    "UserEntryState",
-    "GeneralRegsSource",
-  ]
-  rustified_enum = [ "GeneralRegsSource" ]
-  std_derives = [
-    "default",
-    "eq",
-    "partialeq",
-  ]
-  expect_lints = []
-  notice_year = 2026
-}
 
 kernel_rust_mod("arch-rs") {
   output_name = "arch_rs"
@@ -45,10 +18,10 @@ kernel_rust_mod("arch-rs") {
     "src/ops.rs",
   ]
   deps = [
-    ":arch-types-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/zr",
+    "//third_party/rust_crates:pin-init",
     "//zircon/kernel/phys/handoff:handoff-rs",
   ]
   if (current_cpu == "arm64") {

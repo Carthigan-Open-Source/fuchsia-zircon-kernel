@@ -7,11 +7,11 @@
 //! Architectural debugger register accessors and control for RISC-V 64.
 
 use super::arch::RISCV64_CSR_VTYPE_VILL;
-use super::feature;
 use super::restricted::Iframe;
-use super::thread::{GeneralRegsSource, locked_thread_arch, locked_thread_arch_mut};
+use super::thread::{locked_thread_arch, locked_thread_arch_mut};
 use super::vector::riscv64_vlmax;
 use super::vm::is_valid_user_pc;
+use super::{GeneralRegsSource, feature};
 use crate::clt_tag;
 use crate::kernel::thread::{ThreadLockGuard, thread_lock_guard};
 use core::ffi::c_void;

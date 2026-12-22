@@ -4,11 +4,11 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Cross-architecture user exception context types and helpers (`<arch/exception.h>`).
+//! Cross-architecture user exception context types and helpers.
 
 use zx_types::zx_exception_report_t;
 
-/// Architectural exception context (`arch_exception_context_t`).
+/// Architectural exception context (`struct arch_exception_context`).
 pub type ArchExceptionContext = crate::arch_rs::exceptions::ArchExceptionContext;
 
 /// Dumps architecture-specific state to the console. `context` typically comes from a call to
@@ -64,7 +64,7 @@ pub unsafe fn arch_fill_in_exception_context(
 ///
 /// - `thread` must point to the valid, currently executing user
 ///   [`Thread`](crate::kernel::thread::Thread) with its lock held (`thread.lock()`).
-/// - `context` must be a valid, initialized `arch_exception_context_t` for `thread` whose `frame`
+/// - `context` must be a valid, initialized [`ArchExceptionContext`] for `thread` whose `frame`
 ///   (if non-null) points to a valid, writable `iframe_t` that remains valid with no conflicting
 ///   references until [`arch_remove_exception_context`] is called.
 #[inline]

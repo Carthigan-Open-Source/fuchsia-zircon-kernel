@@ -283,8 +283,8 @@
 // would be disastrous to reload the shadow-call-stack pointer because the
 // correct value to reflect the interrupted thread's kernel call stack exists
 // only in the register!) But when an exception happens in a lower EL
-// (i.e. user mode), these registers must be reloaded from the struct
-// arch_thread accessible via TPIDR_EL1 before reaching any C functions.
+// (i.e. user mode), these registers must be reloaded from the ArchThread
+// accessible via TPIDR_EL1 before reaching any C functions.
 .macro restore_fixed_regs tp_tmp:req, restore_scsp:req
   mrs \tp_tmp, tpidr_el1
   .if \restore_scsp
@@ -667,8 +667,8 @@ iframe.smccc10_workaround.el0 serror_lower_a32
   // Fetch the MDSCR_EL1 value iframe.exc.save.el0 saved in arch_thread.
   ldr x11, [x9, CURRENT_MDSCR_OFFSET]
 
-  // The shadow-call-stack pointer (x18) is saved/restored in struct
-  // arch_thread on context switch.  On entry from EL0, it gets reloaded from
+  // The shadow-call-stack pointer (x18) is saved/restored in ArchThread
+  // on context switch.  On entry from EL0, it gets reloaded from
   // there via the restore_fixed_regs macro above.  So when returning to EL0,
   // we must make sure to write back the current value (which should always be
   // the base, since returning to EL0 should be the base of the call stack) so

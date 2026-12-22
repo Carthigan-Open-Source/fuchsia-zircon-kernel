@@ -229,8 +229,7 @@ struct Mapping {
     vmar: Option<RefPtr<VmAddressRegion>>,
 }
 
-// Each mapping slot occupies one pointer word, matching `Thread::kKernelStackSize` in
-// `<kernel/thread.h>`.
+// Each mapping slot occupies one pointer word.
 zr::static_assert!(size_of::<Mapping>() == size_of::<*const c_void>());
 zr::static_assert!(align_of::<Mapping>() == align_of::<*const c_void>());
 
@@ -274,8 +273,6 @@ impl Mapping {
 ///
 /// A kernel stack object is not valid until init() has been successfully
 /// called.
-///
-/// Its size and alignment match `Thread::stack_` in `<kernel/thread.h>`.
 #[repr(C)]
 #[derive(Default)]
 pub struct KernelStack {

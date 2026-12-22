@@ -42,12 +42,6 @@ static_assert(alignof(arch_exception_context) == 8);
 
 static inline void x86_cli() { __asm__ __volatile__("cli"); }
 
-static inline uint64_t x86_read_gs_offset64(uintptr_t offset) {
-  uint64_t ret;
-  __asm__("movq  %%gs:%1, %0" : "=r"(ret) : "m"(*(uint64_t*)(offset)));
-  return ret;
-}
-
 typedef uint64_t x86_flags_t;
 
 static inline uint64_t x86_save_flags() {

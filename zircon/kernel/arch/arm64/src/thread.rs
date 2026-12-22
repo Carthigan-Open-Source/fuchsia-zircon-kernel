@@ -16,8 +16,7 @@ use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{with_exposed_provenance, with_exposed_provenance_mut};
 
 use arm64_asm_bindings::{
-    ARCH_THREAD_ALIGN, ARCH_THREAD_SIZE, ARCH_THREAD_TP_OFFSET, CURRENT_FPSTATE_OFFSET,
-    CURRENT_MDSCR_OFFSET, CURRENT_PERCPU_PTR_OFFSET, CURRENT_SCSP_OFFSET,
+    CURRENT_FPSTATE_OFFSET, CURRENT_MDSCR_OFFSET, CURRENT_PERCPU_PTR_OFFSET, CURRENT_SCSP_OFFSET,
 };
 use debug::{dprintf, ltracef};
 use regio::arm64::{SysReg, spec};
@@ -37,7 +36,7 @@ use crate::kernel::thread::{
 
 const LOCAL_TRACE: u32 = 0;
 
-/// Architecture-specific thread state (`struct arch_thread` in `<arch/arch_thread.h>`).
+/// Architecture-specific thread state.
 #[repr(C)]
 #[derive(pin_init::Zeroable)]
 pub struct ArchThread {
@@ -107,12 +106,6 @@ zr::static_assert!(THREAD_POINTER_LOCATION_OFFSET.is_multiple_of(8));
 // have the shadow call stack on.
 zr::static_assert!(cfg!(sanitize = "shadow-call-stack"));
 
-// Match the opaque C++ `struct arch_thread` storage and thread pointer offset in
-// `<arch/arch_thread.h>`.
-zr::static_assert!(size_of::<ArchThread>() == ARCH_THREAD_SIZE as usize);
-zr::static_assert!(align_of::<ArchThread>() == ARCH_THREAD_ALIGN as usize);
-zr::static_assert!(offset_of!(ArchThread, sp) == ARCH_THREAD_TP_OFFSET as usize);
-
 // The assembly and compiler-ABI offsets are relative to `sp`, where TPIDR_EL1 points.
 zr::static_assert!(
     offset_of!(ArchThread, stack_guard) as isize - offset_of!(ArchThread, sp) as isize
@@ -166,7 +159,7 @@ fn current_stack_guard() -> usize {
 ///
 /// # Safety
 ///
-/// `thread` points to a C++ `Thread`; the result is only an offset of `thread`.
+/// `thread` points to a `Thread`; the result is only an offset of `thread`.
 #[inline(always)]
 pub(super) unsafe fn thread_arch(thread: *mut Thread) -> *mut ArchThread {
     // SAFETY: the caller guarantees `thread`, and the facade only offsets the pointer.
@@ -241,7 +234,6 @@ unsafe extern "C" {
     );
 }
 
-// LINT.IfChange(arm64_current_thread)
 /// Returns the current compiler thread pointer (`tpidr_el1`).
 ///
 /// Reads `tpidr_el1` via inline assembly omitting `pure`, `readonly`, and `nomem` so each call
@@ -361,7 +353,6 @@ unsafe fn arch_set_current_thread(t: *mut Thread) {
     // reads observe the new `tpidr_el1`.
     unsafe { asm!("msr tpidr_el1, {tp}", tp = in(reg) tp, options(nostack, preserves_flags)) };
 }
-// LINT.ThenChange(//zircon/kernel/arch/arm64/include/arch/current_thread.h:arm64_current_thread)
 
 /// Initializes the architectural state of `thread` so that its first context switch enters
 /// `entry_point` at the top of its stack.

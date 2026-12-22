@@ -63,7 +63,6 @@ mod tests {
     use pin_init::{PinInit, pin_data, pinned_drop};
     use rand::rngs::SmallRng;
     use rand::{RngExt as _, SeedableRng as _};
-    use thread_layout_bindings as layout;
     use unittest::{
         assert_eq, assert_false, assert_gt, assert_ne, assert_true, expect_eq, expect_err,
         expect_false, expect_ge, expect_ne, expect_ok, expect_true, unwrap_ok, unwrap_some,
@@ -311,12 +310,12 @@ mod tests {
                     *proof.user_state_saved_mut() = user_state_saved;
                     *proof.migrate_pending_mut() = migrate_pending;
 
-                    // The proof's `SchedulerState` facade and `ThreadState` sit over the members
-                    // at the offsets `<kernel/thread_layout.h>` declares.
+                    // The proof's `SchedulerState` facade and `ThreadState` sit over the
+                    // corresponding `Thread` members.
                     scheduler_state_matches = core::ptr::from_ref(proof.scheduler_state()).addr()
-                        == current_ptr.addr() + layout::ThreadLayout_kSchedulerStateOffset;
+                        == current_ptr.addr() + core::mem::offset_of!(Thread, scheduler_state);
                     wait_queue_state_matches = core::ptr::from_ref(proof.wait_queue_state()).addr()
-                        == current_ptr.addr() + layout::ThreadLayout_kWaitQueueStateOffset;
+                        == current_ptr.addr() + core::mem::offset_of!(Thread, wait_queue_state);
                     guard.release();
                 }
                 // Check release against this transaction's token rather than `is_unlocked()`,

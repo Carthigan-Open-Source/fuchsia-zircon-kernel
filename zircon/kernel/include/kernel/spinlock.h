@@ -10,11 +10,11 @@
 
 #include <lib/zircon-internal/thread_annotations.h>
 #include <stdint.h>
+#include <zircon/compiler.h>
 
-#include <kernel/cpu.h>
-#include <kernel/spin_tracing_config.h>
-#include <kernel/spin_tracing_storage.h>
+#include <kernel/lock_trace_config.h>
 #include <ktl/atomic.h>
+#include <ktl/type_traits.h>
 #include <lockdep/lockdep.h>
 
 enum class SpinLockOptions : uint8_t {
@@ -30,9 +30,7 @@ enum class SpinLockOptions : uint8_t {
 // `//zircon/kernel/kernel/spinlock.rs` for C++ lockdep traits, `ksync` layout assertions, and
 // Clang thread-safety capability annotations.
 template <SpinLockOptions Options>
-class TA_CAP("mutex") alignas(8) SpinLockBase
-    : public spin_tracing::LockNameStorage<spin_tracing::LockType::kSpinlock,
-                                           kSchedulerLockSpinTracingEnabled> {
+class TA_CAP("mutex") alignas(8) SpinLockBase {
  public:
   // kernel/spinlock.rs implements the SpinLock and MonitoredSpinLock instantiations.
   static_assert(Options == SpinLockOptions::None || Options == SpinLockOptions::Monitored,
@@ -49,16 +47,22 @@ class TA_CAP("mutex") alignas(8) SpinLockBase
   SpinLockBase& operator=(SpinLockBase&& c) = delete;
 
  private:
+  // The encoded lock ID of the Rust `SpinLockNameStorage`, present only when scheduler lock spin
+  // tracing is enabled.
+  struct NoNameStorage {};
+  using NameStorage = ktl::conditional_t<kSchedulerLockSpinTracingEnabled, uint64_t, NoNameStorage>;
+  __NO_UNIQUE_ADDRESS [[maybe_unused]] NameStorage name_storage_{};
+
   // The lock word: the number of the holding CPU plus one, so that 0 means unheld.
-  [[maybe_unused]] ktl::atomic<cpu_num_t> spinlock_;
+  [[maybe_unused]] ktl::atomic<uint32_t> spinlock_;
 };
 
 using SpinLock = SpinLockBase<SpinLockOptions::None>;
 using MonitoredSpinLock = SpinLockBase<SpinLockOptions::Monitored>;
 
 // kernel/spinlock.rs asserts the same layout for its SpinLockBase.
-static_assert(sizeof(ktl::atomic<cpu_num_t>) == sizeof(cpu_num_t));
-static_assert(alignof(ktl::atomic<cpu_num_t>) == alignof(cpu_num_t));
+static_assert(sizeof(ktl::atomic<uint32_t>) == sizeof(uint32_t));
+static_assert(alignof(ktl::atomic<uint32_t>) == alignof(uint32_t));
 static_assert(sizeof(SpinLock) == (kSchedulerLockSpinTracingEnabled ? 16 : 8));
 static_assert(alignof(SpinLock) == 8);
 static_assert(sizeof(MonitoredSpinLock) == sizeof(SpinLock));

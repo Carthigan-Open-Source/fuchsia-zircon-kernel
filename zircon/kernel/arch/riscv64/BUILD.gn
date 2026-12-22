@@ -136,7 +136,6 @@ if (toolchain_base_environment == "kernel") {
   kernel_bindgen_crate("riscv64-asm-bindings") {
     visibility = [ ":*" ]
     headers = [
-      "include/arch/arch_thread.h",
       "include/arch/regs.h",
       "include/arch/riscv64.h",
       "include/arch/riscv64/vector.h",
@@ -146,7 +145,6 @@ if (toolchain_base_environment == "kernel") {
     notice_year = 2026
     raw_lines = [ "#![no_std]" ]
     var_allowlist = [
-      "ARCH_THREAD_.*",
       "CONTEXT_SWITCH_FRAME_OFFSET_.*",
       "RISCV64_CSR_.*",
       "RISCV64_IFRAME_.*",
@@ -239,7 +237,6 @@ if (toolchain_base_environment == "kernel") {
       "//src/lib/lockdep/rust:lockdep",
       "//src/lib/zr",
       "//third_party/rust_crates:pin-init",
-      "//zircon/kernel/arch:arch-types-bindings",
       "//zircon/kernel/lib/arch:arch-rs",
       "//zircon/kernel/lib/debug",
       "//zircon/kernel/lib/id_allocator:id-allocator-rs",

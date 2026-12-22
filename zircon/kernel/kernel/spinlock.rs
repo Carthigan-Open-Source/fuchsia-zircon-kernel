@@ -104,8 +104,8 @@ impl TryAcquireResult {
 /// A spinlock whose holder must keep interrupts disabled, optionally integrated with the lockup
 /// detector ([`SpinLockOptions::MONITORED`]).
 ///
-/// Layout-compatible with the C++ `SpinLockBase<Options>`: its `spin_tracing::LockNameStorage`
-/// base (empty unless scheduler lock spin tracing is enabled) followed by the lock word.
+/// Layout-compatible with the C++ `SpinLockBase<Options>`: its `name_storage_` member (empty unless
+/// scheduler lock spin tracing is enabled) followed by the lock word.
 ///
 /// Both the C++ `SpinLockBase` (`alignas(8)`) and this type (`#[repr(C, align(8))]`) align to 8
 /// bytes (resulting in size 8 when spin tracing is disabled, 16 when enabled, and alignment 8) so
@@ -121,7 +121,7 @@ impl TryAcquireResult {
 #[derive(Debug, Default)]
 pub struct SpinLockBase<const OPTIONS: u32 = { SpinLockOptions::NONE }> {
     /// Storage for the lock name and encoded lock ID used by lock spin tracing. Corresponds to
-    /// the C++ `spin_tracing::LockNameStorage` base class, and is zero-sized when
+    /// the C++ `SpinLockBase::name_storage_` member, and is zero-sized when
     /// `SPINLOCK_NAME_TRACING_ENABLED` is false. Wrapped in `UnsafeCell` so `SpinLockBase` has no
     /// `Freeze` bytes in any configuration.
     lock_name_storage: UnsafeCell<SpinLockNameStorage>,
@@ -850,8 +850,7 @@ where
     type DefaultPolicy = IrqSavePolicy;
 
     /// Initializes the spinlock in place, assigning it a unique lock ID and the lock class name of
-    /// `class_id` for spin tracing (when enabled), as the C++ `SpinLock` constructor and
-    /// `SetLockClassId` do.
+    /// `class_id` for spin tracing (when enabled).
     ///
     /// # Safety
     ///

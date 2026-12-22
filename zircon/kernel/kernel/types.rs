@@ -60,8 +60,6 @@ pub const INVALID_CPU: cpu_num_t = u32::MAX;
 pub const CPU_MASK_ALL: cpu_mask_t = u32::MAX;
 
 /// The CPU number of the boot CPU.
-///
-/// Mirrors `BOOT_CPU_ID` from `zircon/kernel/include/platform.h`.
 pub const BOOT_CPU_ID: cpu_num_t = 0;
 
 /// The maximum number of CPUs the kernel was built to support.
@@ -71,8 +69,6 @@ pub const SMP_MAX_CPUS: usize =
     zr::parse_usize(env!("SMP_MAX_CPUS")).expect("SMP_MAX_CPUS invalid");
 
 /// Returns `true` if `num` names a CPU the kernel was built to support.
-///
-/// Mirrors `is_valid_cpu_num()` from `zircon/kernel/include/kernel/cpu.h`.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
@@ -83,8 +79,6 @@ pub const fn is_valid_cpu_num(num: cpu_num_t) -> bool {
 
 /// Returns a mask with only the bit for `num` set, or an empty mask if `num` is not a valid CPU
 /// number.
-///
-/// Mirrors `cpu_num_to_mask()` from `zircon/kernel/include/kernel/cpu.h`.
 // TODO(https://fxbug.dev/581987928): Remove `#[coverage(off)]` once compiler options can control
 // atomic coverage counter updates.
 #[coverage(off)]
@@ -97,8 +91,6 @@ pub const fn cpu_num_to_mask(num: cpu_num_t) -> cpu_mask_t {
 }
 
 /// Returns a mask with the bits for every CPU except `num` set.
-///
-/// Mirrors `mask_all_but_one()` from `zircon/kernel/include/kernel/cpu.h`.
 #[inline]
 pub const fn mask_all_but_one(num: cpu_num_t) -> cpu_mask_t {
     CPU_MASK_ALL ^ cpu_num_to_mask(num)
@@ -123,8 +115,6 @@ pub const fn lowest_cpu_set(mask: cpu_mask_t) -> cpu_num_t {
 }
 
 /// Removes one CPU from `mask` and returns its ID, or `INVALID_CPU` if `mask` is empty.
-///
-/// Mirrors `remove_cpu_from_mask()` from `zircon/kernel/include/kernel/cpu.h`.
 #[inline]
 pub const fn remove_cpu_from_mask(mask: &mut cpu_mask_t) -> cpu_num_t {
     if *mask == 0 {

@@ -200,7 +200,6 @@ if (toolchain_environment == "kernel.phys" ||
     notice_year = 2026
     raw_lines = [ "#![no_std]" ]
     var_allowlist = [
-      "ARCH_THREAD_.*",
       "ARM64_EXCEPTION_FLAG_LOWER_EL",
       "ARM64_IFRAME_.*",
       "CURRENT_.*_OFFSET",
@@ -288,7 +287,6 @@ if (toolchain_environment == "kernel.phys" ||
       "//src/lib/regio",
       "//third_party/rust_crates:pin-init",
       "//third_party/rust_crates:zerocopy",
-      "//zircon/kernel/arch:arch-types-bindings",
       "//zircon/kernel/dev/coresight:coresight-rs",
       "//zircon/kernel/lib/arch:arch-rs",
       "//zircon/kernel/lib/boot-options:boot-options-rs",

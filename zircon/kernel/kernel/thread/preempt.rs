@@ -13,8 +13,6 @@ use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
-use thread_layout_bindings as layout;
-use zr::static_assert;
 use zx_types::zx_instant_mono_t;
 
 /// Per-thread preemption state.
@@ -817,13 +815,6 @@ impl PreemptionState {
     }
 }
 
-// Compile-time layout assertions against `Thread::preemption_state_`'s opaque storage in
-// <kernel/thread_layout.h>. `PreemptionState` is initialized in Rust and never dropped by C++, so it
-// must remain trivially destructible.
-static_assert!(size_of::<PreemptionState>() == size_of::<layout::ThreadPreemptionStateStorage>());
-static_assert!(align_of::<PreemptionState>() == align_of::<layout::ThreadPreemptionStateStorage>());
-static_assert!(!core::mem::needs_drop::<PreemptionState>());
-
 /// The current thread's [`PreemptionState`], as a pointer to the field alone so that no `&Thread`
 /// is formed.
 ///
@@ -859,8 +850,8 @@ pub unsafe fn current_preemption_state() -> *const PreemptionState {
 #[inline]
 pub fn preempt_disable() {
     // SAFETY: The current thread is alive for as long as code runs on it, and `PreemptionState`
-    // is all relaxed atomics, so a shared reference to the field is sound while interrupt handlers
-    // mutate it.
+    // is all relaxed atomics, so a shared reference to the field is sound while other code on
+    // this thread and interrupt handlers mutate it.
     unsafe { (*current_preemption_state()).preempt_disable() }
 }
 

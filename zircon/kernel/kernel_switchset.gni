@@ -136,23 +136,21 @@ template("kernel_switchset") {
         # <kernel/spinlock.h> has #include <lockdep/lockdep.h>.
         "//src/lib/lockdep:headers.config",
 
-        # <kernel/thread.h> has #include <lib/kconcurrent/*.h>.
-        "//zircon/kernel/lib/kconcurrent:headers.config",
+        # <lib/fasttime/clock.h> has #include <lib/concurrent/seqlock.h>.
         "//zircon/system/ulib/concurrent:headers.config",
 
-        # <kernel/thread.h> has #include
+        # <kernel/mutex.h> has #include
         # <lib/zircon-internal/thread_annotations.h>.
         "//zircon/system/ulib/zircon-internal:headers.config",
 
-        # <kernel/spin_tracing_storage.h> has #include
-        # <lib/fxt/interned_string.h>.
+        # <lockdep/lock_class.h> has #include <lib/fxt/interned_string.h>.
         "//src/performance/lib/fxt:headers.config",
 
         # <lib/fxt/section_symbols.h> has #include
         # <lib/special-sections/special-sections.h>.
         "//zircon/kernel/lib/special-sections:headers.config",
 
-        # <kernel/thread.h> has #include <fbl/macros.h>
+        # <kernel/mutex.h> has #include <fbl/macros.h>
         "//zircon/system/ulib/fbl:headers.config",
 
         # <reg.h> has #include <lib/mmio-ptr/mmio-ptr.h>.
@@ -167,7 +165,7 @@ template("kernel_switchset") {
         # Those (and others, like fbl) lead to stdcompat.
         "//sdk/lib/stdcompat:headers.config",
 
-        # <platform.h> has #include <lib/arch/ticks.h>.
+        # Kernel headers have #include <lib/arch/*.h>.
         "//zircon/kernel/lib/arch/$kernel_cpu:headers.config",
         "//zircon/kernel/lib/arch:common-headers.config",
 

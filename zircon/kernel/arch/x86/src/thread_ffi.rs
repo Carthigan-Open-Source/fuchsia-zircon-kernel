@@ -4,12 +4,12 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! FFI declarations and C-ABI entry points for x86-64 thread management (`kernel/thread.h`,
-//! `arch/x86/asm.S`, and `arch/src/api.rs`).
+//! FFI declarations and C-ABI entry points for x86-64 thread management (`arch/x86/asm.S` and
+//! `arch/src/api.rs`).
 //!
 //! All exported functions in this module use `extern "C"` ABI and accept type-erased `*mut c_void`
 //! / `*const c_void` thread pointers to match the cross-architecture function pointer types in
-//! [`crate::arch_rs::api`] (`assert_arch_signatures!`) and `kernel/thread.h`.
+//! [`crate::arch_rs::api`] (`assert_arch_signatures!`).
 
 use core::ffi::c_void;
 
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn arch_thread_initialize(t: *mut c_void, entry_point: usi
 /// `align_of::<Thread>()`, and points to a live (not freed), valid `Thread` dedicated to the
 /// calling CPU (not concurrently running on another CPU) that remains live and valid for as long
 /// as it remains installed in `%gs:[PERCPU_CURRENT_THREAD_OFFSET]`.
-// SAFETY: Unique symbol name and C ABI signature matches `kernel/thread.h`.
+// SAFETY: Unique symbol name and C ABI signature matches `crate::arch_rs::api`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn arch_thread_construct_first(t: *mut c_void) {
     // SAFETY: Caller guarantees `%gs.base` is initialized, interrupts are disabled, and `t` is a

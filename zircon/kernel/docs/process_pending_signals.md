@@ -86,9 +86,7 @@ PPS, its helpers, and the signal raisers are in
 
 Other thread-signaling definitions are spread across the `thread` module:
 
-* [`thread/mod.rs`][thread-mod-rs] defines the `THREAD_SIGNAL_*` constants
-  ([`thread.h`][thread-h] mirrors them for C++ code, and
-  [`thread_ffi.cc`][thread-ffi-cc] asserts their values).
+* [`thread/mod.rs`][thread-mod-rs] defines the `THREAD_SIGNAL_*` constants.
 * [`thread/lifecycle.rs`][thread-lifecycle-rs] defines `ThreadPtr::resume()`
   and `current_exit()`.
 * [`thread/locked.rs`][thread-locked-rs] defines `save_user_state_locked()`
@@ -108,8 +106,7 @@ user mode:
   thread that starts suspended before it runs any user code.
 
 Each architecture has a function named `iframe_process_pending_signals()` that
-calls PPS with `GeneralRegsSource::Iframe`. Each architecture exports that
-function to C++ callers as `arch_iframe_process_pending_signals()`.
+calls PPS with `GeneralRegsSource::Iframe`.
 The architecture-specific call sites are:
 
 * All architectures: `syscall_dispatch()` in [`syscalls.rs`][syscalls-rs] for
@@ -121,8 +118,7 @@ The architecture-specific call sites are:
 * riscv64: `riscv64_exception_handler()` in
   [`exceptions.rs`][riscv64-exceptions-rs] for exceptions and interrupts.
 * x86-64: `exception_handler()` in [`exceptions.rs`][x86-exceptions-rs] for
-  exceptions and interrupts. The exported symbol is defined in
-  [`exceptions_ffi.rs`][x86-exceptions-ffi-rs].
+  exceptions and interrupts.
 
 The call sites share the following behavior:
 
@@ -947,8 +943,7 @@ including the following:
 
 When you add a signal, check the following:
 
-* The new bit is defined in `thread/mod.rs`, mirrored in `thread.h`, and
-  asserted in `thread_ffi.cc`.
+* The new bit is defined in `thread/mod.rs`.
 * The loop has a handler that clears the new bit.
 * The handler clears the bit before it does its work, unless you intend to
   discard a signal that is raised again during the work.
@@ -990,8 +985,6 @@ small.
 [thread-signals-rs]: /zircon/kernel/kernel/thread/signals.rs
 [thread-lifecycle-rs]: /zircon/kernel/kernel/thread/lifecycle.rs
 [thread-locked-rs]: /zircon/kernel/kernel/thread/locked.rs
-[thread-h]: /zircon/kernel/include/kernel/thread.h
-[thread-ffi-cc]: /zircon/kernel/kernel/thread_ffi.cc
 [thread-dispatcher-rs]: /zircon/kernel/object/thread_dispatcher.rs
 [exception-dispatcher-rs]: /zircon/kernel/object/exception_dispatcher.rs
 [syscalls-rs]: /zircon/kernel/lib/syscalls/syscalls.rs
@@ -1000,7 +993,6 @@ small.
 [arm64-exceptions-rs]: /zircon/kernel/arch/arm64/src/exceptions.rs
 [riscv64-exceptions-rs]: /zircon/kernel/arch/riscv64/src/exceptions.rs
 [x86-exceptions-rs]: /zircon/kernel/arch/x86/src/exceptions.rs
-[x86-exceptions-ffi-rs]: /zircon/kernel/arch/x86/src/exceptions_ffi.rs
 [no-pending-signal]: #no-entry-to-user-mode-with-a-signal-pending
 [thread-lock]: #the-thread-lock-is-held-only-briefly
 [restricted-exit-waits]: #leaving-restricted-mode-waits-for-the-loop

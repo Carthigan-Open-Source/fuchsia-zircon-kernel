@@ -6,7 +6,7 @@
 
 use core::sync::atomic::AtomicU32;
 
-use super::{Iframe, UserEntryState};
+use super::Iframe;
 
 // SAFETY: Foreign assembly symbol defined in `uspace_entry.S` with matching C ABI.
 unsafe extern "C" {
@@ -29,39 +29,6 @@ unsafe extern "C" {
     /// `rsp0` are initialized, and `iframe` points to a valid user-space [`Iframe`].
     #[cfg(not(sanitize = "safestack"))]
     pub fn x86_uspace_entry(iframe: *const Iframe) -> !;
-}
-
-/// FFI entry point for [`super::arch::prepare_uspace`].
-///
-/// # Safety
-///
-/// The caller must ensure that `out` points to valid, writable memory for an [`Iframe`] and this
-/// function is called at CPL 0 on the thread about to enter user space, and `state.tp` is a
-/// canonical virtual address.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_prepare_uspace(state: &UserEntryState, out: *mut Iframe) {
-    // SAFETY: Caller guarantees `out` is a valid pointer, CPL 0 context holds, and
-    // `state.tp` is canonical.
-    unsafe { super::arch::prepare_uspace(state, out) };
-}
-
-/// FFI entry point for [`super::arch::enter_uspace`].
-///
-/// # Safety
-///
-/// The caller must ensure that interrupts are disabled, `%gs.base` and the current CPU's TSS
-/// `rsp0` are initialized for the current thread, and `iframe` points to a valid user-space
-/// [`Iframe`] with a canonical user `ip`, `cs == USER_CODE_64_SELECTOR`,
-/// `user_ss == USER_DATA_SELECTOR`,
-/// `flags & X86_FLAGS_IOPL_MASK == 0`, and `flags & X86_FLAGS_IF != 0`.
-/// Under `#[cfg(sanitize = "safestack")]`, the caller must also ensure that `%gs.base`'s
-/// `current_thread` slot points to a valid running `Thread` with an initialized `KernelStack`.
-// SAFETY: The symbol name is unique and matches the C FFI declaration.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
-    // SAFETY: Caller guarantees `iframe` is valid and user-entry preconditions hold.
-    unsafe { super::arch::enter_uspace(iframe) }
 }
 
 /// FFI entry point for [`super::arch::secondary_entry`], called from `start16.S`.

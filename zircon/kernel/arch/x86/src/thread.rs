@@ -79,7 +79,7 @@ pub(super) union SuspendedGeneralRegs {
 #[repr(C, align(64))]
 pub(super) struct ExtendedRegisterBuffer(pub [u8; registers::X86_MAX_EXTENDED_REGISTER_SIZE]);
 
-/// Architecture-specific thread state for x86-64 (`struct arch_thread` in `<arch/arch_thread.h>`).
+/// Architecture-specific thread state for x86-64.
 #[repr(C)]
 pub struct ArchThread {
     pub(super) sp: usize,
@@ -121,17 +121,18 @@ pub struct ArchThread {
 
 // SAFETY: Every field of `ArchThread` is an integer, `bool`, `#[repr(C)]` struct of integers or
 // bytes (`ExtendedRegisterBuffer`, `X86DebugState`), union of raw pointers
-// (`SuspendedGeneralRegs`), or `GeneralRegsSource` (whose discriminant `0` is
-// `GeneralRegsSource::None`), for which all-zero bytes are a valid initialized representation.
+// (`SuspendedGeneralRegs`), or `GeneralRegsSource` (which implements `pin_init::Zeroable`), for
+// which all-zero bytes are a valid initialized representation.
 unsafe impl pin_init::Zeroable for ArchThread {}
 
 zr::static_assert!(
     size_of::<ExtendedRegisterBuffer>() == registers::X86_MAX_EXTENDED_REGISTER_SIZE
 );
 zr::static_assert!(align_of::<ExtendedRegisterBuffer>() == 64);
-zr::static_assert!(GeneralRegsSource::None as u32 == 0);
-zr::static_assert!(size_of::<ArchThread>() == x86_asm_bindings::ARCH_THREAD_SIZE as usize);
-zr::static_assert!(align_of::<ArchThread>() == x86_asm_bindings::ARCH_THREAD_ALIGN as usize);
+const _: () = {
+    const fn assert_zeroable<T: pin_init::Zeroable>() {}
+    assert_zeroable::<GeneralRegsSource>();
+};
 zr::static_assert!(offset_of!(ArchThread, extended_register_buffer) == 64);
 // Ensure Clang/ASM's `__has_feature(safe_stack)` (which controls `x86_64_context_switch` and
 // `x86_uspace_entry` ABI arity) agrees with Rust's `cfg(sanitize = "safestack")`.
@@ -248,7 +249,6 @@ pub unsafe fn thread_initialize(t: *mut Thread, entry_point: usize) {
     }
 }
 
-// LINT.IfChange(x86_current_thread)
 /// Returns the current compiler thread pointer (the calling CPU's `X86Percpu` pointer via
 /// `%gs:[PERCPU_DIRECT_OFFSET]`).
 ///
@@ -331,7 +331,6 @@ unsafe fn arch_set_current_thread(t: *mut Thread) {
     // (statically asserted in `mp.rs`).
     unsafe { x86_write_gs_offset64::<PERCPU_CURRENT_THREAD_OFFSET>(t.expose_provenance() as u64) };
 }
-// LINT.ThenChange(//zircon/kernel/arch/x86/include/arch/current_thread.h:x86_current_thread)
 
 /// Establishes `t` as the current thread on the calling CPU (`arch_thread_construct_first`).
 ///

@@ -1227,9 +1227,9 @@ pub(super) unsafe extern "C" fn rust_thread_trampoline() -> ! {
     // is non-null here; a null `entry` is a caller bug, so panic.
     let entry =
         entry.expect("the default trampoline is only installed for threads created with an entry");
-    // TODO(https://fxbug.dev/528405969): The C++ `thread_start_routine` typedef in
-    // `kernel/thread.h` is `[[clang::cfi_unchecked_callee]]`. Rust has no equivalent opt-out;
-    // revisit this indirect call if kernel Rust ever enables KCFI.
+    // TODO(https://fxbug.dev/528405969): Rust has no equivalent of Clang's
+    // `[[clang::cfi_unchecked_callee]]`; revisit this indirect call if kernel Rust ever enables
+    // KCFI.
     // SAFETY: The caller of `create_etc` / `TaskState::init` guaranteed `entry` and `arg` are
     // valid to invoke on this new thread.
     let ret = unsafe { entry(arg) };

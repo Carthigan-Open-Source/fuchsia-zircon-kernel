@@ -64,9 +64,10 @@ pub mod x86;
 
 pub use arch::{
     arch_enter_idle_state, arch_flush_state_and_halt, early_init as arch_early_init,
-    init as arch_init, late_init_percpu as arch_late_init_percpu, prevm_init as arch_prevm_init,
+    enter_uspace as arch_enter_uspace, init as arch_init,
+    late_init_percpu as arch_late_init_percpu, prepare_uspace as arch_prepare_uspace,
+    prevm_init as arch_prevm_init,
 };
-pub use arch_ffi::{arch_enter_uspace, arch_prepare_uspace};
 pub use arch_ops::{
     arch_cpu_features, arch_cpu_sve_features, arch_disable_ints, arch_enable_ints,
     arch_interrupt_restore, arch_interrupt_save, arch_ints_disabled, arch_vm_features,
@@ -286,9 +287,7 @@ zr::static_assert!(core::mem::offset_of!(SyscallRegs, rip) == 120);
 zr::static_assert!(core::mem::offset_of!(SyscallRegs, rflags) == 128);
 zr::static_assert!(core::mem::offset_of!(SyscallRegs, rsp) == 136);
 
-/// Entry state for a thread.
-#[allow(unused_imports)]
-pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
+use super::{GeneralRegsSource, UserEntryState};
 
 /// Virtual address where the kernel address space begins.
 /// Below this is the user address space.

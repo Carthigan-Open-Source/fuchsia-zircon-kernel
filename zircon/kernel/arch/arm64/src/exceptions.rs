@@ -1147,20 +1147,6 @@ unsafe fn iframe_process_pending_signals(iframe: *mut Iframe) {
     unsafe { process_pending_signals(GeneralRegsSource::Iframe, iframe.cast()) };
 }
 
-/// Processes the current thread's pending signals on its way back to user mode.
-///
-/// Called from C++ (`ThreadDispatcher::StartRoutine`).
-///
-/// # Safety
-///
-/// Same preconditions as [`iframe_process_pending_signals`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_iframe_process_pending_signals(iframe: *mut Iframe) {
-    // SAFETY: The caller upholds the `iframe_process_pending_signals` preconditions, which are
-    // this function's own.
-    unsafe { iframe_process_pending_signals(iframe) };
-}
-
 /// Dumps `context` to the console, with the bottom of the user stack if it is readable.
 ///
 /// # Safety

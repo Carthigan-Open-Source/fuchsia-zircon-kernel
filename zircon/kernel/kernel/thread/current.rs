@@ -282,7 +282,7 @@ impl Drop for ScopedThreadExceptionContext {
 ///
 /// * `current_get()` must point to a valid, initialized running user [`Thread`]
 ///   (`!user_thread().is_null()`).
-/// * `context` must be a valid, initialized `arch_exception_context_t` for the current thread.
+/// * `context` must be a valid, initialized `ArchExceptionContext` for the current thread.
 /// * If `context.frame` is non-null, it must point to a valid, initialized, writable `iframe_t`
 ///   that outlives this call with no conflicting Rust references while installed.
 /// * Neither the current thread's lock nor an active `ChainLockTransaction` may be held on the

@@ -65,10 +65,8 @@ on the stack via `MaybeUninit<DeferredDeleteScope>` paired with
   already-active outer scope (or detached), `tail` is `null`.
 
 The syscall path is the one entry point that does not use stack storage. Its
-root scope is embedded in `Thread` (`syscall_deferred_delete_scope`, with C++
-`Thread` in `zircon/kernel/include/kernel/thread.h` reserving matching
-`OpaqueStorage` for `syscall_deferred_delete_scope_`) and is installed by
-`enter_syscall_root` and left by `try_leave_empty_syscall_root` /
+root scope is embedded in `Thread` (`syscall_deferred_delete_scope`) and is
+installed by `enter_syscall_root` and left by `try_leave_empty_syscall_root` /
 `drain_and_leave_syscall_root`. A thread cannot nest syscalls, so one scope per
 thread suffices, and a stack-allocated scope would put an address-escaping local
 in `syscall_dispatch`, costing every syscall a SafeStack unsafe-stack frame on

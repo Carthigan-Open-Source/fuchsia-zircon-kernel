@@ -6,7 +6,6 @@
 
 //! RISC-V 64 thread initialization, context switching, and register management.
 
-use super::Iframe;
 use super::arch::{
     RISCV64_CSR_SSTATUS, RISCV64_CSR_SSTATUS_FS_INITIAL, RISCV64_CSR_SSTATUS_FS_MASK,
     RISCV64_CSR_SSTATUS_FS_SHIFT, RISCV64_CSR_SSTATUS_SD, RISCV64_CSR_SSTATUS_SPIE,
@@ -14,6 +13,7 @@ use super::arch::{
     RISCV64_CSR_SSTATUS_VS_SHIFT, riscv64_csr_read,
 };
 use super::vm::is_user_accessible;
+use super::{GeneralRegsSource, Iframe, UserEntryState};
 use crate::kernel::thread::{Thread, ThreadLockGuard};
 use core::sync::atomic::{AtomicBool, Ordering};
 use debug::{dprintf, ltracef};
@@ -21,8 +21,6 @@ use zx_types::{ZX_TLS_STACK_GUARD_OFFSET, ZX_TLS_UNSAFE_SP_OFFSET, zx_restricted
 
 #[allow(dead_code)]
 const LOCAL_TRACE: u32 = 0;
-
-pub use arch_types_bindings::{GeneralRegsSource, UserEntryState};
 
 /// Register state layout used by `riscv64_context_switch()`.
 #[repr(C, align(16))]
@@ -58,8 +56,7 @@ pub struct Riscv64FpuState {
 /// caught by the static assertions against `RISCV64_VECTOR_STATE_*` below.
 pub type Riscv64VectorState = riscv64_types_bindings::zx_riscv64_thread_state_vector_regs_t;
 
-/// Architecture-specific thread state for RISC-V 64 (`struct arch_thread` in
-/// `<arch/arch_thread.h>`).
+/// Architecture-specific thread state for RISC-V 64.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ArchThread {
@@ -193,15 +190,6 @@ const _: () = {
             == riscv64_asm_bindings::RISCV64_VECTOR_STATE_VTYPE as usize
     );
 
-    assert!(core::mem::size_of::<ArchThread>() == riscv64_asm_bindings::ARCH_THREAD_SIZE as usize);
-    assert!(
-        core::mem::align_of::<ArchThread>() == riscv64_asm_bindings::ARCH_THREAD_ALIGN as usize
-    );
-    assert!(
-        core::mem::offset_of!(ArchThread, sp)
-            == riscv64_asm_bindings::ARCH_THREAD_TP_OFFSET as usize
-    );
-
     assert!(
         (core::mem::offset_of!(ArchThread, stack_guard) as isize
             - core::mem::offset_of!(ArchThread, sp) as isize)
@@ -238,7 +226,6 @@ unsafe extern "C" {
     pub fn riscv64_context_switch(old_sp: *mut usize, new_sp: usize);
 }
 
-// LINT.IfChange(riscv64_current_thread)
 /// Returns the current compiler thread pointer (`tp`).
 ///
 /// Reads `tp` via inline assembly omitting `pure`, `readonly`, and `nomem` so each call reads the
@@ -360,9 +347,6 @@ unsafe fn arch_set_current_thread(t: *mut Thread) {
         core::arch::asm!("mv tp, {tp}", tp = in(reg) tp, options(nostack, preserves_flags));
     }
 }
-// LINT.ThenChange(
-//   //zircon/kernel/arch/riscv64/include/arch/current_thread.h:riscv64_current_thread
-// )
 
 /// Returns a pointer to the RISC-V 64 architectural state embedded in `thread`.
 ///
@@ -385,7 +369,7 @@ pub(super) unsafe fn thread_arch(thread: *mut core::ffi::c_void) -> *mut ArchThr
 ///
 /// # Safety
 ///
-/// Caller guarantees `thread` points to a C++ `Thread`; the result is only an offset of `thread`.
+/// Caller guarantees `thread` points to a `Thread`; the result is only an offset of `thread`.
 #[inline(always)]
 unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThread {
     // SAFETY: As for `thread_arch`, which only offsets the pointer; nothing is written through it.
@@ -552,8 +536,7 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
 ///
 /// # Safety
 /// Caller guarantees `out` points to storage that is valid for writes of an `Iframe`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_prepare_uspace(state: &UserEntryState, out: *mut Iframe) {
+pub unsafe fn arch_prepare_uspace(state: &UserEntryState, out: *mut Iframe) {
     // Saved interrupt enable (so that interrupts are enabled when returning
     // to user space). Current interrupt enable state set to disabled, which
     // will matter when the arch_uspace_entry loads sstatus temporarily
@@ -593,8 +576,7 @@ pub unsafe extern "C" fn arch_prepare_uspace(state: &UserEntryState, out: *mut I
 /// top of the kernel stack pointer.
 /// # Safety
 /// Caller guarantees `iframe` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_enter_uspace(iframe: *const Iframe) -> ! {
+pub unsafe fn arch_enter_uspace(iframe: *const Iframe) -> ! {
     debug_assert!(!iframe.is_null());
     // SAFETY: Accesses thread stack top and jumps to user return routine.
     unsafe {

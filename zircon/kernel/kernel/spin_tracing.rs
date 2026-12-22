@@ -247,13 +247,6 @@ impl LockIdGenerator {
     }
 }
 
-/// FFI entry point so C++ `spin_tracing::LockIdGenerator::CreateId()` shares the same atomic
-/// counter as Rust locks.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_spin_tracing_create_lock_id() -> u64 {
-    LockIdGenerator::create_id()
-}
-
 /// Represents an FXT string reference by numeric ID.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

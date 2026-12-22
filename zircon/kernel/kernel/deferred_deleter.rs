@@ -284,10 +284,6 @@ impl Drop for DeferredDeleteNode {
 /// FIFO deferred-destruction scope registered on [`Thread`](crate::kernel::thread::Thread) at
 /// kernel entry points (either stack-allocated or embedded in `Thread` for the syscall root scope).
 ///
-/// `Thread::syscall_deferred_delete_scope_` in `zircon/kernel/include/kernel/thread.h` reserves
-/// `OpaqueStorage` of the same size and alignment (`2 * sizeof(void*)`, `alignof(void*)`),
-/// verified against `ThreadLayout` in `zircon/kernel/kernel/thread/mod.rs`.
-///
 /// Layout invariants:
 ///
 /// - When installed as the outermost scope on the current thread:

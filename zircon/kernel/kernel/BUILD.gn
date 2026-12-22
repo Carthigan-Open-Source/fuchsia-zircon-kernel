@@ -8,10 +8,8 @@ import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-source_set("kernel") {
+group("kernel") {
   public_deps = [ ":headers" ]
-
-  sources = [ "thread_ffi.cc" ]
 
   deps = [
     "//sdk/lib/fit",
@@ -26,7 +24,6 @@ source_set("kernel") {
     "//zircon/kernel/lib/heap",
     "//zircon/kernel/lib/init",
     "//zircon/kernel/lib/jtrace",
-    "//zircon/kernel/lib/kconcurrent:headers",
     "//zircon/kernel/lib/ktl",
     "//zircon/kernel/lib/libc",
     "//zircon/kernel/lib/page",
@@ -41,61 +38,6 @@ source_set("kernel") {
 
 library_headers("headers") {
   headers = []
-}
-
-kernel_bindgen_crate("thread-layout-bindings") {
-  visibility = [ "//zircon/kernel/*" ]
-  headers = [ "//zircon/kernel/include/kernel/thread_layout.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  edition = "2024"
-  notice_year = 2026
-
-  function_blocklist = [ ".*" ]
-  var_allowlist = [
-    "ThreadLayout_k.*",
-    "TaskStateLayout_k.*",
-    "MemoryAllocationStateLayout_k.*",
-    "ThreadLinebufferLayout_k.*",
-  ]
-  type_allowlist = [
-    "Thread.*Storage",
-    "TaskStateStorage",
-    "MemoryAllocationStateStorage",
-  ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  expect_lints = [ "non_upper_case_globals" ]
-  raw_lines = [ "#![no_std]" ]
-}
-
-kernel_bindgen_crate("wait-queue-bindings") {
-  visibility = [ ":*" ]
-  headers = [ "//zircon/kernel/include/kernel/wait.h" ]
-  non_rust_deps = [ ":kernel" ]
-  cpp = true
-
-  notice_year = 2026
-  type_allowlist = [
-    "OpaqueStorage",
-    "WaitQueueCollection",
-    "WaitQueueCollection::ThreadState",
-    "WaitQueueBase",
-    "WaitQueue",
-  ]
-  opaque_types = [ "OpaqueStorage" ]
-  type_blocklist = [
-    "zx_duration_mono_t",
-    "zx_instant_mono_t",
-    "zx_status_t",
-  ]
-  function_blocklist = [ ".*" ]
-  additional_bindgen_flags = [ "--no-recursive-allowlist" ]
-  deps = [ "//sdk/rust/zx-types" ]
-  raw_lines = [
-    "#![no_std]",
-    "pub use zx_types::{zx_duration_mono_t, zx_instant_mono_t, zx_status_t};",
-  ]
 }
 
 kernel_bindgen_crate("mutex-bindings") {
@@ -210,8 +152,6 @@ kernel_rust_mod("kernel-rs") {
   ]
   deps = [
     ":mutex-bindings",
-    ":thread-layout-bindings",
-    ":wait-queue-bindings",
     "//sdk/rust/zx-status",
     "//sdk/rust/zx-types",
     "//src/lib/ffl",

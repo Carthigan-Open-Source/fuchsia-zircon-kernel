@@ -4,14 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
-
-library_headers("headers") {
-  headers = [ "lib/kconcurrent/chainlock.h" ]
-
-  public_deps = [ "//zircon/system/ulib/concurrent:headers" ]
-}
 
 kernel_rust_mod("kconcurrent_rs") {
   sources = [
@@ -31,10 +24,7 @@ kernel_rust_mod("kconcurrent_rs") {
 }
 
 group("kconcurrent") {
-  public_deps = [
-    ":headers",
-    ":kconcurrent_rs",
-  ]
+  public_deps = [ ":kconcurrent_rs" ]
 }
 
 group("tests") {

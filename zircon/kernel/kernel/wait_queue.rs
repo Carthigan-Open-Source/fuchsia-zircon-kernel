@@ -23,13 +23,12 @@ use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::ffi::c_void;
 use core::marker::{PhantomData, PhantomPinned};
-use core::mem::{align_of, offset_of, size_of};
+use core::mem::offset_of;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pinned_drop};
-use wait_queue_bindings as bindings;
 use zr::static_assert;
 use zx_status::Status;
 use zx_types::{zx_instant_mono_t, zx_status_t};
@@ -197,8 +196,7 @@ pub(crate) type BlockedThreadTree = fbl::WavlTree<
     fbl::WavlTreeAugmentedInvariantObserver<BlockedThreadTreeTag, MinRelativeDeadlineTraits>,
 >;
 
-/// Encapsulation of all the per-thread state for the [`WaitQueueCollection`] data structure,
-/// matching C++ `WaitQueueCollection::ThreadState`.
+/// Encapsulation of all the per-thread state for the [`WaitQueueCollection`] data structure.
 #[pin_data(PinnedDrop)]
 #[repr(C)]
 pub struct ThreadState {
@@ -242,64 +240,6 @@ pub struct ThreadState {
     #[pin]
     _pin: PhantomData<PhantomPinned>,
 }
-
-const fn field_size_of<T, F>(_: fn(&T) -> &F) -> usize {
-    size_of::<F>()
-}
-
-const fn field_align_of<T, F>(_: fn(&T) -> &F) -> usize {
-    align_of::<F>()
-}
-
-// Compile-time layout assertions against the C++ `WaitQueueCollection::ThreadState` type via
-// bindgen.
-static_assert!(
-    size_of::<fbl::WavlTreeNode<Thread>>()
-        == field_size_of(|s: &bindings::WaitQueueCollection_ThreadState| {
-            &s.blocked_threads_tree_node_
-        })
-);
-static_assert!(
-    align_of::<fbl::WavlTreeNode<Thread>>()
-        == field_align_of(|s: &bindings::WaitQueueCollection_ThreadState| {
-            &s.blocked_threads_tree_node_
-        })
-);
-static_assert!(size_of::<ThreadState>() == size_of::<bindings::WaitQueueCollection_ThreadState>());
-static_assert!(
-    align_of::<ThreadState>() == align_of::<bindings::WaitQueueCollection_ThreadState>()
-);
-static_assert!(
-    offset_of!(ThreadState, blocking_wait_queue)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocking_wait_queue_)
-);
-static_assert!(
-    offset_of!(ThreadState, blocked_threads_tree_node)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocked_threads_tree_node_)
-);
-static_assert!(
-    offset_of!(ThreadState, blocked_threads_tree_sort_key)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocked_threads_tree_sort_key_)
-);
-static_assert!(
-    offset_of!(ThreadState, subtree_min_deadline)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, subtree_min_deadline_)
-);
-static_assert!(
-    offset_of!(ThreadState, blocked_status)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, blocked_status_)
-);
-static_assert!(
-    offset_of!(ThreadState, interruptible)
-        == offset_of!(bindings::WaitQueueCollection_ThreadState, interruptible_)
-);
-static_assert!(
-    offset_of!(ThreadState, inherited_scheduler_state_storage)
-        == offset_of!(
-            bindings::WaitQueueCollection_ThreadState,
-            inherited_scheduler_state_storage_
-        )
-);
 
 impl ThreadState {
     /// Returns an in-place initializer for a default [`ThreadState`].
@@ -587,13 +527,6 @@ pub(crate) struct WaitQueueCollection {
     threads: BlockedThreadTree,
 }
 
-// Compile-time layout assertions against the C++ WaitQueueCollection type via bindgen.
-static_assert!(size_of::<WaitQueueCollection>() == size_of::<bindings::WaitQueueCollection>());
-static_assert!(align_of::<WaitQueueCollection>() == align_of::<bindings::WaitQueueCollection>());
-static_assert!(
-    offset_of!(WaitQueueCollection, threads) == offset_of!(bindings::WaitQueueCollection, threads_)
-);
-
 #[pinned_drop]
 impl PinnedDrop for WaitQueueCollection {
     fn drop(self: Pin<&mut Self>) {
@@ -810,7 +743,7 @@ pub(crate) fn assert_in_wait_queue(
 #[repr(C)]
 pub struct WaitQueueBase {
     /// The lock guarding `collection`; `ClassedChainLock` is `repr(transparent)` over `ChainLock`,
-    /// so C++ sees a plain `ChainLock` at offset 0.
+    /// so a plain `ChainLock` sits at offset 0.
     lock: ClassedChainLock<WaitQueueLockClass>,
     // Safety invariant: Initialized to `MAGIC` (for `WaitQueue`) or `OWNED_MAGIC` (for the base
     // subobject of `OwnedWaitQueue`), and zeroed during `PinnedDrop::drop`. Wrapped in
@@ -828,14 +761,7 @@ pub struct WaitQueueBase {
     _pin: PhantomData<PhantomPinned>,
 }
 
-// Compile-time layout assertions against the C++ WaitQueueBase type via bindgen.
-static_assert!(size_of::<WaitQueueBase>() == size_of::<bindings::WaitQueueBase>());
-static_assert!(align_of::<WaitQueueBase>() == align_of::<bindings::WaitQueueBase>());
 static_assert!(offset_of!(WaitQueueBase, lock) == 0);
-static_assert!(offset_of!(WaitQueueBase, magic) == offset_of!(bindings::WaitQueueBase, magic_));
-static_assert!(
-    offset_of!(WaitQueueBase, collection) == offset_of!(bindings::WaitQueueBase, collection_)
-);
 
 // SAFETY: `WaitQueueBase` has no thread-local ownership invariants and is `!Unpin`, so ownership
 // of a pinned `WaitQueueBase` can be transferred across threads.
@@ -1565,11 +1491,6 @@ pub struct WaitQueue {
     #[pin]
     base: WaitQueueBase,
 }
-
-// Compile-time layout assertions against the C++ WaitQueue type via bindgen.
-static_assert!(size_of::<WaitQueue>() == size_of::<bindings::WaitQueue>());
-static_assert!(align_of::<WaitQueue>() == align_of::<bindings::WaitQueue>());
-static_assert!(offset_of!(WaitQueue, base) == offset_of!(bindings::WaitQueue, _base));
 
 // SAFETY: `WaitQueue` has no thread-local ownership invariants and is `!Unpin`, so ownership of a
 // pinned `WaitQueue` can be transferred across threads.

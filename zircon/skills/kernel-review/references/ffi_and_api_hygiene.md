@@ -78,10 +78,9 @@ provenance).
     visible in the `*_ffi.cc` file or header -- e.g.,
     `static_assert(sizeof(E) == 1)` and `static_assert(V == N)` (or
     `static_assert(static_cast<int>(Cpp::E::V) == N)` for `enum class`), wrapped
-    in `LINT.IfChange` / `LINT.ThenChange` naming the Rust mirror (as in
-    `zircon/kernel/kernel/thread_ffi.cc`). A Rust-only assert comparing a Rust
-    constant against a literal is self-referential and cannot notice the C++
-    enum changing. Convert the raw discriminant exactly once at the `*_ffi.rs`
+    in `LINT.IfChange` / `LINT.ThenChange` naming the Rust mirror. A Rust-only
+    assert comparing a Rust constant against a literal is self-referential and
+    cannot notice the C++ enum changing. Convert the raw discriminant exactly once at the `*_ffi.rs`
     edge with a validated `from_raw`, so domain code never handles raw integers
     and never transmutes an unvalidated value into a Rust `enum`.
 7.  **Acquire C++ `TA_REQ` capabilities inside the `cpp_*` shim**: When a C++

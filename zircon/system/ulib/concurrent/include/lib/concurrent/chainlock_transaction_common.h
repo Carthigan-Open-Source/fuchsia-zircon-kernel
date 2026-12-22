@@ -7,6 +7,7 @@
 
 #include <lib/concurrent/capability_token.h>
 #include <zircon/assert.h>
+#include <zircon/compiler.h>
 
 #include <atomic>
 #include <cstddef>
@@ -15,14 +16,17 @@
 #include <variant>
 
 #ifdef _KERNEL
-#include <align.h>
+#include <arch/defines.h>
 #endif
 
+// In the kernel, the token generator sits alone on its own cache line in the
+// `.data.cpu_align_exclusive` section (see `cpu_align_exclusive!` in
+// //zircon/kernel/kernel/align.rs).
 extern "C" std::atomic<uint64_t> concurrent_chainlock_transaction_token_generator
 #ifdef _KERNEL
-    __CPU_ALIGN_EXCLUSIVE
+    __ALIGNED(MAX_CACHE_LINE) __SECTION(".data.cpu_align_exclusive")
 #endif
-    ;
+        ;
 
 namespace concurrent {
 

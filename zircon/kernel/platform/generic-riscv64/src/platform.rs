@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! The `<platform.h>` entry points for the generic RISC-V 64 platform: early
+//! The platform entry points for the generic RISC-V 64 platform: early
 //! init and the persistent RAM carve-up, CPU topology and secondary CPU
 //! bring-up, the resource ranges, and the panic and halt paths.
 
