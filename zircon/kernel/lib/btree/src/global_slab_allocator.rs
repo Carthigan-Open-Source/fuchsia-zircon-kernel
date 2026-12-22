@@ -16,18 +16,11 @@
 //! The slab allocators are constructed in place by an init hook that runs just before
 //! `LK_INIT_LEVEL_VM_PREHEAP`, while the kernel is still single threaded. Constructing them does
 //! not allocate: slabs are only obtained from the PMM when a tree first asks for a node.
-//!
-//! `btree.cc` forwards the C++ `btree::GlobalSlabAllocator` to the same slabs through
-//! `rust_btree_global_slab_allocator_allocate` and
-//! `rust_btree_global_slab_allocator_deallocate`, so C++ and Rust trees share the same pools.
 
 use super::Allocator;
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
-/// Global slabs that provide btree nodes, one for each size class, shared by all btrees. These
-/// back both the Rust [`GlobalSlabAllocator`] and, through the trampolines below, the C++
-/// `btree::GlobalSlabAllocator`.
+/// Global slabs that provide btree nodes, one for each size class, shared by all btrees.
 mod global_slabs {
     use crate::arch_rs::{CpuAlignMarker, MAX_CACHE_LINE};
     use crate::ksync_kernel::TrackedCriticalMutex;
@@ -216,7 +209,7 @@ mod global_slabs {
     /// `LK_INIT_LEVEL_VM_PREHEAP - 1` completes).
     // Keep out of line so ThinLTO does not inline `ksync::lock!`'s address-taken stack-pinned
     // guard state into callers (which on debug x64 builds injects SafeStack/stack-canary frames
-    // and grows caller stack frames), which now include the Rust `BTree` mutation paths.
+    // and grows caller stack frames), such as `BTree` mutation paths.
     #[inline(never)]
     pub(super) unsafe fn allocate(size_align: usize) -> Option<NonNull<c_void>> {
         // SAFETY: Per `# Safety`, `GLOBAL_SLABS` has been initialized (after
@@ -347,46 +340,7 @@ unsafe impl Allocator for GlobalSlabAllocator {
     }
 }
 
-/// Allocates uninitialized `size_align`-aligned storage of `size_align` bytes from the global
-/// btree slab for that size class, returning null if allocation fails.
-///
-/// Has the same calling context requirements and panics as [`global_slabs::allocate`].
-///
-/// # Safety
-///
-/// The caller must uphold [`global_slabs::allocate`]'s `# Safety` contract.
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/lib/btree/btree.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_btree_global_slab_allocator_allocate(size_align: usize) -> *mut c_void {
-    // SAFETY: Discharged by this function's `# Safety` precondition.
-    unsafe { global_slabs::allocate(size_align) }.map_or(core::ptr::null_mut(), NonNull::as_ptr)
-}
-
-/// Deallocates the `size_align`-byte btree node storage referenced by `ptr` back to the global
-/// btree slab for that size class.
-///
-/// Has the same calling context requirements and panics as [`global_slabs::deallocate`].
-///
-/// # Safety
-///
-/// `ptr` must be non-null, and the caller must uphold [`global_slabs::deallocate`]'s `# Safety`
-/// contract for it (in particular, `ptr` must have been returned by
-/// [`rust_btree_global_slab_allocator_allocate`] with the same `size_align`).
-// SAFETY: Symbol name is globally unique and matches the `extern "C"` declaration in
-// `zircon/kernel/lib/btree/btree.cc`.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_btree_global_slab_allocator_deallocate(
-    size_align: usize,
-    ptr: *mut c_void,
-) {
-    debug_assert!(!ptr.is_null());
-    // SAFETY: Per `# Safety`, `ptr` is non-null (satisfying `NonNull::new_unchecked`) and
-    // satisfies `global_slabs::deallocate`'s preconditions.
-    unsafe { global_slabs::deallocate(size_align, NonNull::new_unchecked(ptr)) };
-}
-
-/// Kernel unit tests for the Rust btree on the global slab allocator.
+/// Kernel unit tests for the btree on the global slab allocator.
 #[cfg(ktest)]
 #[unittest::suite(name = "btree_rust")]
 mod tests {

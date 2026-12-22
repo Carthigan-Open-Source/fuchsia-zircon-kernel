@@ -4,26 +4,14 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//build/rust/rustc_test.gni")
 import("//build/toolchain/toolchain_environment.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
-library_headers("headers") {
-  headers = [ "lib/btree.h" ]
-  public_deps = [
-    # The re-exported implementation headers use #include
-    # <fbl/packed_pointer.h> and #include <fbl/ref_ptr.h>.
-    "//zircon/system/ulib/fbl",
-  ]
-}
-
-source_set("btree") {
+group("btree") {
   if (toolchain_environment == "kernel") {
-    sources = [ "btree.cc" ]
-    deps = [ ":btree-rs" ]
+    public_deps = [ ":btree-rs" ]
   }
-  public_deps = [ ":headers" ]
 }
 
 if (toolchain_environment == "kernel") {
@@ -66,10 +54,7 @@ if (toolchain_environment == "kernel") {
 
 group("tests") {
   testonly = true
-  deps = [
-    ":btree-rs_test($host_toolchain)",
-    "tests",
-  ]
+  deps = [ ":btree-rs_test($host_toolchain)" ]
 }
 
 group("kernel-tests") {
