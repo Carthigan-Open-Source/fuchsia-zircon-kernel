@@ -241,6 +241,15 @@ unsafe fn remove_page_from_list_node(page: &VmPage) {
     }
 }
 
+/// What [`PageQueues::process_lru_queue_impl`] does with isolated pages.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ProcessLruMode {
+    /// Apply the configured [`LruAction`].
+    ApplyAction,
+    /// Leave the pages in the isolate list and return the first one.
+    Peek,
+}
+
 // The None is needed since to know if a page can be reclaimed by the current LruAction a RefPtr
 // to the VMO must first be created. If the page shouldn't be reclaimed the RefPtr must not be
 // dropped till outside the lock, in case it's the last ref. The None action provides a way to
@@ -1427,6 +1436,12 @@ impl PageQueues {
     /// Peek the isolate lists and return the first page, or `None` if the lists are empty.
     fn peek_isolate_list(&self) -> Option<VmoBacklink> {
         ksync::lock!(let guard = self.lock_list_lock());
+        Self::peek_isolate_list_locked(&guard)
+    }
+
+    /// Same as [`Self::peek_isolate_list`], with `list_lock` already held.
+    #[inline]
+    fn peek_isolate_list_locked(guard: &PageQueuesListLockGuard<'_>) -> Option<VmoBacklink> {
         let fields = guard.fields();
         for list in fields.isolate_queues.iter() {
             if !list.is_empty() {
@@ -1467,6 +1482,22 @@ impl PageQueues {
     /// An optional limit for the number of pages to Isolate can be provided and if reached this
     /// will return early even if target_gen has not been reached.
     fn process_lru_queue(&self, target_gen: u64, isolate: Option<usize>) {
+        let _ = self.process_lru_queue_impl(target_gen, isolate, ProcessLruMode::ApplyAction);
+    }
+
+    /// Implementation of [`Self::process_lru_queue`].
+    ///
+    /// [`ProcessLruMode::Peek`] returns as soon as the isolate list is not empty. `list_lock` is
+    /// held from isolating a page to peeking the list, so the list cannot be emptied in between.
+    /// `None` means that `lru_gen` reached `target_gen`, unless `isolate` is `Some(0)`.
+    ///
+    /// [`ProcessLruMode::ApplyAction`] always returns `None`.
+    fn process_lru_queue_impl(
+        &self,
+        target_gen: u64,
+        isolate: Option<usize>,
+        mode: ProcessLruMode,
+    ) -> Option<VmoBacklink> {
         // This assertion is <=, and not strictly <, since to evict a some queue X, the target must
         // be X+1. Hence to preserve NUM_ACTIVE_QUEUES, we can allow target_gen to become equal to
         // the first active queue, as this will process all the non-active queues. Although we
@@ -1542,12 +1573,15 @@ impl PageQueues {
 
             deferred_list.flush();
             let mut post = false;
-            {
+            let isolated = {
                 // Need to hold the general lock, in addition to the list lock, so that the lru_gen
                 // does not change while we are working.
                 ksync::lock!(let guard = self.lock_lock());
                 // Fill in the lru action now that the lock is held.
-                deferred_list.set_lru_action(*guard.fields().lru_action);
+                deferred_list.set_lru_action(match mode {
+                    ProcessLruMode::ApplyAction => *guard.fields().lru_action,
+                    ProcessLruMode::Peek => LruAction::None,
+                });
 
                 ksync::lock!(let mut list_guard = self.lock_list_lock());
                 let lru = self.lru_gen.load(Ordering::Relaxed);
@@ -1663,6 +1697,10 @@ impl PageQueues {
                         break;
                     }
                 }
+                let isolated = match mode {
+                    ProcessLruMode::ApplyAction => None,
+                    ProcessLruMode::Peek => Self::peek_isolate_list_locked(&list_guard),
+                };
                 if list_guard.fields().page_queues[lru_queue.0 as usize].is_empty() {
                     // Note that we held the lock the entire time, and lru_gen is always modified
                     // with the lock held, so this should always precisely set lru_gen to lru + 1.
@@ -1670,13 +1708,18 @@ impl PageQueues {
                     debug_assert_eq!(prev, lru);
                     post = true;
                 }
-            }
+                isolated
+            };
             if post {
                 // The lru gen was changed and the MruThread might be waiting for space to
                 // increment the mru gen, so kick the MruThread.
                 self.mru_event.signal();
             }
+            if isolated.is_some() {
+                return isolated;
+            }
         }
+        None
     }
 
     /// This runs the aging thread. Aging, unlike lru processing, scanning or eviction, requires
@@ -2580,11 +2623,15 @@ impl PageQueues {
             // pages move a few pages for efficiency.
             // We do not want to process the entire LRU queue since it could contain tends to
             // hundreds of thousands of items and so the full processing is left to the LruThread.
-            self.process_lru_queue(lru_target, Some(16));
+            // If this returns `None` then `lru_gen` has advanced, so the loop makes progress.
+            let isolated = self.process_lru_queue_impl(lru_target, Some(16), ProcessLruMode::Peek);
             if peek_all_inactive {
                 PQ_PEEK_PROCESS_LRU_ALL_INACTIVE.add(1);
             } else {
                 PQ_PEEK_PROCESS_LRU.add(1);
+            }
+            if isolated.is_some() {
+                return isolated;
             }
         }
     }
@@ -3350,7 +3397,7 @@ impl PageQueues {
 mod tests {
     use super::{
         ActiveInactiveCounts, Counts, NUM_ACTIVE_QUEUES, NUM_OLDEST_QUEUES, NUM_RECLAIM,
-        PageQueues, ReclaimCounts,
+        PageQueues, ProcessLruMode, ReclaimCounts,
     };
     use crate::arch_rs::InterruptDisableGuard;
     use crate::kernel::percpu::PerCpu;
@@ -3359,6 +3406,7 @@ mod tests {
     use crate::vm::page_state::VmPageState;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm_unittests::test_helper::make_uncommitted_pager_vmo;
+    use core::mem::DropGuard;
     use core::sync::atomic::Ordering;
     use fbl::DoublyLinkedListContainable;
     use page::SIZE as PAGE_SIZE_USIZE;
@@ -4451,5 +4499,49 @@ mod tests {
         pq.enable_aging();
         pq.synchronize_with_aging();
         expect_eq!(pq.mru_gen.load(Ordering::Relaxed), mru_before + 1);
+    }
+
+    /// Tests that [`ProcessLruMode::Peek`] returns the oldest isolated page.
+    #[test]
+    fn pq_process_lru_queue_peek() {
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+
+        let mut old_page = VmPage::default();
+        let old_page_ptr = initialize_test_page(&mut old_page);
+        let mut new_page = VmPage::default();
+        let new_page_ptr = initialize_test_page(&mut new_page);
+
+        let vmo = unwrap_ok!(make_uncommitted_pager_vmo(2, false, false));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        // SAFETY: Both pages are in the `OBJECT` state and not in a page queue. `cow` outlives
+        // `_cleanup`, which removes them from `pq`.
+        unsafe {
+            pq.set_reclaim(old_page_ptr, &cow, 0);
+            pq.set_reclaim(new_page_ptr, &cow, 1);
+        }
+        let _cleanup = DropGuard::new((), |()| {
+            // SAFETY: Both pages are in `pq` and `cow` is live.
+            unsafe {
+                pq.remove(old_page_ptr);
+                pq.remove(new_page_ptr);
+            }
+        });
+        // Age the pages into the LRU queue.
+        for _ in 0..NUM_RECLAIM - 1 {
+            pq.rotate_reclaim_queues();
+        }
+        // SAFETY: `old_page_ptr` is in `pq` and `cow` is live.
+        expect_false!(unsafe { pq.debug_page_is_reclaim_isolate(old_page_ptr) });
+
+        let target = pq.lru_gen.load(Ordering::Relaxed) + 1;
+        let isolated = pq.process_lru_queue_impl(target, Some(16), ProcessLruMode::Peek);
+
+        let backlink = unwrap_some!(isolated);
+        expect_eq!(backlink.page.as_raw(), old_page_ptr.as_raw());
+        // SAFETY: `old_page_ptr` is in `pq` and `cow` is live.
+        expect_true!(unsafe { pq.debug_page_is_reclaim_isolate(old_page_ptr) });
+        // SAFETY: `new_page_ptr` is in `pq` and `cow` is live.
+        expect_true!(unsafe { pq.debug_page_is_reclaim_isolate(new_page_ptr) });
     }
 }
