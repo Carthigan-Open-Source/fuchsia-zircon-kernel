@@ -168,14 +168,37 @@ unsafe fn do_syscall_pre(syscall_num: u64) -> usize {
     // `drain_and_leave_syscall_root`) unless a non-returning transition detaches the scope.
     let current = unsafe { deferred_deleter::enter_syscall_root() };
 
-    // Reuse `current` from `enter_syscall_root` rather than re-reading the per-CPU current-thread
-    // pointer via `ProcessDispatcher::with_current`.
     // SAFETY: `current` is the valid, live running user `Thread` returned by `enter_syscall_root`.
+    let vdso_code_address = unsafe { thread::Thread::syscall_vdso_code_address_ptr(current) };
+    if vdso_code_address == 0 {
+        core::hint::cold_path();
+        // SAFETY: As above.
+        return unsafe { cache_syscall_vdso_code_address(current) };
+    }
+    vdso_code_address
+}
+
+/// Looks up the vDSO code address of `current`'s process and caches it in `current` for later
+/// syscalls; returns the address.
+///
+/// The vDSO mapping is established before any user thread enters a syscall and never changes, so
+/// the per-thread cache never goes stale.
+///
+/// # Safety
+///
+/// `current` must point to the calling CPU's valid, live running user [`Thread`](thread::Thread).
+#[cold]
+#[inline(never)]
+unsafe fn cache_syscall_vdso_code_address(current: *mut thread::Thread) -> usize {
+    // SAFETY: `current` is the valid, live running user `Thread` per the caller.
     let user_thread = core::ptr::NonNull::new(unsafe { thread::Thread::user_thread_ptr(current) })
         .expect("do_syscall_pre called on a non-user thread");
     // SAFETY: `user_thread` is non-null, so it points to the calling user thread's live
     // `ThreadDispatcher`, which outlives this call because the thread is running inside it.
-    unsafe { user_thread.as_ref() }.process().vdso_code_address()
+    let vdso_code_address = unsafe { user_thread.as_ref() }.process().vdso_code_address();
+    // SAFETY: `current` is the valid, live running user `Thread` per the caller.
+    unsafe { thread::Thread::set_syscall_vdso_code_address_ptr(current, vdso_code_address) };
+    vdso_code_address
 }
 
 /// Slow path of [`do_syscall_post`] taken when the syscall queued objects for deferred

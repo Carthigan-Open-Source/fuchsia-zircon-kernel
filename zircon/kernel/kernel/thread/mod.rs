@@ -32,7 +32,7 @@ use crate::kconcurrent::ChainLock;
 use crate::kernel::deadline::Deadline;
 use crate::kernel::deferred_deleter::DeferredDeleteScope;
 use crate::kernel::owned_wait_queue::OwnedWaitQueue;
-use crate::kernel::relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64};
+use crate::kernel::relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64, RelaxedAtomicUsize};
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
 use crate::kernel::scheduler_state::{
@@ -739,6 +739,12 @@ pub struct Thread {
     tid: RelaxedAtomicU64,
     pid: RelaxedAtomicU64,
 
+    /// The process's vDSO code address, cached by the syscall dispatcher on this thread's first
+    /// syscall (zero until then) so that syscall entry need not walk to the process. Only
+    /// accessed by the thread itself, through [`Self::syscall_vdso_code_address_ptr`] and
+    /// [`Self::set_syscall_vdso_code_address_ptr`].
+    syscall_vdso_code_address: RelaxedAtomicUsize,
+
     /// Architecture-specific stuff.
     // Interior-mutable via `UnsafeCell`: mutated through raw pointers (`get_arch`) and assembly
     // context-switch/exception paths even while `&Thread` references exist.
@@ -1105,6 +1111,7 @@ impl Thread {
             user_thread: AtomicPtr::new(ptr::null_mut()),
             tid: RelaxedAtomicU64::new(crate::kernel::koid::generate()),
             pid: RelaxedAtomicU64::new(ZX_KOID_INVALID),
+            syscall_vdso_code_address: RelaxedAtomicUsize::new(0),
             arch <- pin_init::init_zeroed(),
             stack: UnsafeCell::new(ManuallyDrop::new(KernelStack::new())),
             recursive_object_deletion_list: UnsafeCell::new(None),
@@ -2139,6 +2146,36 @@ impl Thread {
         let user_thread = unsafe { &raw const (*this).user_thread };
         // SAFETY: `user_thread` is the live `Thread`'s `user_thread` field (see above).
         unsafe { (*user_thread).load(Ordering::Relaxed) }
+    }
+
+    /// Returns the vDSO code address cached by [`Self::set_syscall_vdso_code_address_ptr`], or
+    /// zero if none has been cached yet, without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    pub(crate) unsafe fn syscall_vdso_code_address_ptr(this: *const Self) -> usize {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // field place without forming a reference to the whole `Thread`.
+        let field = unsafe { &raw const (*this).syscall_vdso_code_address };
+        // SAFETY: `field` is the live `Thread`'s `syscall_vdso_code_address` field (see above).
+        unsafe { (*field).load() }
+    }
+
+    /// Caches the vDSO code address of the thread's process for
+    /// [`Self::syscall_vdso_code_address_ptr`], without forming a `&Thread`.
+    ///
+    /// # Safety
+    ///
+    /// `this` must point to a valid, live [`Thread`].
+    #[inline]
+    pub(crate) unsafe fn set_syscall_vdso_code_address_ptr(this: *const Self, address: usize) {
+        // SAFETY: `this` points to a valid `Thread` per the caller, and `&raw const` projects the
+        // field place without forming a reference to the whole `Thread`.
+        let field = unsafe { &raw const (*this).syscall_vdso_code_address };
+        // SAFETY: `field` is the live `Thread`'s `syscall_vdso_code_address` field (see above).
+        unsafe { (*field).store(address) }
     }
 
     /// Called by the scheduler to update runtime stats for a raw pointer, without forming a
