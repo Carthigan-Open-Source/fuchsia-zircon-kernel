@@ -47,7 +47,6 @@ rustc_library("concurrent") {
     "src/seqlock_payload.rs",
   ]
   edition = "2024"
-  link_deps = [ "//zircon/system/ulib/concurrent" ]
   visibility = [
     ":*",
     "//zircon/kernel/lib/fasttime/*",
@@ -77,7 +76,6 @@ rustc_test("concurrent_test") {
     "src/seqlock_payload.rs",
   ]
   edition = "2024"
-  link_deps = [ "//zircon/system/ulib/concurrent" ]
   deps = [
     "//src/lib/zr",
     "//third_party/rust_crates:zerocopy",

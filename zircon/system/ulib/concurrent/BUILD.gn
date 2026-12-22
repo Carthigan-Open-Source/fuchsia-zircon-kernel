@@ -51,34 +51,24 @@ library_headers("headers") {
     "include/lib/concurrent/seqlock.inc.h",
     "include/lib/concurrent/seqlock_payload.h",
   ]
-  visibility = [
-    ":*",
-    "//zircon/kernel/lib/kconcurrent:*",
-  ]
+  visibility = [ ":*" ]
   public_deps = [ "//sdk/lib/stdcompat" ]
 }
 
 source_set("concurrent") {
   sources = []
-  sources += [
-    "chainlock_transaction_common.cc",
-    "copy.cc",
-  ]
+  sources += [ "copy.cc" ]
   if (is_fuchsia) {
-    sources += []
+    sources += [ "seqlock_usermode_fuchsia.cc" ]
   } else if (is_host) {
     sources += [ "seqlock_usermode_posix.cc" ]
   }
   deps = [ "//sdk/lib/stdcompat" ]
   visibility = [
     ":*",
-    "//zircon/system/ulib/concurrent/rust:*",
     "//zircon/system/ulib/concurrent/tests:*",
   ]
   public_deps = [ ":headers" ]
-  if (is_fuchsia && !is_kernel) {
-    sources += [ "seqlock_usermode_fuchsia.cc" ]
-  }
 }
 
 source_set("concurrent_vdso") {

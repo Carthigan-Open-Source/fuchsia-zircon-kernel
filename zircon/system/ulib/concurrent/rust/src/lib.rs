@@ -24,8 +24,8 @@ pub use chainlock_transaction::{
     Action, AtomicToken, Bool, ChainLockTransaction, ChainLockTransactionToken, ContentionState,
     DONE, DoneType, IntoTransactionResult, Option as TransactionOption, SavedState,
     SelectAccounting, SelectTracing, State as TransactionState, StateOption, StateSaver, Token,
-    TraceStorage, TraceStorageDisabled, TraceStorageEnabled, TracingSelector, Transaction,
-    TransactionHooks, TransactionResult,
+    TokenGenerator, TraceStorage, TraceStorageDisabled, TraceStorageEnabled, TracingSelector,
+    Transaction, TransactionHooks, TransactionResult,
 };
 pub use common::{SYNC_OPT_ACQ_REL_OPS, SYNC_OPT_FENCE, SYNC_OPT_NONE, SyncOpt};
 pub use copy::{
