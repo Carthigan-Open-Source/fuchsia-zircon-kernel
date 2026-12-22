@@ -11,8 +11,6 @@ fx_cc_static_library_zx(
     testonly = True,
     srcs = ["test-utils.cc"],
     hdrs = ["include/test-utils/test-utils.h"],
-    # TODO(https://fxbug.dev/42085293): delete the below and fix compiler warnings
-    copts = ["-Wno-vla-cxx-extension"],
     implementation_deps = [
         "//sdk/fidl/fuchsia.io:fuchsia.io_cpp",
         "//sdk/fidl/fuchsia.process:fuchsia.process_cpp",
