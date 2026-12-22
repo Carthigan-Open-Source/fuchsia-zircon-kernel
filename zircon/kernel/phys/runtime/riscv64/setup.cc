@@ -22,7 +22,7 @@
 
 #include "riscv64.h"
 
-void ArchSetUpCpu() {
+void CppArchSetUpCpu() {
   arch::RiscvStvec::Get()
       .FromValue(0)
       .set_base(reinterpret_cast<uintptr_t>(ArchPhysExceptionEntry))

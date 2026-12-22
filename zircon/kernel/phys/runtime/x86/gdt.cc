@@ -541,7 +541,7 @@ void SetUpIdt() {
 
 }  // namespace
 
-void ArchSetUpCpu() {
+void CppArchSetUpCpu() {
   gStandardSegments.Load();
   SetUpIdt();
 }

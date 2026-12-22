@@ -17,9 +17,6 @@
 #include <ktl/enforce.h>
 
 void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
-  // Perform any architecture-specific set-up dependent on machine state.
-  ArchSetUpCpu();
-
   BootOptions& boot_options = BootOptions::GetMut();
 
   // Move default uart into the boot options, so its properly overriden (if any) by the different

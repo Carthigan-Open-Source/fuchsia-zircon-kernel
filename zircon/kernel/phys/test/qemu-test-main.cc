@@ -16,8 +16,6 @@
 #include <ktl/enforce.h>
 
 void CppPhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
-  ArchSetUpCpu();
-
   gPhysStdout.set_uart(uart::qemu::kConfig);
 
   BootOptions::GetMut().serial = uart::qemu::kConfig;

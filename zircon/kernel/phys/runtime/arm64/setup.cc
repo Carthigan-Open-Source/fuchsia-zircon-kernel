@@ -96,7 +96,7 @@ const zbi_dcfg_arm_psci_driver_t* FindPsciConfig(EarlyBootZbi zbi) {
 
 }  // namespace
 
-void ArchSetUpCpu() {
+void CppArchSetUpCpu() {
   // Hereafter any machine exceptions should be handled.
   ArmSetVbar(phys_exception);
 }

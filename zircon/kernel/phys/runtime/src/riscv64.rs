@@ -14,7 +14,7 @@ unsafe extern "C" {
 
 /// Returns the boot hart ID passed in `a0` to `_start`.
 ///
-/// Valid throughout phys execution, including before `ArchSetUpCpu()`.
+/// Valid throughout phys execution.
 pub fn boot_hart_id() -> u64 {
     // SAFETY: `BOOT_HART_ID` is an 8-byte-aligned `u64` in `.bss`,
     // written once by `_start` before `phys_entry` is called and never mutated
