@@ -22,14 +22,11 @@ use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
 use core::cell::UnsafeCell;
 use core::convert::Infallible;
 use core::ffi::c_void;
-use core::marker::{PhantomData, PhantomPinned};
-use core::mem::offset_of;
 use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use ksync::{KCell, LockToken};
 use pin_init::{PinInit, pin_data, pinned_drop};
-use zr::static_assert;
 use zx_status::Status;
 use zx_types::{zx_instant_mono_t, zx_status_t};
 
@@ -198,7 +195,6 @@ pub(crate) type BlockedThreadTree = fbl::WavlTree<
 
 /// Encapsulation of all the per-thread state for the [`WaitQueueCollection`] data structure.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct ThreadState {
     /// If blocked, a pointer to the `WaitQueueBase` the `Thread` is on.
     // Safety invariant: Points to the active `WaitQueueBase` while
@@ -236,9 +232,6 @@ pub struct ThreadState {
     // queue's lock (whether or not the queue currently uses it as its storage); otherwise it is
     // accessed only while holding the enclosing `Thread`'s lock.
     inherited_scheduler_state_storage: UnsafeCell<WaitQueueInheritedSchedulerState>,
-    /// Preserves `!Unpin` because `blocked_threads_tree_node` holds intrusive links to `self`.
-    #[pin]
-    _pin: PhantomData<PhantomPinned>,
 }
 
 impl ThreadState {
@@ -255,7 +248,6 @@ impl ThreadState {
             inherited_scheduler_state_storage: UnsafeCell::new(
                 WaitQueueInheritedSchedulerState::default(),
             ),
-            _pin: PhantomData,
         })
     }
 
@@ -521,7 +513,6 @@ fn wq_trace_depth(collection: *const WaitQueueCollection, depth: u32) {
 // reference only exists while the containing `WaitQueueBase`'s `ChainLock`
 // (`WaitQueueLockClass`) is held (or under exclusive access in unit tests).
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub(crate) struct WaitQueueCollection {
     #[pin]
     threads: BlockedThreadTree,
@@ -740,10 +731,8 @@ pub(crate) fn assert_in_wait_queue(
 
 /// Base type for wait queue types, providing common functionality.
 #[pin_data(PinnedDrop)]
-#[repr(C)]
 pub struct WaitQueueBase {
-    /// The lock guarding `collection`; `ClassedChainLock` is `repr(transparent)` over `ChainLock`,
-    /// so a plain `ChainLock` sits at offset 0.
+    /// The lock guarding `collection`.
     lock: ClassedChainLock<WaitQueueLockClass>,
     // Safety invariant: Initialized to `MAGIC` (for `WaitQueue`) or `OWNED_MAGIC` (for the base
     // subobject of `OwnedWaitQueue`), and zeroed during `PinnedDrop::drop`. Wrapped in
@@ -755,13 +744,7 @@ pub struct WaitQueueBase {
     // accessors on `WaitQueueBase`, `WaitQueue`, and `OwnedWaitQueue`.
     #[pin]
     pub(super) collection: KCell<WaitQueueCollection, WaitQueueLockClass>,
-    // Wrapped in `PhantomData` so `Thread`, which embeds a `WaitQueue` and is named in `extern`
-    // signatures, stays FFI-safe (`improper_ctypes` rejects a bare `PhantomPinned`).
-    #[pin]
-    _pin: PhantomData<PhantomPinned>,
 }
-
-static_assert!(offset_of!(WaitQueueBase, lock) == 0);
 
 // SAFETY: `WaitQueueBase` has no thread-local ownership invariants and is `!Unpin`, so ownership
 // of a pinned `WaitQueueBase` can be transferred across threads.
@@ -1080,7 +1063,6 @@ impl WaitQueueBase {
             lock: ClassedChainLock::new(),
             magic: UnsafeCell::new(magic),
             collection <- KCell::pin_init(WaitQueueCollection::init()),
-            _pin: PhantomData,
         })
     }
 

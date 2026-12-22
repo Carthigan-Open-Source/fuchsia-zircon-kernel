@@ -15,7 +15,6 @@ use super::vm_object_paged::VmObjectPaged;
 use crate::counters::define_kcounter;
 use crate::thread_stack::internal::STACK_GUARD_REGION_SIZE;
 use boot_options::BootOptions;
-use core::ffi::c_void;
 use core::mem::DropGuard;
 use core::ops::Deref;
 use core::ptr;
@@ -229,10 +228,6 @@ struct Mapping {
     vmar: Option<RefPtr<VmAddressRegion>>,
 }
 
-// Each mapping slot occupies one pointer word.
-zr::static_assert!(size_of::<Mapping>() == size_of::<*const c_void>());
-zr::static_assert!(align_of::<Mapping>() == align_of::<*const c_void>());
-
 impl Mapping {
     /// Returns the lowest address of the stack, or 0 if it is not mapped.
     #[inline]
@@ -273,7 +268,6 @@ impl Mapping {
 ///
 /// A kernel stack object is not valid until init() has been successfully
 /// called.
-#[repr(C)]
 #[derive(Default)]
 pub struct KernelStack {
     main_map: Mapping,

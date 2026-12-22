@@ -72,10 +72,6 @@ pub(super) union SuspendedGeneralRegs {
 }
 
 /// 64-byte-aligned buffer for saving FPU and extended register (e.g., PT) state.
-///
-/// Uses a non-zero-sized `#[repr(C, align(64))]` wrapper rather than a zero-sized
-/// `CpuAlignMarker` field so [`ArchThread`] (and [`Thread`] embedding it) remains FFI-safe
-/// (`improper_ctypes`-clean).
 #[repr(C, align(64))]
 pub(super) struct ExtendedRegisterBuffer(pub [u8; registers::X86_MAX_EXTENDED_REGISTER_SIZE]);
 
@@ -140,7 +136,7 @@ zr::static_assert!(
     (x86_asm_bindings::ARCH_THREAD_HAS_UNSAFE_SP != 0) == cfg!(sanitize = "safestack")
 );
 
-/// Returns a raw pointer to the x86-64 architectural state (`arch_thread`) embedded in `thread`.
+/// Returns a raw pointer to the x86-64 architectural state ([`ArchThread`]) embedded in `thread`.
 ///
 /// Performs in-bounds byte-offset arithmetic (`ARCH_OFFSET`) without dereferencing `thread`.
 ///
@@ -154,7 +150,7 @@ pub(super) unsafe fn thread_arch(thread: *mut Thread) -> *mut ArchThread {
     unsafe { thread.byte_add(ARCH_OFFSET).cast::<ArchThread>() }
 }
 
-/// Returns a const raw pointer to the x86-64 architectural state (`arch_thread`) embedded in
+/// Returns a const raw pointer to the x86-64 architectural state ([`ArchThread`]) embedded in
 /// `thread`.
 ///
 /// # Safety

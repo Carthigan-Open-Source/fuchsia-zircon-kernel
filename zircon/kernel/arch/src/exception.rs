@@ -78,15 +78,13 @@ pub unsafe fn arch_install_exception_context(
         // SAFETY: Caller guarantees `thread` is valid with its lock held, `context` is a shared
         // reference to a valid, initialized `ArchExceptionContext`, and any non-null
         // `context.frame` remains valid with no conflicting references while installed.
-        unsafe { super::arm64::arch_install_exception_context(thread.cast(), context) }
+        unsafe { super::arm64::arch_install_exception_context(thread, context) }
     }
     #[cfg(target_arch = "riscv64")]
     {
         // SAFETY: Caller guarantees `thread` and `context` (and any non-null `context.frame`) are
         // valid and `thread`'s lock is held.
-        unsafe {
-            super::riscv64::exceptions::arch_install_exception_context(thread.cast(), context)
-        }
+        unsafe { super::riscv64::exceptions::arch_install_exception_context(thread, context) }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -109,12 +107,12 @@ pub unsafe fn arch_remove_exception_context(thread: *mut crate::kernel::thread::
     #[cfg(target_arch = "aarch64")]
     {
         // SAFETY: Caller guarantees `thread` is valid with its lock held.
-        unsafe { super::arm64::arch_remove_exception_context(thread.cast()) }
+        unsafe { super::arm64::arch_remove_exception_context(thread) }
     }
     #[cfg(target_arch = "riscv64")]
     {
         // SAFETY: Caller guarantees `thread` is valid with its lock held.
-        unsafe { super::riscv64::exceptions::arch_remove_exception_context(thread.cast()) }
+        unsafe { super::riscv64::exceptions::arch_remove_exception_context(thread) }
     }
     #[cfg(target_arch = "x86_64")]
     {

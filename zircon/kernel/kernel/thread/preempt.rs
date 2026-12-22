@@ -16,7 +16,6 @@ use core::sync::atomic::Ordering;
 use zx_types::zx_instant_mono_t;
 
 /// Per-thread preemption state.
-#[repr(C)]
 pub struct PreemptionState {
     /// `state` contains three fields:
     ///

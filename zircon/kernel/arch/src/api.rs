@@ -27,18 +27,18 @@ pub type ArchEnterIdleStateFn = unsafe extern "C" fn();
 pub type ArchPrepareUspaceFn<Iframe> = unsafe fn(&UserEntryState, *mut Iframe);
 pub type ArchEnterUspaceFn<Iframe> = unsafe fn(*const Iframe) -> !;
 
-pub type ArchThreadInitializeFn = unsafe extern "C" fn(*mut core::ffi::c_void, usize);
-pub type ArchThreadConstructFirstFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+pub type ArchThreadInitializeFn = unsafe fn(*mut Thread, usize);
+pub type ArchThreadConstructFirstFn = unsafe fn(*mut Thread);
 pub type ArchContextSwitchFn = unsafe fn(*mut Thread, *mut Thread);
 pub type ArchGetCurrentCompilerThreadPointerFn = unsafe fn() -> *mut u8;
 pub type ArchGetCurrentThreadFn = unsafe fn() -> *mut Thread;
-pub type ArchSaveUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
-pub type ArchRestoreUserStateFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+pub type ArchSaveUserStateFn = unsafe fn(*mut Thread);
+pub type ArchRestoreUserStateFn = unsafe fn(*const Thread);
 pub type ArchDumpThreadFn = unsafe fn(*const Thread);
 pub type ArchThreadGetBlockedFpFn = unsafe fn(*const Thread) -> usize;
 pub type ArchSetSuspendedGeneralRegsFn =
-    unsafe extern "C" fn(*mut core::ffi::c_void, GeneralRegsSource, *mut core::ffi::c_void);
-pub type ArchResetSuspendedGeneralRegsFn = unsafe extern "C" fn(*mut core::ffi::c_void);
+    unsafe fn(*mut Thread, GeneralRegsSource, *mut core::ffi::c_void);
+pub type ArchResetSuspendedGeneralRegsFn = unsafe fn(*mut Thread);
 pub type ArchGetInstructionPointerFn =
     unsafe fn(GeneralRegsSource, *const core::ffi::c_void) -> usize;
 pub type ArchSetReturnInstructionPointerFn =

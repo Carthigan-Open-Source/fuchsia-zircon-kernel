@@ -774,7 +774,7 @@ impl PhysicalBootstrap {
         // address of `ArchThread::sp` (the thread pointer location) without reading it, and
         // exposes the allocation's provenance for `current_get()` on the secondary hart.
         let tp = unsafe {
-            let arch = super::thread::thread_arch(thread_ptr.cast());
+            let arch = super::thread::thread_arch(thread_ptr);
             (&raw const (*arch).sp).expose_provenance() as u64
         };
         #[cfg(sanitize = "shadow-call-stack")]

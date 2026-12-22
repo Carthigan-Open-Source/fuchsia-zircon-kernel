@@ -39,12 +39,6 @@ use crate::kernel::thread;
 use crate::object::Dispatcher;
 use crate::vm::vm_object::VmObject;
 
-static_assert_size_and_align!(
-    Option<NonNull<DeferredDeleteScope>>,
-    core::mem::size_of::<*mut core::ffi::c_void>(),
-    core::mem::align_of::<*mut core::ffi::c_void>()
-);
-
 /// Returns a non-null pointer to `current`'s `recursive_object_deletion_list` slot without forming
 /// a `&Thread` reference.
 ///
@@ -61,15 +55,9 @@ unsafe fn deferred_delete_slot_on(
 ) -> NonNull<Option<NonNull<DeferredDeleteScope>>> {
     debug_assert!(!current.is_null());
     // SAFETY: Caller guarantees `current` points to the calling CPU's valid, live `Thread`.
-    // `Thread::recursive_object_deletion_list_ptr` projects its non-null, `*mut c_void`-aligned
-    // `UnsafeCell<*mut c_void>` field without forming `&Thread`, and
-    // `Option<NonNull<DeferredDeleteScope>>` matches `*mut c_void` in size, alignment
-    // (`static_assert_size_and_align!` above), and null representation (`None` == null).
-    unsafe {
-        let slot = thread::Thread::recursive_object_deletion_list_ptr(current)
-            .cast::<Option<NonNull<DeferredDeleteScope>>>();
-        NonNull::new_unchecked(slot)
-    }
+    // `Thread::recursive_object_deletion_list_ptr` projects its non-null, properly aligned
+    // `UnsafeCell<Option<NonNull<DeferredDeleteScope>>>` field without forming `&Thread`.
+    unsafe { NonNull::new_unchecked(thread::Thread::recursive_object_deletion_list_ptr(current)) }
 }
 
 /// Returns a non-null pointer to the calling thread's `recursive_object_deletion_list` slot
@@ -297,13 +285,11 @@ impl Drop for DeferredDeleteNode {
 /// never nested, so after [`try_leave_empty_syscall_root`] or [`drain_and_leave_syscall_root`]
 /// detaches it, `tail` keeps its stale `Some(&head)` value. Nothing reads the root scope while it
 /// is detached, and the next [`enter_syscall_root`] rewrites both fields.
-#[repr(C)]
 pub struct DeferredDeleteScope {
     head: UnsafeCell<Option<TaggedEntry>>,
     tail: UnsafeCell<Option<NonNull<Option<TaggedEntry>>>>,
-    /// Makes `DeferredDeleteScope` `!Unpin` (`Unpin` is an auto trait, so `PhantomData<T>`
-    /// propagates `!Unpin`) while keeping it FFI-safe (`improper_ctypes`-clean) inside `Thread`.
-    _pin: PhantomData<PhantomPinned>,
+    /// Makes `DeferredDeleteScope` `!Unpin`.
+    _pin: PhantomPinned,
 }
 
 static_assert_size_and_align!(DeferredDeleteScope, 16, 8);

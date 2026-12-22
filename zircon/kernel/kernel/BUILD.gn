@@ -4,13 +4,13 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-import("//build/cpp/library_headers.gni")
 import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
+# There are no C++ sources left in this directory. This group keeps the former
+# source_set's dependencies, some of which (such as cxxabi-dynamic-init and
+# control-region) the kernel image reaches only through this target.
 group("kernel") {
-  public_deps = [ ":headers" ]
-
   deps = [
     "//sdk/lib/fit",
     "//src/lib/lazy_init",
@@ -36,14 +36,10 @@ group("kernel") {
   ]
 }
 
-library_headers("headers") {
-  headers = []
-}
-
 kernel_bindgen_crate("mutex-bindings") {
   visibility = [ "//zircon/kernel/*" ]
   headers = [ "//zircon/kernel/include/kernel/mutex.h" ]
-  non_rust_deps = [ ":kernel" ]
+  non_rust_deps = [ "//zircon/system/public" ]
   cpp = true
 
   notice_year = 2026

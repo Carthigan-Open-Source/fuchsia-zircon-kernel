@@ -289,7 +289,7 @@
   mrs \tp_tmp, tpidr_el1
   .if \restore_scsp
 #if CURRENT_SCSP_OFFSET != CURRENT_PERCPU_PTR_OFFSET + 8
-# error "shadow_call_sp must follow current_percpu_ptr in struct arch_thread"
+# error "shadow_call_sp must follow current_percpu_ptr in ArchThread"
 #endif
     ldp percpu_ptr, shadow_call_sp, [\tp_tmp, #CURRENT_PERCPU_PTR_OFFSET]
   .else

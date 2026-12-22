@@ -253,8 +253,6 @@ mod tests {
         let mut user_state_saved = true;
         let mut migrate_pending = true;
         let mut policy_exception = (u32::MAX, u32::MAX);
-        let mut scheduler_state_matches = false;
-        let mut wait_queue_state_matches = false;
         let mut released_in_tx = false;
         ChainLockTransaction::until_done(
             IRQ_SAVE_OPTION,
@@ -309,13 +307,6 @@ mod tests {
                     *proof.can_own_wait_queues_mut() = can_own_wait_queues;
                     *proof.user_state_saved_mut() = user_state_saved;
                     *proof.migrate_pending_mut() = migrate_pending;
-
-                    // The proof's `SchedulerState` facade and `ThreadState` sit over the
-                    // corresponding `Thread` members.
-                    scheduler_state_matches = core::ptr::from_ref(proof.scheduler_state()).addr()
-                        == current_ptr.addr() + core::mem::offset_of!(Thread, scheduler_state);
-                    wait_queue_state_matches = core::ptr::from_ref(proof.wait_queue_state()).addr()
-                        == current_ptr.addr() + core::mem::offset_of!(Thread, wait_queue_state);
                     guard.release();
                 }
                 // Check release against this transaction's token rather than `is_unlocked()`,
@@ -334,8 +325,6 @@ mod tests {
         expect_false!(migrate_pending);
         expect_eq!(policy_exception.0, 0);
         expect_eq!(policy_exception.1, 0);
-        expect_true!(scheduler_state_matches);
-        expect_true!(wait_queue_state_matches);
         expect_true!(released_in_tx);
     }
 

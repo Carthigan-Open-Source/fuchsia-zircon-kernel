@@ -11,7 +11,8 @@ use super::arch::{
     RISCV64_CSR_SSTATUS_VS_MASK, riscv64_csr_clear, riscv64_csr_set,
 };
 use super::feature;
-use super::thread::{Riscv64VectorState, thread_arch};
+use super::thread::{Riscv64VectorState, thread_arch, thread_arch_const};
+use crate::kernel::thread::Thread;
 use libarch::riscv64::{ExtensionStatus, SSTATUS, VectorType};
 
 unsafe extern "C" {
@@ -25,7 +26,7 @@ unsafe extern "C" {
 
 /// Read the current CPU Vector status from `sstatus.vs`.
 #[inline(always)]
-pub fn riscv64_vector_status() -> ExtensionStatus {
+pub(super) fn riscv64_vector_status() -> ExtensionStatus {
     SSTATUS.read().vs()
 }
 
@@ -68,8 +69,12 @@ pub(super) fn riscv64_vlmax(vtype: u64) -> Option<u64> {
 /// the current HW status in the sstatus register.
 ///
 /// # Safety
-/// Caller guarantees `thread` is a valid Thread pointer.
-pub unsafe fn riscv64_thread_vector_save(thread: *mut core::ffi::c_void, status: ExtensionStatus) {
+///
+/// - Interrupts must be disabled on the calling hart (`arch_ints_disabled()`), and the vector
+///   extension must be present (`feature::has_vector()`).
+/// - `thread` must point to a live [`Thread`] with exclusive access to its vector state (holding
+///   `thread.lock()`).
+pub(super) unsafe fn riscv64_thread_vector_save(thread: *mut Thread, status: ExtensionStatus) {
     debug_assert!(!thread.is_null());
     debug_assert!(feature::has_vector());
 
@@ -112,17 +117,18 @@ pub unsafe fn riscv64_thread_vector_save(thread: *mut core::ffi::c_void, status:
 /// than necessary.
 ///
 /// # Safety
-/// Caller guarantees `thread` is a valid Thread pointer.
-pub unsafe fn riscv64_thread_vector_restore(
-    thread: *const core::ffi::c_void,
-    status: ExtensionStatus,
-) {
+///
+/// - Interrupts must be disabled on the calling hart (`arch_ints_disabled()`), and the vector
+///   extension must be present (`feature::has_vector()`).
+/// - `thread` must point to a live [`Thread`] with shared access to its vector state (holding
+///   `thread.lock()`).
+pub(super) unsafe fn riscv64_thread_vector_restore(thread: *const Thread, status: ExtensionStatus) {
     debug_assert!(!thread.is_null());
     debug_assert!(feature::has_vector());
 
     // SAFETY: Caller guarantees `thread` is valid; raw-pointer field projection avoids creating
     // `&ArchThread` over the full arch struct.
-    let arch = unsafe { thread_arch(thread.cast_mut()) };
+    let arch = unsafe { thread_arch_const(thread) };
     // SAFETY: Caller guarantees `thread` is valid and `arch` points to its `ArchThread`.
     let vector_dirty = unsafe { (*arch).vector_dirty };
     if vector_dirty {

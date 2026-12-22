@@ -359,10 +359,10 @@ unsafe fn arch_set_current_thread(t: *mut Thread) {
 /// Caller must ensure `thread` is a `Thread` pointer (or base-shifted early-boot fake thread
 /// pointer) whose offset by `crate::kernel::thread::ARCH_OFFSET` yields the target `ArchThread`.
 #[inline(always)]
-pub(super) unsafe fn thread_arch(thread: *mut core::ffi::c_void) -> *mut ArchThread {
+pub(super) unsafe fn thread_arch(thread: *mut Thread) -> *mut ArchThread {
     // SAFETY: The caller guarantees `thread` (possibly a base-shifted early-boot pointer) offsets
     // by `ARCH_OFFSET` to the target `ArchThread`; `get_arch` only offsets the pointer.
-    unsafe { crate::kernel::thread::get_arch(thread.cast()).cast() }
+    unsafe { crate::kernel::thread::get_arch(thread) }
 }
 
 /// [`thread_arch`] for a `*const Thread`, whose arch state is only read.
@@ -371,9 +371,9 @@ pub(super) unsafe fn thread_arch(thread: *mut core::ffi::c_void) -> *mut ArchThr
 ///
 /// Caller guarantees `thread` points to a `Thread`; the result is only an offset of `thread`.
 #[inline(always)]
-unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThread {
+pub(super) unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThread {
     // SAFETY: As for `thread_arch`, which only offsets the pointer; nothing is written through it.
-    unsafe { crate::kernel::thread::get_arch(thread.cast_mut()).cast::<ArchThread>().cast_const() }
+    unsafe { crate::kernel::thread::get_arch(thread.cast_mut()).cast_const() }
 }
 
 /// Returns the architectural state of the thread whose lock `guard` holds.
@@ -384,7 +384,7 @@ unsafe fn thread_arch_const(thread: *const Thread) -> *const ArchThread {
 /// that takes it.
 pub(super) unsafe fn locked_thread_arch<'a>(guard: &'a ThreadLockGuard<'_>) -> &'a ArchThread {
     // SAFETY: the lock and the caller's guarantee leave no writer while the borrow lives.
-    unsafe { &*thread_arch(guard.thread().cast()) }
+    unsafe { &*thread_arch(guard.thread()) }
 }
 
 /// Mutable variant of [`locked_thread_arch`].
@@ -396,30 +396,38 @@ pub(super) unsafe fn locked_thread_arch_mut<'a>(
 ) -> &'a mut ArchThread {
     // SAFETY: as for `locked_thread_arch`; borrowing the guard uniquely makes this the only
     // reference handed out.
-    unsafe { &mut *thread_arch(guard.thread().cast()) }
+    unsafe { &mut *thread_arch(guard.thread()) }
 }
 
-/// Initialize the architecture state of a thread.
+/// Initializes the architectural state of `thread` so that its first context switch enters
+/// `entry_point` at the top of its stack.
+///
 /// # Safety
-/// Caller guarantees `thread` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_thread_initialize(
-    thread: *mut core::ffi::c_void,
-    entry_point: usize,
-) {
+///
+/// The caller must ensure that:
+///
+/// - `thread` points to a live (not freed), valid [`Thread`] that is not currently running and to
+///   which the caller has exclusive access (holding `thread.lock()`, or owning the unpublished
+///   thread while constructing it).
+/// - `thread` has an initialized `KernelStack` whose top (`get_stack_top(thread)`) is 16-byte (and
+///   `align_of::<Iframe>()`) aligned with at least
+///   `size_of::<Iframe>() + size_of::<Riscv64ContextSwitchFrame>()` writable bytes below
+///   `stack_top` and an initialized shadow call stack (`get_shadow_call_base(thread)`), and
+///   `entry_point` is a valid thread trampoline that never returns.
+pub unsafe fn arch_thread_initialize(thread: *mut Thread, entry_point: usize) {
     debug_assert!(!thread.is_null());
 
     // SAFETY: The caller guarantees `thread` is valid and locked.
     let arch = unsafe { thread_arch(thread) };
 
     // zero out the entire arch state, including fpu state, which defaults to all zero
-    // SAFETY: `arch` points at the thread's `arch_thread`, which is correctly sized
+    // SAFETY: `arch` points at the thread's `ArchThread`, which is correctly sized
     // and aligned for `ArchThread`.
     unsafe { core::ptr::write(arch, ArchThread::default()) };
 
     // create a default stack frame on the stack
     // SAFETY: The caller guarantees `thread` is valid.
-    let mut stack_top = unsafe { crate::kernel::thread::get_stack_top(thread.cast_const().cast()) };
+    let mut stack_top = unsafe { crate::kernel::thread::get_stack_top(thread) };
 
     // Always leave space at the very top for an iframe.
     stack_top -= core::mem::size_of::<Iframe>();
@@ -442,8 +450,7 @@ pub unsafe extern "C" fn arch_thread_initialize(
 
     // shadow call stack grows up
     // SAFETY: The caller guarantees `thread` is valid.
-    frame.gp =
-        unsafe { crate::kernel::thread::get_shadow_call_base(thread.cast_const().cast()) } as u64;
+    frame.gp = unsafe { crate::kernel::thread::get_shadow_call_base(thread) } as u64;
 
     // set the thread pointer that will be restored on the first context switch
     // SAFETY: `arch` lies within the live `Thread` allocation; `&raw const (*arch).sp` is a raw
@@ -471,8 +478,7 @@ pub unsafe extern "C" fn arch_thread_initialize(
 ///   function (callers must isolate any post-install continuation behind an `#[inline(never)]`
 ///   boundary).
 #[inline(never)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_void) {
+pub unsafe fn arch_thread_construct_first(thread: *mut Thread) {
     // Note: the C++ this replaced was annotated `__NO_SAFESTACK`, which suppresses both
     // safe-stack and shadow-call-stack.  Rust has no per-function equivalent, and kernel
     // Rust on riscv64 is built with `-Zsanitizer=shadow-call-stack`, so unlike the C++
@@ -493,7 +499,7 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
     // `arch_get_current_thread()` read above `mv tp, ...`.
     // SAFETY: Caller guarantees `tp` points to the 8-byte-aligned early-boot thread-ABI handoff
     // region (boot hart) or `thread`'s `ArchThread::sp` (secondary harts).
-    let initial: *mut core::ffi::c_void = unsafe { arch_get_current_compiler_thread_pointer() }
+    let initial: *mut Thread = unsafe { arch_get_current_compiler_thread_pointer() }
         .wrapping_byte_sub(THREAD_POINTER_LOCATION_OFFSET)
         .cast();
     if initial == thread {
@@ -528,7 +534,7 @@ pub unsafe extern "C" fn arch_thread_construct_first(thread: *mut core::ffi::c_v
     // and does not call `arch_get_current_thread` or `current_get` (reading `tp` only via
     // `arch_get_current_compiler_thread_pointer`), so no `pure, nomem` `tp` read executes in the
     // same post-inlining function.
-    unsafe { arch_set_current_thread(thread.cast()) };
+    unsafe { arch_set_current_thread(thread) };
     BOOT_THREAD_CONSTRUCTED.store(true, Ordering::Release);
 }
 
@@ -631,8 +637,6 @@ pub unsafe fn arch_enter_uspace(iframe: *const Iframe) -> ! {
 /// to run (not running on any hart) with a valid initialized `ArchThread` (`sp`, FPU, and vector
 /// state), and `new_thread` remains live while installed as the calling hart's current thread.
 pub unsafe fn arch_context_switch(old_thread: *mut Thread, new_thread: *mut Thread) {
-    let old_thread = old_thread.cast::<core::ffi::c_void>();
-    let new_thread = new_thread.cast::<core::ffi::c_void>();
     debug_assert!(!old_thread.is_null());
     debug_assert!(!new_thread.is_null());
     debug_assert!(super::arch::arch_ints_disabled());
@@ -640,8 +644,8 @@ pub unsafe fn arch_context_switch(old_thread: *mut Thread, new_thread: *mut Thre
     if LOCAL_TRACE != 0 {
         // SAFETY: Both threads are valid per this function's contract.
         unsafe {
-            let old_name = crate::kernel::thread::Thread::name_copy_ptr(old_thread.cast());
-            let new_name = crate::kernel::thread::Thread::name_copy_ptr(new_thread.cast());
+            let old_name = crate::kernel::thread::Thread::name_copy_ptr(old_thread);
+            let new_name = crate::kernel::thread::Thread::name_copy_ptr(new_thread);
             ltracef!("old {:p} ({}), new {:p} ({})\n", old_thread, old_name, new_thread, new_name);
         }
     }
@@ -687,10 +691,10 @@ pub unsafe fn arch_context_switch(old_thread: *mut Thread, new_thread: *mut Thre
     let current_vector_status = super::vector::riscv64_vector_status();
     // SAFETY: `old_thread` is valid and locked by the caller with no conflicting
     // `ChainLockProof` or live borrow of `old_thread`'s lock-protected state.
-    if !unsafe { crate::kernel::thread::is_user_state_saved_locked(old_thread.cast()) } {
+    if !unsafe { crate::kernel::thread::is_user_state_saved_locked(old_thread) } {
         // Save the fpu and vector state for the old (current) thread, depending on
         // whether the fpu or vector hardware is currently in the initial state.
-        debug_assert_eq!(old_thread, crate::kernel::thread::current_get().cast());
+        debug_assert_eq!(old_thread, crate::kernel::thread::current_get());
         // SAFETY: `old_thread` is valid, and it is the running thread -- asserted
         // just above -- so its hardware state is the state being saved.
         unsafe {
@@ -720,7 +724,7 @@ pub unsafe fn arch_context_switch(old_thread: *mut Thread, new_thread: *mut Thre
     // calling hart during context switch with interrupts disabled, and `in_restricted` matches the
     // incoming thread's restricted-mode state immediately before switching to it.
     unsafe {
-        let in_restricted = crate::kernel::thread::in_restricted(new_thread.cast());
+        let in_restricted = crate::kernel::thread::in_restricted(new_thread);
         super::mp::arch_set_restricted_flag(in_restricted);
     }
 
@@ -779,16 +783,22 @@ pub unsafe fn arch_thread_get_blocked_fp(thread: *const Thread) -> usize {
     }
 }
 
-/// Save user register state (FPU/vector) for a thread.
+/// Saves the current user thread's FPU and vector register state into `thread`'s [`ArchThread`].
+///
 /// # Safety
-/// Caller guarantees `thread` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_save_user_state(thread: *mut core::ffi::c_void) {
+///
+/// - Interrupts must be disabled on the calling hart (`arch_ints_disabled()`).
+/// - `thread` must point to the valid, live, currently executing user [`Thread`]
+///   (`thread == current_get()`, `is_user_thread(thread)`) with its lock held (`thread.lock()`).
+/// - The FPU (and vector extension when `feature::has_vector()` is true) must be enabled on the
+///   calling hart (`sstatus.fs != Off`, `sstatus.vs != Off`).
+pub unsafe fn arch_save_user_state(thread: *mut Thread) {
     debug_assert!(!thread.is_null());
-    // SAFETY: The caller guarantees `thread`; this saves the live FPU registers into it.
+    // SAFETY: Caller guarantees interrupts are disabled, the FPU is enabled, and `thread` is the
+    // live current user thread with its lock held.
     unsafe { super::fpu::riscv64_thread_fpu_save(thread, super::fpu::riscv64_fpu_status()) };
     if super::feature::has_vector() {
-        // SAFETY: As above, and only reached when the vector extension is present.
+        // SAFETY: As above, and only reached when the vector extension is present and enabled.
         unsafe {
             super::vector::riscv64_thread_vector_save(
                 thread,
@@ -799,13 +809,19 @@ pub unsafe extern "C" fn arch_save_user_state(thread: *mut core::ffi::c_void) {
     // Not saving debug state because there isn't any.
 }
 
-/// Restore user register state (FPU/vector) for a thread.
+/// Restores the current user thread's FPU and vector register state from `thread`'s
+/// [`ArchThread`].
+///
 /// # Safety
-/// Caller guarantees `thread` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_restore_user_state(thread: *mut core::ffi::c_void) {
+///
+/// - Interrupts must be disabled on the calling hart (`arch_ints_disabled()`).
+/// - `thread` must point to the valid, live, currently executing user [`Thread`]
+///   (`thread == current_get()`, `is_user_thread(thread)`) with its lock held (`thread.lock()`)
+///   and valid saved FPU/vector state in its [`ArchThread`].
+pub unsafe fn arch_restore_user_state(thread: *const Thread) {
     debug_assert!(!thread.is_null());
-    // SAFETY: The caller guarantees `thread`; this restores the FPU registers from it.
+    // SAFETY: Caller guarantees interrupts are disabled and `thread` is the live current user
+    // thread with its lock held and valid saved FPU state.
     unsafe { super::fpu::riscv64_thread_fpu_restore(thread, super::fpu::riscv64_fpu_status()) };
     if super::feature::has_vector() {
         // SAFETY: As above, and only reached when the vector extension is present.
@@ -818,20 +834,29 @@ pub unsafe extern "C" fn arch_restore_user_state(thread: *mut core::ffi::c_void)
     }
 }
 
-/// Set suspended general registers for debugger/exception access.
+/// Records `iframe` as `thread`'s suspended general-purpose registers for debugger and exception
+/// access.
+///
 /// # Safety
-/// Caller guarantees pointers are valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_set_suspended_general_regs(
-    thread: *mut core::ffi::c_void,
+///
+/// - `thread` must point to a live, valid [`Thread`] with exclusive access to its
+///   `arch.suspended_general_regs` field (holding `thread.lock()`), and
+///   `arch.suspended_general_regs` must currently be null.
+/// - `source` must be [`GeneralRegsSource::Iframe`].
+/// - `iframe` must be a non-null, properly aligned pointer to a live, initialized, writable
+///   [`Iframe`] with no conflicting Rust references that remains valid until
+///   [`arch_reset_suspended_general_regs`] is called or the thread exits.
+pub unsafe fn arch_set_suspended_general_regs(
+    thread: *mut Thread,
     source: GeneralRegsSource,
     iframe: *mut core::ffi::c_void,
 ) {
     debug_assert!(!thread.is_null());
     debug_assert!(!iframe.is_null());
     debug_assert_eq!(source, GeneralRegsSource::Iframe);
-    // SAFETY: Sets suspended_general_regs on the thread arch state using raw pointer projection to
-    // avoid creating `&mut ArchThread` while a `&Thread` reference is live.
+    // SAFETY: Caller guarantees `thread` is live with exclusive access to
+    // `arch.suspended_general_regs`; raw pointer projection avoids creating `&mut ArchThread`
+    // while a `&Thread` reference may be live.
     unsafe {
         let arch = thread_arch(thread);
         debug_assert!((*arch).suspended_general_regs.is_null());
@@ -839,14 +864,18 @@ pub unsafe extern "C" fn arch_set_suspended_general_regs(
     }
 }
 
-/// Reset suspended general registers after resuming.
+/// Clears `thread`'s suspended general-purpose register pointer previously installed by
+/// [`arch_set_suspended_general_regs`].
+///
 /// # Safety
-/// Caller guarantees `thread` is a valid pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn arch_reset_suspended_general_regs(thread: *mut core::ffi::c_void) {
+///
+/// `thread` must point to a live, valid [`Thread`] with exclusive access to its
+/// `arch.suspended_general_regs` field (holding `thread.lock()`).
+pub unsafe fn arch_reset_suspended_general_regs(thread: *mut Thread) {
     debug_assert!(!thread.is_null());
-    // SAFETY: Clears suspended_general_regs on thread arch state using raw pointer projection to
-    // avoid creating `&mut ArchThread` while a `&Thread` reference is live.
+    // SAFETY: Caller guarantees `thread` is live with exclusive access to
+    // `arch.suspended_general_regs`; raw pointer projection avoids creating `&mut ArchThread`
+    // while a `&Thread` reference may be live.
     unsafe {
         (*thread_arch(thread)).suspended_general_regs = core::ptr::null_mut();
     }

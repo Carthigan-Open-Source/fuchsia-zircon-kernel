@@ -97,11 +97,12 @@ pub use spinlock::{
 pub use thread::{
     ArchThread, arch_get_current_compiler_thread_pointer, arch_get_current_thread,
     context_switch as arch_context_switch, dump_thread as arch_dump_thread,
+    reset_suspended_general_regs as arch_reset_suspended_general_regs,
+    restore_user_state as arch_restore_user_state, save_user_state as arch_save_user_state,
+    set_suspended_general_regs as arch_set_suspended_general_regs,
+    thread_construct_first as arch_thread_construct_first,
     thread_get_blocked_fp as arch_thread_get_blocked_fp,
-};
-pub use thread_ffi::{
-    arch_reset_suspended_general_regs, arch_restore_user_state, arch_save_user_state,
-    arch_set_suspended_general_regs, arch_thread_construct_first, arch_thread_initialize,
+    thread_initialize as arch_thread_initialize,
 };
 pub use user_copy::{
     arch_copy_from_user, arch_copy_from_user_capture_faults, arch_copy_to_user,
