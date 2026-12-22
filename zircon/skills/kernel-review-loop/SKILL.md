@@ -111,8 +111,9 @@ For each round `r`:
     * Write `scratch/kernel_review_gate.json` in its own artifact directory and
       return the concrete absolute `gate_json_path` and (if created) concrete
       absolute `chain_index_path` alongside the verdict, `stopped_after_tier`,
-      `invasive_count`, `local_count`, and deduplicated actionable findings
-      (with originating step IDs and file/symbol anchors).
+      `invasive_count`, `local_count`, and surviving deduplicated actionable
+      findings (with originating step IDs and file/symbol anchors; exclude any
+      items from the trailing Step 9 chain-filter audit section).
 3.  Wait for the reviewer subagent to finish (do not poll in a loop), confirm
     `git status --porcelain` is still clean and `git rev-parse HEAD` still
     matches `prev_head` (stop and report `reviewer_mutated_repo` if not), read

@@ -31,23 +31,26 @@ and report whether it is ready for human review (or whether an iterative `review
 
 ## Steps and knobs
 
-Artifact paths are relative to `<Artifact Directory Path>/`. Non-`scratch/`
-artifacts are written with `UserFacing: true`.
+Artifact paths are relative to `<Artifact Directory Path>/`. Files under
+`scratch/` are internal persisted handoff files written without
+`ArtifactMetadata` (not `UserFacing: true`). Only `step5_performance.md` (when
+Step 5 runs) is written as a `UserFacing: true` artifact; all other reporting
+and audit output rolls into `## Report`.
 
 Tier | Step | Check | Model | Artifact | Default / Knob
 ---- | ---- | ----- | ----- | -------- | --------------
 0 | 0 | Pre-flight commit triage | `flash` | `scratch/step0_context.md`, `scratch/cl.diff` | Always
-1 | 1 | Commit message | `flash` | `step1_commit_msg.md` | Always
-1 | 2 | Build and test | `flash` (`pro` diagnosis) | `step2_build_test.md` | On; `"skip build"` / extra arches
+1 | 1 | Commit message | `flash` | `scratch/step1_commit_msg.md` | Always
+1 | 2 | Build and test | `flash` (`pro` diagnosis) | `scratch/step2_build_test.md` | On; `"skip build"` / extra arches
 1 | 3a | C++ to Rust structural diff (`babeldiff`) | `flash` | `scratch/step3a_babeldiff.txt` | Auto: C++-to-Rust port
-1 | 8 | Code formatting (read-only) | `flash` | `step8_formatting.md` | Always
-2 | 3b | C++ to Rust manual parity checklist | `inherit` | `step3b_cpp_to_rust.md` | Auto: C++-to-Rust port
-2 | 4b | Zircon kernel review checklist | `inherit` | `step4b_zircon_checklist.md` (fast path: `step4b_zircon_specialist.md`) | Always
-2 | 6 | Concurrency | `inherit` | `step6_concurrency.md` | Auto: locks/atomics changed
-2 | 7 | Unsafe Rust and provenance | `inherit` | `step7_unsafe_and_provenance.md` | Auto: unsafe/ptrs/pin changed
-3 | 4a | Upstream Fuchsia code review (`review`) | `inherit` | `step4a_fuchsia_review.md`, `scratch/step4a_review.json` | Always (`standard` / `deep`)
-4 | 5 | Performance and code generation | `flash` (A), `inherit` (B) | `scratch/` disasm, `step5_performance.md` | `none`, `brief`, `thorough`
-5 | 9 | Chain-aware comment filter | `flash` (root `inherit` escalation) | `step9_chain_filter.md` (if dropped), `scratch/chain_filter.json` | Auto: later CLs exist; `"no chain"`
+1 | 8 | Code formatting (read-only) | `flash` | `scratch/step8_formatting.md` | Always
+2 | 3b | C++ to Rust manual parity checklist | `inherit` | `scratch/step3b_cpp_to_rust.md` | Auto: C++-to-Rust port
+2 | 4b | Zircon kernel review checklist | `inherit` | `scratch/step4b_zircon_checklist.md` (fast path: `scratch/step4b_zircon_specialist.md`) | Always
+2 | 6 | Concurrency | `inherit` | `scratch/step6_concurrency.md` | Auto: locks/atomics changed
+2 | 7 | Unsafe Rust and provenance | `inherit` | `scratch/step7_unsafe_and_provenance.md` | Auto: unsafe/ptrs/pin changed
+3 | 4a | Upstream Fuchsia code review (`review`) | `inherit` | `scratch/step4a_fuchsia_review.md`, `scratch/step4a_review.json` | Always (`standard` / `deep`)
+4 | 5 | Performance and code generation | `flash` (A), `inherit` (B) | `scratch/` disasm, `step5_performance.md` (`UserFacing: true`) | `none`, `brief`, `thorough`
+5 | 9 | Chain-aware comment filter | `flash` (root `inherit` escalation) | `scratch/chain_filter.json` (audit inline in `## Report`) | Auto: later CLs exist; `"no chain"`
 
 Plain-language knobs when invoking `/kernel-review`:
 
@@ -104,12 +107,14 @@ synthesize results in `## Report`.
     * Tier 1 and Tier 2 subagents tag every actionable finding `[INVASIVE]` or
       `[LOCAL]`.
     * Reporting subagents write directly to the table's `Artifact` path (never
-      inside the Fuchsia checkout) in a **compact findings-only format**: a
-      short verdict plus a 1-line status bullet per clean checklist area, with
-      full analysis and `file:line` citations *only* for actionable findings (no
+      inside the Fuchsia checkout; omit `ArtifactMetadata` for all `scratch/`
+      files so they stay non-user-facing, and set `UserFacing: true` only for
+      `step5_performance.md`) in a **compact findings-only format**: a short
+      verdict plus a 1-line status bullet per clean checklist area, with full
+      analysis and `file:line` citations *only* for actionable findings (no
       proofs of clean code or unaffected lock tables). Return a concise
-      `send_message` with verdict, `[INVASIVE]`/`[LOCAL]` counts, artifact path,
-      and a 1-line bullet per actionable finding.
+      `send_message` with verdict, `[INVASIVE]`/`[LOCAL]` counts,
+      handoff/artifact path, and a 1-line bullet per actionable finding.
     * Before calling `send_message`, if any command was backgrounded, check
       `manage_task(Action="list")` and kill leftover non-daemon tasks so the
       subagent does not stay stuck in `waiting_for_dependents`.
@@ -121,8 +126,8 @@ synthesize results in `## Report`.
   verifying a concrete defect (or performing `deep` cross-file tracing in Step
   4a).
 * **Wave reads**: Launch all parallel subagents for a tier in one turn and wait
-  until every sibling finishes before reading their artifacts in a single
-  batched turn of parallel `read_file` calls.
+  until every sibling finishes before reading their handoff/artifact files in a
+  single batched turn of parallel `read_file` calls.
 * **Tree/build isolation**: Step 5's temporary `HEAD~1` checkouts or candidate
   edits must never run concurrently with Step 2 builds, the background
   `chain_context.py discover` task, or siblings reading the working tree. Step 8
@@ -248,7 +253,7 @@ Skip if disabled via knob. Using `step0_context.md`'s architecture list:
 3.  Run `fx bazel shutdown` when done (unless Step 5 immediately reuses Bazel).
 
 Any build or test failure is `[INVASIVE]`. For passes or obvious typos, write
-`step2_build_test.md` directly; for non-trivial failures, return exact
+`scratch/step2_build_test.md` directly; for non-trivial failures, return exact
 compiler/test errors so a `pro` subagent diagnoses root cause before Gate 1.
 
 ### 3. C++ to Rust conversion (Tier 1: 3a, Tier 2: 3b)
@@ -281,7 +286,8 @@ runs it on files matching the `fuchsia-zircon-cpp-to-rust` config in
   [ffi_and_api_hygiene.md](references/ffi_and_api_hygiene.md), plus
   [concurrency_and_provenance.md#concurrency-review](references/concurrency_and_provenance.md#concurrency-review)
   if Step 6 fired, and the Step 7 rubrics if Step 7 fired. Write
-  `step4b_zircon_specialist.md` noting which of `4b`, `6`, `7` ran vs. were N/A.
+  `scratch/step4b_zircon_specialist.md` noting which of `4b`, `6`, `7` ran vs.
+  were N/A.
 * **Standard path**: Evaluate
   [zircon_checklist.md](references/zircon_checklist.md) and, especially when
   Step 3 was skipped,
@@ -301,16 +307,17 @@ guardrails):
 * Forward `step0_context.md`, `cl.diff`, and the read/grep efficiency rules to
   every nested subagent.
 * For any `cpp-to-rust-rubric` or `cpp-to-rust-dispatcher` Round-1 reviewer
-  (whether or not Step 3 ran), pass the artifact paths from completed Tier 2
-  steps (`3b`, `4b`, `6`, `7`) and instruct it **not** to re-read
+  (whether or not Step 3 ran), pass the `scratch/` handoff paths from completed
+  Tier 2 steps (`3b`, `4b`, `6`, `7`) and instruct it **not** to re-read
   `kernel-review/references/*.md` sections owned by Tier 2 or re-derive findings
   already reported there (in `exhaustive` mode where Tier 2 runs in parallel,
   instruct it to skip `kernel-review/references/*.md` checklists owned by Tier
   2).
-* Write rendered Markdown verbatim to `step4a_fuchsia_review.md` (`UserFacing:
-  true`), copy validated `review.json` to `scratch/step4a_review.json`, and
-  include `challenger_kept` / `challenger_total` (when Round 2 ran) plus 1-line
-  bullets per surviving finding in `send_message`.
+* Write rendered Markdown verbatim to `scratch/step4a_fuchsia_review.md` (plain
+  scratch file without `ArtifactMetadata`, not `UserFacing: true`), copy
+  validated `review.json` to `scratch/step4a_review.json`, and include
+  `challenger_kept` / `challenger_total` (when Round 2 ran) plus 1-line bullets
+  per surviving finding in `send_message`.
 * **Parent compliance check**: Verify `scratch/step4a_review.json` passed
   `render_report.py` and nested Round-1 reviewers ran (when `retained_files` was
   non-empty); otherwise note degraded coverage or re-dispatch Step 4a.
@@ -320,7 +327,7 @@ guardrails):
 Skip when `none`. Otherwise follow
 [performance_codegen.md](references/performance_codegen.md) (Phase A extracts
 `llvm-objdump` disassembly into `scratch/`; Phase B analyzes it and writes
-`step5_performance.md`).
+`step5_performance.md` with `UserFacing: true`).
 
 ### 6. Concurrency (Tier 2)
 
@@ -364,14 +371,15 @@ directly before finalizing `## Report`.
 
 ## Report
 
-After batch-reading the final wave's artifacts (including
-`scratch/step4a_review.json` alongside `step4a_fuchsia_review.md` when Tier 3
-ran) and completing any Step 4a re-dispatch, deduplicate overlapping findings
-across steps (preserving `[INVASIVE]`/`[LOCAL]` and `[Pre-existing]` tags plus
-concrete `file:line` anchors), run Step 9 if applicable (including resolving any
-`ESCALATE` items), await or stop the background `chain_context.py discover` task
-(via `manage_task`, if started, and always before Step 5 checkouts or finishing
-`## Report`), then call `manage_subagents(Action="kill", ConversationIds=[...])`
+After batch-reading the final wave's `scratch/` handoff files (including
+`scratch/step4a_review.json` alongside `scratch/step4a_fuchsia_review.md` when
+Tier 3 ran, plus `step5_performance.md` when Tier 4 ran) and completing any Step
+4a re-dispatch, deduplicate overlapping findings across steps (preserving
+`[INVASIVE]`/`[LOCAL]` and `[Pre-existing]` tags plus concrete `file:line`
+anchors), run Step 9 if applicable (including resolving any `ESCALATE` items),
+await or stop the background `chain_context.py discover` task (via
+`manage_task`, if started, and always before Step 5 checkouts or finishing `##
+Report`), then call `manage_subagents(Action="kill", ConversationIds=[...])`
 (when available) with only the IDs spawned by this review (including Step 9) so
 idle subagents are terminated; logs and artifacts are preserved, and these
 subagents use the inherited workspace. Emit:
@@ -407,12 +415,32 @@ subagents use the inherited workspace. Emit:
     IDs evaluated by the combined Zircon Specialist in `steps_run` and
     non-applicable ones in `steps_skipped_na`.
 
-2.  **Concise user-facing summary**: Lead with a status header (`Verdict`,
-    `Mode`, `Stopped after`, `Steps run`, any `Steps skipped (short-circuited)`,
-    and a 1-line `Chain filter` note when `chain_dropped_count > 0` or
-    `chain_filter_status == "partial"`, linking `step9_chain_filter.md` only
-    when `chain_dropped_count > 0` rather than listing dropped items inline, and
-    summarizing the warning inline when `chain_dropped_count == 0`). Follow with
-    **only** the surviving deduplicated `[INVASIVE]` and `[LOCAL]` actionable
-    findings with `file:line` anchors (callers posting review comments must use
-    only these) and a ready/not-ready recommendation.
+2.  **Concise user-facing summary**: Structure the main response in three
+    clearly separated parts:
+    * **Status header**: `Verdict`, `Mode`, `Stopped after`, `Steps run`, any
+      `Steps skipped (short-circuited)`, compact 1-line summaries for notable
+      step metadata when those steps ran (Step 2 build/test arch and suite
+      pass/fail, Step 4a effort and `challenger_kept`/`challenger_total`, Step 5
+      link to `step5_performance.md`), and a 1-line `Chain filter` note when
+      `chain_dropped_count > 0` or `chain_filter_status == "partial"`
+      (summarizing a single warning inline when `chain_dropped_count == 0`, or
+      pointing to the trailing audit section otherwise).
+    * **Actionable findings & recommendation**: List **only** the surviving
+      deduplicated `[INVASIVE]` and `[LOCAL]` actionable findings with
+      `file:line` anchors, followed by the ready/not-ready recommendation.
+      Callers posting Gerrit review comments, applying fixes, or returning
+      workflow `finding_keys` / `findings_markdown` must use **only** this
+      section.
+    * **Trailing Step 9 chain-filter audit** (emit **only** after the
+      recommendation when `chain_dropped_count > 0`, or when
+      `chain_filter_status == "partial"` has warnings, skipped stale entries,
+      truncated files, or fetch errors that do not fit in the 1-line header;
+      omit otherwise): Render the trailing `### Chain-filter audit (do NOT post
+      or fix)` section defined in
+      [chain_awareness.md](references/chain_awareness.md#chain-filter-audit-summary)
+      (if Step 9 was skipped so `chain_awareness.md` was not loaded, emit that
+      heading with a `> Audit only -- do NOT post or fix.` notice and a bullet
+      list of discovery warnings directly without loading `chain_awareness.md`).
+      Automated callers (Gerrit review-comment wrappers, `kernel-review-loop`,
+      `kernel-review-loop-workflow`) must ignore this section when posting
+      comments, fixing code, or populating structured findings.
