@@ -23,11 +23,16 @@ to the canonical checklists enforced by
     `OpaqueStorage<SIZE, ALIGN>` must specify an explicit `#[repr(C)]`,
     `#[repr(u8)]`, `#[repr(C, u8)]`, or `#[repr(transparent)]` layout and
     assert `size_of` and `align_of` with `zr::static_assert!`.
-*   **Borrow lifetimes across blocking or unlock**: Never hold `&Self`,
-    `&Thread`, or a lifetime-unified lock guard across blocking, rescheduling,
-    page-fault, deferred-delete, VM-exit, or lock-release calls where another
-    CPU or scheduler path can mutate or destroy the object. Prefer `*mut Thread`
-    and raw subfield-pointer accessors over whole-struct `&Thread` temporaries.
+*   **Borrow lifetimes across blocking, unlock, or teardown**: Never hold
+    `&Self`, a non-owning `&Thread`, or a lifetime-unified lock guard across
+    blocking, rescheduling, page-fault, deferred-delete, VM-exit, or
+    lock-release calls where another CPU or thread can destroy the object or
+    write a bare `Freeze` field. Concurrent writes to interior-mutable fields
+    do not invalidate `&Self` or `&Thread`, so `&Thread` is sound whenever
+    liveness is guaranteed (owning handle, initialized current thread outside
+    exit teardown, or lifetime-pinning lock). Scope `*mut Thread` and raw
+    subfield accessors to non-owning teardown boundaries, split-locked
+    sub-structs without every covering lock, and `arm64` hot-path alignment.
 *   **No safe API loopholes**: Every `pub fn` or `extern "C" fn` whose safety
     relies on unchecked caller, boot-phase, interrupt, or CPU-state
     preconditions must be `unsafe` with a `# Safety` doc comment. Enforce
