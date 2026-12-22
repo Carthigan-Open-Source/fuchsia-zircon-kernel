@@ -108,7 +108,7 @@ mod console_tests {
     use crate::console::{
         CMD_AVAIL_ALWAYS, CMD_AVAIL_NORMAL, CMD_AVAIL_PANIC, CMD_FLAG_PANIC, Cmd, CmdArgs, ECHO,
         EXIT_CONSOLE, boot_test_success, console_run_script_locked, match_command, parse_bool,
-        parse_c_style_int, static_command, tokenize_command,
+        parse_int_arg, static_command, tokenize_command,
     };
     use crate::kernel::deferred_deleter::tests::channel_owning_event_handle;
     use crate::object::{ChannelDispatcher, EventDispatcher, KernelHandle};
@@ -610,51 +610,61 @@ mod console_tests {
         expect_false!(contains_command_help(output, b"mock_success", b"mock_success help"));
     }
 
-    /// Test parse_c_style_int for decimal, hex, and octal integer formats
+    /// Test parse_int_arg for decimal, hex, octal, and binary integer formats
     #[test]
-    fn parse_c_style_int_test() {
+    fn parse_int_arg_test() {
         // Decimal numbers
-        expect_true!(parse_c_style_int("0") == Ok((0, 0)));
-        expect_true!(parse_c_style_int("42") == Ok((42, 42)));
-        expect_true!(parse_c_style_int("+42") == Ok((42, 42)));
-        expect_true!(parse_c_style_int("-42") == Ok((0, -42)));
+        expect_true!(parse_int_arg("0") == Ok((0, 0)));
+        expect_true!(parse_int_arg("42") == Ok((42, 42)));
+        expect_true!(parse_int_arg("+42") == Ok((42, 42)));
+        expect_true!(parse_int_arg("-42") == Ok((0, -42)));
 
         // Hexadecimal numbers
-        expect_true!(parse_c_style_int("0x10") == Ok((16, 16)));
-        expect_true!(parse_c_style_int("0X10") == Ok((16, 16)));
-        expect_true!(parse_c_style_int("0x2a") == Ok((42, 42)));
-        expect_true!(parse_c_style_int("-0x10") == Ok((0, -16)));
+        expect_true!(parse_int_arg("0x10") == Ok((16, 16)));
+        expect_true!(parse_int_arg("0x2a") == Ok((42, 42)));
+        expect_true!(parse_int_arg("-0x10") == Ok((0, -16)));
 
         // Octal numbers
-        expect_true!(parse_c_style_int("077") == Ok((63, 63)));
-        expect_true!(parse_c_style_int("-077") == Ok((0, -63)));
+        expect_true!(parse_int_arg("0o77") == Ok((0o77, 0o77)));
+        expect_true!(parse_int_arg("-0o77") == Ok((0, -0o77)));
+
+        // Binary numbers
+        expect_true!(parse_int_arg("0b101") == Ok((0b101, 0b101)));
+        expect_true!(parse_int_arg("-0b101") == Ok((0, -0b101)));
+
+        // A leading zero does not make for octal
+        expect_true!(parse_int_arg("077") == Ok((77, 77)));
+        expect_true!(parse_int_arg("-077") == Ok((0, -77)));
 
         // Whitespace trimmed
-        expect_true!(parse_c_style_int("  100  ") == Ok((100, 100)));
+        expect_true!(parse_int_arg("  100  ") == Ok((100, 100)));
+        expect_true!(parse_int_arg("  -42  ") == Ok((0, -42)));
+
+        // Negative zero
+        expect_true!(parse_int_arg("-0") == Ok((0, 0)));
 
         // Minimum and maximum 64-bit signed integers
-        expect_true!(parse_c_style_int("-9223372036854775808") == Ok((0, i64::MIN)));
-        expect_true!(parse_c_style_int("9223372036854775807") == Ok((i64::MAX as u64, i64::MAX)));
+        expect_true!(parse_int_arg("-9223372036854775808") == Ok((0, i64::MIN)));
+        expect_true!(parse_int_arg("9223372036854775807") == Ok((i64::MAX as u64, i64::MAX)));
 
         // Upper-half 64-bit kernel pointers and u64::MAX
-        expect_true!(
-            parse_c_style_int("0xffffffff80100000") == Ok((0xffffffff80100000, -2146435072))
-        );
-        expect_true!(parse_c_style_int("0xffffffffffffffff") == Ok((u64::MAX, -1)));
-        expect_true!(parse_c_style_int("18446744073709551615") == Ok((u64::MAX, -1)));
+        expect_true!(parse_int_arg("0xffffffff80100000") == Ok((0xffffffff80100000, -2146435072)));
+        expect_true!(parse_int_arg("0xffffffffffffffff") == Ok((u64::MAX, -1)));
+        expect_true!(parse_int_arg("18446744073709551615") == Ok((u64::MAX, -1)));
 
         // Overflow beyond 64-bit bounds
-        expect_true!(parse_c_style_int("-9223372036854775809") == Err(Status::INVALID_ARGS));
-        expect_true!(parse_c_style_int("-0x8000000000000001") == Err(Status::INVALID_ARGS));
-        expect_true!(parse_c_style_int("18446744073709551616") == Err(Status::INVALID_ARGS));
-        expect_true!(parse_c_style_int("0x10000000000000000") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("-9223372036854775809") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("-0x8000000000000001") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("18446744073709551616") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("0x10000000000000000") == Err(Status::INVALID_ARGS));
 
         // Invalid inputs
-        expect_true!(parse_c_style_int("") == Err(Status::INVALID_ARGS));
-        expect_true!(parse_c_style_int("-") == Err(Status::INVALID_ARGS));
-        expect_true!(parse_c_style_int("+") == Err(Status::INVALID_ARGS));
-        expect_true!(parse_c_style_int("0x") == Err(Status::INVALID_ARGS));
-        expect_true!(parse_c_style_int("invalid") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("-") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("+") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("0x") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("0X10") == Err(Status::INVALID_ARGS));
+        expect_true!(parse_int_arg("invalid") == Err(Status::INVALID_ARGS));
     }
 
     /// Test parse_bool for true/false/on/off keywords and integer fallbacks
