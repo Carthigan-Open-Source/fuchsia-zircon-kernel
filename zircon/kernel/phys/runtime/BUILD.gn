@@ -58,7 +58,6 @@ library_headers("headers") {
 
   public_deps = [
     # <phys/runtime/arm64/early-boot.h> has #include <lib/arch/cache.h>.
-    # <phys/runtime/arm64/info.h> has #include <lib/arch/arm64/smccc.h>.
     # <phys/runtime/arm64/smccc.h> has #include <lib/arch/arm64/smccc.h>.
     # <phys/runtime/main.h> has #include <lib/arch/ticks.h>.
     # <phys/runtime/riscv64/info.h> has #include <lib/arch/riscv64/feature.h>.
@@ -128,10 +127,9 @@ if (toolchain_environment == "kernel.phys") {
         "arm64/setup.cc",
       ]
       deps += [
-        ":arm64-info-asm",
+        ":arm64-psci-asm",
         "//sdk/lib/zbi-format",
         "//src/lib/zbitl",
-        "//zircon/system/ulib/zircon-internal",
       ]
     } else if (zircon_cpu == "riscv64") {
       sources += [
@@ -151,10 +149,16 @@ if (toolchain_environment == "kernel.phys") {
   }
 }
 
-# Provides "arch-phys-info-asm.h" for assembly.
-hwreg_asm_header("arm64-info-asm") {
+# Provides "psci-asm.h" for assembly.
+hwreg_asm_header("arm64-psci-asm") {
   visibility = [ ":*" ]
-  output_name = "arch-phys-info-asm.h"
-  sources = [ "arm64/gen-arch-phys-info-asm.cc" ]
-  deps = [ ":headers" ]
+  output_name = "psci-asm.h"
+  sources = [
+    "arm64/gen-psci-asm.cc",
+    "arm64/psci.h",
+  ]
+  deps = [
+    "//sdk/lib/zbi-format",
+    "//zircon/kernel/lib/arch:headers",
+  ]
 }

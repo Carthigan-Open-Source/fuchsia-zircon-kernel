@@ -61,9 +61,9 @@ constexpr Arm64AlternateVbar kNoSmcccArchFeatures = Arm64AlternateVbar::kNone;
 // Policy when no SMCCC_ARCH_WORKAROUND_* function is available.
 constexpr Arm64AlternateVbar kNoSmcccFunction = Arm64AlternateVbar::kNone;
 
-bool SmcccAvailable(arch::ArmSmcccFunction function) {
-  int32_t value = static_cast<int32_t>(
-      ArmSmcccCall(arch::ArmSmcccFunction::kSmcccArchFeatures, static_cast<uint32_t>(function)));
+bool SmcccAvailable(arch::ArmSmcccConduit conduit, arch::ArmSmcccFunction function) {
+  int32_t value = static_cast<int32_t>(ArmSmcccCall(
+      conduit, arch::ArmSmcccFunction::kSmcccArchFeatures, static_cast<uint32_t>(function)));
   return value >= 0;
 }
 
@@ -80,9 +80,12 @@ Arm64AlternateVbar AutoAlternateVbar() {
     return kNoPsciFeatures;
   }
 
+  const arch::ArmSmcccConduit conduit =
+      gArchPhysInfo.smccc_use_hvc ? arch::ArmSmcccConduit::kHvc : arch::ArmSmcccConduit::kSmc;
+
   // PSCI_FEATURES is available.  Use it to check for SMCCC_VERSION.
   if (arch::ArmSmcccGetReturnCode(
-          ArmSmcccCall(arch::ArmSmcccFunction::kPsciPsciFeatures,
+          ArmSmcccCall(conduit, arch::ArmSmcccFunction::kPsciPsciFeatures,
                        static_cast<uint32_t>(arch::ArmSmcccFunction::kSmcccVersion))) !=
       arch::kArmSmcccSuccess) {
     printf(
@@ -94,7 +97,7 @@ Arm64AlternateVbar AutoAlternateVbar() {
 
   // SMCCC_VERSION is available.  Use it to check for SMCCC_ARCH_FEATURES.
   arch::ArmSmcccVersion version =
-      arch::ArmSmcccVersionResult(ArmSmcccCall(arch::ArmSmcccFunction::kSmcccVersion));
+      arch::ArmSmcccVersionResult(ArmSmcccCall(conduit, arch::ArmSmcccFunction::kSmcccVersion));
   if (version < arch::ArmSmcccVersion{1, 1}) {
     printf("%s: SMCCC %" PRIu16 ".%" PRIu16
            " < 1.1 does not support SMCCC_ARCH_FEATURES,"
@@ -104,14 +107,14 @@ Arm64AlternateVbar AutoAlternateVbar() {
   }
 
   // SMCCC_ARCH_FEATURES is available.  Use it to check for workarounds.
-  if (SmcccAvailable(arch::ArmSmcccFunction::kSmcccArchWorkaround3)) {
+  if (SmcccAvailable(conduit, arch::ArmSmcccFunction::kSmcccArchWorkaround3)) {
     printf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports SMCCC_ARCH_WORKAROUND_3 (%#" PRIx32
            ") available\n",
            ProgramName(), version.major, version.minor,
            static_cast<uint32_t>(arch::ArmSmcccFunction::kSmcccArchWorkaround3));
     return Arm64AlternateVbar::kArchWorkaround3;
   }
-  if (SmcccAvailable(arch::ArmSmcccFunction::kSmcccArchWorkaround1)) {
+  if (SmcccAvailable(conduit, arch::ArmSmcccFunction::kSmcccArchWorkaround1)) {
     printf("%s: SMCCC %" PRIu16 ".%" PRIu16 " reports SMCCC_ARCH_WORKAROUND_1 (%#" PRIx32
            ") available\n",
            ProgramName(), version.major, version.minor,

@@ -11,21 +11,32 @@
 #include <lib/boot-options/arm64.h>
 #include <lib/boot-options/boot-options.h>
 #include <lib/zbi-format/driver-config.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <zircon/assert.h>
 
+#include <ktl/array.h>
 #include <phys/runtime/arm64/smccc.h>
 #include <phys/runtime/info.h>
 #include <phys/runtime/main.h>
 
+#include <ktl/enforce.h>
+
+extern "C" {
+
+// Read directly by ArmPsciReset() in psci.S.
+constinit ArmPsciResetState gArmPsciReset;
+
+}  // extern "C"
+
+namespace {
+
 constexpr uint64_t kReset2 = static_cast<uint64_t>(arch::ArmSmcccFunction::kPsciSystemReset2);
 
-void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
-  gArchPhysInfo.psci_reset_registers = {
-      static_cast<uint64_t>(arch::ArmSmcccFunction::kPsciSystemReset),
-  };
+}  // namespace
 
+void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
   if (!cfg) {
     gArchPhysInfo.smccc_disabled = true;
     printf("%s: No ZBI_KERNEL_DRIVER_ARM_PSCI item found in ZBI.  Early PSCI disabled.\n",
@@ -33,8 +44,8 @@ void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
     return;
   }
 
-  gArchPhysInfo.smccc_disabled = false;
-  gArchPhysInfo.smccc_use_hvc = cfg->use_hvc && arch::ArmCurrentEl::Read().el() < 2;
+  const bool use_hvc = cfg->use_hvc && arch::ArmCurrentEl::Read().el() < 2;
+  gArchPhysInfo.smccc_use_hvc = use_hvc;
 
   const uint64_t* reset_args = nullptr;
   switch (BootOptions::Get().arm64_phys_psci_reset) {
@@ -59,24 +70,40 @@ void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
                static_cast<uint32_t>(BootOptions::Get().arm64_phys_psci_reset));
   }
 
-  gArchPhysInfo.psci_reset_registers[1] = reset_args[0];
-  gArchPhysInfo.psci_reset_registers[2] = reset_args[1];
-  gArchPhysInfo.psci_reset_registers[3] = reset_args[2];
+  const arch::ArmSmcccConduit conduit =
+      use_hvc ? arch::ArmSmcccConduit::kHvc : arch::ArmSmcccConduit::kSmc;
 
-  arch::ArmSmcccVersion version =
-      arch::ArmSmcccVersionResult(ArmSmcccCall(arch::ArmSmcccFunction::kPsciPsciVersion), {0, 0});
-  gArchPhysInfo.have_psci_features = version.major >= 1;
+  ktl::array<uint64_t, arch::kArmPsciRegisters> reset_regs = {
+      static_cast<uint64_t>(arch::ArmSmcccFunction::kPsciSystemReset),
+      reset_args[0],
+      reset_args[1],
+      reset_args[2],
+  };
 
-  const bool have_reset2 = gArchPhysInfo.have_psci_features &&
-                           ArmSmcccCall(arch::ArmSmcccFunction::kPsciPsciFeatures, kReset2) == 0;
-
+  // Probe firmware before publishing gArmPsciReset so a fault during probing
+  // leaves panic reset disabled.
+  const arch::ArmSmcccVersion version = arch::ArmSmcccVersionResult(
+      ArmSmcccCall(conduit, arch::ArmSmcccFunction::kPsciPsciVersion), {0, 0});
+  const bool have_psci_features = version.major >= 1;
+  const bool have_reset2 =
+      have_psci_features &&
+      ArmSmcccCall(conduit, arch::ArmSmcccFunction::kPsciPsciFeatures, kReset2) == 0;
   if (have_reset2) {
-    gArchPhysInfo.psci_reset_registers.front() = kReset2;
+    reset_regs.front() = kReset2;
   }
 
-  const char* insn = gArchPhysInfo.smccc_use_hvc ? "HVC" : "SMC";
+  gArchPhysInfo.have_psci_features = have_psci_features;
+  gArchPhysInfo.smccc_disabled = false;
+
+  ZX_ASSERT(gArmPsciReset.mode == ArmPsciResetMode::kDisabled);
+  for (size_t i = 0; i < reset_regs.size(); ++i) {
+    gArmPsciReset.regs[i] = reset_regs[i];
+  }
+  gArmPsciReset.mode =
+      conduit == arch::ArmSmcccConduit::kHvc ? ArmPsciResetMode::kHvc : ArmPsciResetMode::kSmc;
+
+  const char* insn = use_hvc ? "HVC" : "SMC";
   const char* cmd = have_reset2 ? "RESET2" : "RESET";
   printf("%s: Early PSCI via %s insn and %s with arguments: {%#zx, %#zx, %#zx}\n", ProgramName(),
-         insn, cmd, gArchPhysInfo.psci_reset_registers[1], gArchPhysInfo.psci_reset_registers[2],
-         gArchPhysInfo.psci_reset_registers[3]);
+         insn, cmd, reset_regs[1], reset_regs[2], reset_regs[3]);
 }

@@ -7,17 +7,9 @@
 #ifndef ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_ARM64_INFO_H_
 #define ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_ARM64_INFO_H_
 
-#include <lib/arch/arm64/smccc.h>
-#include <stdint.h>
-
-// Note this uses std instead of ktl because it has to be used by the
-// generator program.
-#include <array>
-
 // This is data that physboot et al might need from phys early start-up.
 // It's initialized in physboot and then referred to by reference elsewhere.
 struct ArchPhysInfo {
-  std::array<uint64_t, arch::kArmPsciRegisters> psci_reset_registers = {};
   bool smccc_use_hvc = false;
   bool smccc_disabled = true;
   bool have_psci_features = false;
