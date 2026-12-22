@@ -2906,7 +2906,8 @@ mod pmm_node_rust {
     use crate::vm::physical_page_borrowing_config::ScopedLoaningEnabled;
     use crate::vm::physmap::paddr_to_physmap;
     use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-    use pin_init::{stack_pin_init, stack_try_pin_init};
+    use kalloc::prelude::*;
+    use pin_init::stack_pin_init;
     use unittest::{
         assert_gt, assert_ok, assert_true, expect_eq, expect_false, expect_ne, expect_ok,
         expect_true, unwrap_ok, unwrap_some,
@@ -2939,43 +2940,44 @@ mod pmm_node_rust {
         pub const DEFAULT_MEM_EVENT_ALLOC: usize =
             Self::NUM_PAGES - Self::DEFAULT_MEM_EVENT_LOWER_BOUND as usize + 1;
 
-        pub fn init() -> impl PinInit<Self, Status> {
-            pin_init!(&_this in Self {
+        /// Heap-allocates, initializes, and sets up a `ManagedPmmNode`.
+        ///
+        /// `PmmNode` is ~2 KiB, so test fixtures live on the heap to avoid tripping the stack
+        /// usage canary on 8 KiB kernel stacks.
+        // Kept out of line so initialization and setup locals stay disjoint from caller test
+        // frames (such as page-address arrays) and are not duplicated across every test.
+        #[inline(never)]
+        pub fn create() -> Result<Pin<kalloc::Box<Self>>, Status> {
+            let managed = kalloc::Box::try_pin_init(pin_init!(Self {
                 node <- PmmNode::init(),
                 event <- Event::init_unsignaled(),
                 vmo: crate::vm::vm_object_paged::VmObjectPaged::create(0, 0, 0)?,
                 scanner_disable: core::cell::RefCell::new(None),
-            }? Status)
-        }
-
-        pub fn setup(self: Pin<&mut Self>) -> Result<(), Status> {
-            pin_init::stack_pin_init!(let list = VmPageDoublyLinkedList::new());
-            crate::vm::pmm::alloc_pages(Self::NUM_PAGES, 0, list.as_mut())?;
-            // TODO: Prevent this page state from allowing AllocContiguous() to potentially find
-            // run of FREE pages involving some of these pages.
-            // SAFETY: Setting page state for freshly allocated test pages.
-            unsafe {
-                VmPage::set_states(list.iter(), VmPageState::FREE);
-            }
-            // SAFETY: Destructuring pinned ManagedPmmNode during setup.
-            let this = unsafe { self.get_unchecked_mut() };
-            // SAFETY: Pages were allocated and transitioned to FREE state above.
-            unsafe { this.node.add_free_pages(list.as_mut()) };
+                _: {
+                    stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+                    crate::vm::pmm::alloc_pages(Self::NUM_PAGES, 0, list.as_mut())?;
+                    // TODO: Prevent this page state from allowing AllocContiguous() to potentially
+                    // find run of FREE pages involving some of these pages.
+                    // SAFETY: Setting page state for freshly allocated test pages.
+                    unsafe {
+                        VmPage::set_states(list.iter(), VmPageState::FREE);
+                    }
+                    // SAFETY: Pages were allocated and transitioned to FREE state above.
+                    unsafe { node.add_free_pages(list.as_mut()) };
+                },
+            }? Status))?;
 
             // SAFETY: `page::SIZE` is a valid fill size, and this test-local node is not reachable
             // from the kernel console's `pmm checker` command.
             assert!(unsafe {
-                this.node.enable_free_page_filling(
+                managed.node().enable_free_page_filling(
                     page::SIZE,
                     crate::vm::pmm_checker::CheckFailAction::Panic,
                 )
             });
-            this.node.fill_free_pages_and_arm();
-
-            let result = this.reset_default_mem_event();
-            assert!(result);
-
-            Ok(())
+            managed.node().fill_free_pages_and_arm();
+            assert!(managed.reset_default_mem_event());
+            Ok(managed)
         }
 
         pub fn is_event_signaled(&self) -> bool {
@@ -3068,10 +3070,8 @@ mod pmm_node_rust {
     #[pin_init::pinned_drop]
     impl PinnedDrop for ManagedPmmNode {
         fn drop(self: core::pin::Pin<&mut Self>) {
-            // SAFETY: Destructuring pinned ManagedPmmNode during drop.
-            let this = unsafe { self.get_unchecked_mut() };
-            pin_init::stack_pin_init!(let list = VmPageDoublyLinkedList::new());
-            let status = this.node.alloc_pages(Self::NUM_PAGES, 0, list.as_mut());
+            stack_pin_init!(let list = VmPageDoublyLinkedList::new());
+            let status = self.node.alloc_pages(Self::NUM_PAGES, 0, list.as_mut());
             assert_eq!(status, Ok(()));
             // SAFETY: Resetting page state to ALLOC so they can be freed to pmm.
             unsafe {
@@ -3085,7 +3085,7 @@ mod pmm_node_rust {
     /// Tests simple creation and destruction.
     #[test]
     fn smoke() {
-        stack_pin_init!(let _pmm = PmmNode::init());
+        let _pmm = unwrap_ok!(kalloc::Box::try_pin_init(PmmNode::init()));
     }
 
     /// Rejects arenas whose page count would overflow packed indices.
@@ -3093,16 +3093,16 @@ mod pmm_node_rust {
     fn init_arena_rejects_overflowing_page_count() {
         // An arena with 2^25 pages (`MAX_PAGES_PER_ARENA + 1`) would assign 1-based page index
         // 2^25 to its top page, overflowing the packed u32 index in `page_to_index` to 0.
-        stack_pin_init!(let node = PmmNode::init());
+        let node = unwrap_ok!(kalloc::Box::try_pin_init(PmmNode::init()));
         let too_many_pages_bytes = ((PmmNode::MAX_PAGES_PER_ARENA + 1) * page::SIZE) as u64;
         let selected = arena::Selection::new(
             arena::Range::new(0, too_many_pages_bytes),
             arena::Range::new(0, page::SIZE as u64),
             0,
         );
-        // SAFETY: `node` is local to this stack frame with no concurrent readers or writers, and
-        // `selected` exceeds `MAX_PAGES_PER_ARENA` so `init_arena` returns before dereferencing
-        // physical addresses.
+        // SAFETY: `node` is owned locally with no concurrent readers or writers, and `selected`
+        // exceeds `MAX_PAGES_PER_ARENA` so `init_arena` returns before dereferencing physical
+        // addresses.
         let status = unsafe { node.init_arena(selected) };
         expect_true!(status == Err(Status::NOT_SUPPORTED));
         expect_eq!(node.num_arenas(), 0);
@@ -3111,9 +3111,7 @@ mod pmm_node_rust {
     /// Allocates more than one page and frees them.
     #[test]
     fn node_multi_alloc() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
         let alloc_count = ManagedPmmNode::NUM_PAGES / 2;
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
 
@@ -3141,9 +3139,7 @@ mod pmm_node_rust {
     /// Allocates one page from the bulk allocation api.
     #[test]
     fn node_singleton_list() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
 
         let status = node.node().alloc_pages(1, 0, list.as_mut());
@@ -3159,9 +3155,7 @@ mod pmm_node_rust {
     /// Loans pages, borrows, cancels, reclaims, and ends the loan.
     #[test]
     fn node_loan_borrow_cancel_reclaim_end() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         let _cleanup = ScopedLoaningEnabled::new(true);
 
@@ -3328,9 +3322,7 @@ mod pmm_node_rust {
     /// Allocates too many pages and makes sure it fails nicely.
     #[test]
     fn node_oversized_alloc() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
 
         let status = node.node().alloc_pages(ManagedPmmNode::NUM_PAGES + 1, 0, list.as_mut());
@@ -3341,9 +3333,7 @@ mod pmm_node_rust {
     /// Check that free memory events work correctly.
     #[test]
     fn node_free_mem_event() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         let free_count = node.node().count_free_pages();
         assert_gt!(free_count, 0);
@@ -3422,9 +3412,7 @@ mod pmm_node_rust {
     /// Checks sync allocation failure when the node crosses a threshold.
     #[test]
     fn node_low_mem_alloc_failure() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
 
         // Put the node in an oom state and make sure allocation fails.
@@ -3513,9 +3501,7 @@ mod pmm_node_rust {
     /// Test reporting allocation failures and latching the first failure.
     #[test]
     fn node_alloc_failure_reporting() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Initially, no allocation failure should be recorded.
         expect_false!(node.node().has_alloc_failed_no_mem());
@@ -3547,9 +3533,7 @@ mod pmm_node_rust {
     /// Test that deliberately putting into a no alloc state (and back out) works.
     #[test]
     fn node_explicit_should_wait() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Place the node directly into a state that forbids allocations.
         expect_true!(node.set_free_memory_signal(0, ManagedPmmNode::NUM_PAGES as u64, u64::MAX));
@@ -3631,9 +3615,7 @@ mod pmm_node_rust {
     /// Verifies that WaitForSinglePageAllocation does not block after StopReturningShouldWait.
     #[test]
     fn node_stop_returning_should_wait() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Allocate all pages to ensure AllocPage fails with NO_MEMORY later.
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
@@ -3694,9 +3676,7 @@ mod pmm_node_rust {
     /// Verifies that all threads blocked on WaitForSinglePageAllocation are woken up.
     #[test]
     fn node_stop_returning_should_wait_concurrent() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Allocate all pages to ensure AllocPage fails with NO_MEMORY later.
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
@@ -3791,9 +3771,7 @@ mod pmm_node_rust {
     /// Verifies that suspendable WaitForSinglePageAllocation is interrupted by suspension.
     #[test]
     fn node_suspendable_wait() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Allocate all pages to ensure AllocPage fails with NO_MEMORY later.
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
@@ -3845,9 +3823,7 @@ mod pmm_node_rust {
     /// Verifies that non-suspendable WaitForSinglePageAllocation ignores suspend signals.
     #[test]
     fn node_non_suspendable_wait() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Allocate all pages to ensure AllocPage fails with NO_MEMORY later.
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
@@ -3900,9 +3876,7 @@ mod pmm_node_rust {
     /// Verifies that WaitForSinglePageAllocation is interrupted when the thread is killed.
     #[test]
     fn node_killed_wait() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Allocate all pages to ensure AllocPage fails with NO_MEMORY later.
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
@@ -3955,9 +3929,7 @@ mod pmm_node_rust {
     /// Verifies that non-suspendable WaitForSinglePageAllocation is interrupted when killed.
     #[test]
     fn node_suspend_then_killed_wait() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         // Allocate all pages to ensure AllocPage fails with NO_MEMORY later.
         stack_pin_init!(let list = VmPageDoublyLinkedList::new());
@@ -4017,9 +3989,7 @@ mod pmm_node_rust {
     /// Verifies that AllocPages appends to an existing list without re-running the checker.
     #[test]
     fn alloc_append() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         stack_pin_init!(let alloc_list = VmPageDoublyLinkedList::new());
 
@@ -4055,9 +4025,7 @@ mod pmm_node_rust {
             };
             use unittest::assert_ne;
 
-            stack_try_pin_init!(let node = ManagedPmmNode::init());
-            let mut node = unwrap_ok!(node);
-            assert_ok!(node.as_mut().setup());
+            let node = unwrap_ok!(ManagedPmmNode::create());
 
             let page =
                 unwrap_ok!(node.node().alloc_page(ALLOC_FLAG_ANY), "pmm_alloc_page one page");
@@ -4115,9 +4083,7 @@ mod pmm_node_rust {
     /// Verifies `with_loaned_page` waiting and non-waiting behavior.
     #[test]
     fn node_with_loaned_page() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         let _cleanup = ScopedLoaningEnabled::new(true);
 
@@ -4222,9 +4188,7 @@ mod pmm_node_rust {
     /// Verifies calling `begin_free_loaned_page` multiple times with an active waiter on `flph`.
     #[test]
     fn node_with_loaned_page_multiple_begin() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         let _cleanup = ScopedLoaningEnabled::new(true);
 
@@ -4350,9 +4314,7 @@ mod pmm_node_rust {
     /// Verifies `begin_free_loaned_array` moves loaned pages into `flph` until it is finished.
     #[test]
     fn node_begin_free_loaned_array() {
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         let _cleanup = ScopedLoaningEnabled::new(true);
 
@@ -4495,9 +4457,7 @@ mod pmm_node_rust {
         const POLL_SLEEP_MS: i64 = 1;
         const BLOCK_CHECK_SLEEP_MS: i64 = 50;
 
-        stack_try_pin_init!(let node = ManagedPmmNode::init());
-        let mut node = unwrap_ok!(node);
-        assert_ok!(node.as_mut().setup());
+        let node = unwrap_ok!(ManagedPmmNode::create());
 
         expect_true!(node.set_free_memory_signal(0, ManagedPmmNode::NUM_PAGES as u64, u64::MAX));
 
