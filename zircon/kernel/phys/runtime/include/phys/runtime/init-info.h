@@ -23,11 +23,4 @@
 #error "unsupported machine"
 #endif
 
-static_assert(ktl::is_default_constructible_v<ArchInitInfo>);
-static_assert(ktl::is_trivially_destructible_v<ArchInitInfo>);
-
-// The global ArchInitInfo instance, statically initialized with defaults and
-// populated during early start-up as needed.
-extern ArchInitInfo gArchInitInfo;
-
 #endif  // ZIRCON_KERNEL_PHYS_RUNTIME_INCLUDE_PHYS_RUNTIME_INIT_INFO_H_

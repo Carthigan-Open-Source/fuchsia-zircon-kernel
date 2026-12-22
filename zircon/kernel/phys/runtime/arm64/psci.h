@@ -24,7 +24,9 @@ struct ArmPsciResetState {
   ArmPsciResetMode mode = ArmPsciResetMode::kDisabled;
 };
 
-void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg);
+struct ArchInitInfo;
+
+ArchInitInfo ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg);
 
 // Defined in assembly (psci.S).  Reads only gArmPsciReset and does not touch
 // the stack.  Traps with `brk #0` if reset has not been published yet.

@@ -101,7 +101,7 @@ void CppArchInitCpu() {
   ArmSetVbar(phys_exception);
 }
 
-void ArchInitFromZbi(EarlyBootZbi zbi) { ArmPsciSetup(FindPsciConfig(zbi)); }
+ArchInitInfo ArchInitFromZbi(EarlyBootZbi zbi) { return ArmPsciSetup(FindPsciConfig(zbi)); }
 
 uint64_t PhysExceptionResume(PhysExceptionState& state, uint64_t pc, uint64_t sp, uint64_t psr) {
   // Update the fields in the trap frame just for consistency.  The PC and SPSR

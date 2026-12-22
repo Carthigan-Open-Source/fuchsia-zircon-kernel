@@ -30,7 +30,7 @@ void CppArchInitCpu() {
       .Write();
 }
 
-void ArchInitFromZbi(EarlyBootZbi zbi) {
+ArchInitInfo ArchInitFromZbi(EarlyBootZbi zbi) {
   zbitl::CpuTopologyTable topology;
   ktl::span<const char> strtab;
   for (auto it = zbi.begin(); it != zbi.end(); ++it) {
@@ -65,7 +65,7 @@ void ArchInitFromZbi(EarlyBootZbi zbi) {
   if (strtab.empty()) {
     printf("%s: no RISCV64_ISA_STRTAB ZBI item present. Unable to determine supported features.\n",
            ProgramName());
-    return;
+    return {};
   }
 
   ktl::optional<arch::RiscvFeatures> features;
@@ -90,7 +90,5 @@ void ArchInitFromZbi(EarlyBootZbi zbi) {
       features = arch::RiscvFeatures{}.SetMany(isa_string);
     }
   }
-  if (features) {
-    gArchInitInfo.cpu_features = *features;
-  }
+  return {.cpu_features = features.value_or(arch::RiscvFeatures{})};
 }

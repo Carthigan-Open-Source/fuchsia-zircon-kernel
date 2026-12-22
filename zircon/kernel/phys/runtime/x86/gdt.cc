@@ -546,7 +546,7 @@ void CppArchInitCpu() {
   SetUpIdt();
 }
 
-void ArchInitFromZbi(EarlyBootZbi zbi) {}
+ArchInitInfo ArchInitFromZbi(EarlyBootZbi zbi) { return {}; }
 
 uint64_t PhysExceptionResume(PhysExceptionState& state, uint64_t pc, uint64_t sp, uint64_t psr) {
   state.regs.rip = pc;

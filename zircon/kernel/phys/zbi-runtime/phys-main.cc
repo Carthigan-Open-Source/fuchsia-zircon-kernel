@@ -44,8 +44,8 @@ void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   gPhysStdout.set_verbosity(boot_options.phys_verbose);
 
   // Perform any architecture-specific set-up dependent on ZBI state.
-  ArchInitFromZbi(early_zbi);
+  const ArchInitInfo init_info = ArchInitFromZbi(early_zbi);
 
   // Call the real entry point now that it can use printf!  It does not return.
-  ZbiMain(zbi_ptr, early_zbi, ticks, gArchInitInfo);
+  ZbiMain(zbi_ptr, early_zbi, ticks, init_info);
 }
