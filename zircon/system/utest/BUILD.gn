@@ -11,18 +11,12 @@ import("//build/bazel/bazel_test_suite.gni")
 
 bazel_test_suite("bazel_tests") {
   tests = [ "//zircon/system/utest/..." ]
-  exclude_tests = [
-    # Exported by :bazel_bootfs_tests instead, only in builds that install
-    # them in BootFS.
-    "//zircon/system/utest/debugger:debugger-bootfs-test",
-    "//zircon/system/utest/device-enumeration:device-enumeration-bootfs-test",
-    "//zircon/system/utest/namespace:namespace-bootfs-test",
-    "//zircon/system/utest/paver:paver-bootfs-test",
-    "//zircon/system/utest/psutils:ps-bootfs-test",
-    "//zircon/system/utest/race-tests:race-tests-bootfs-test",
-    "//zircon/system/utest/task-utils:task-utils-bootfs-test",
-    "//zircon/system/utest/trace:trace-bootfs-test",
-    "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",
+
+  # Exclude bootfs tests, which are exported by :bazel_bootfs_tests instead,
+  # only in builds that install them in BootFS.
+  test_kinds = [
+    "device",
+    "host",
   ]
 }
 
@@ -32,16 +26,11 @@ bazel_test_suite("bazel_tests") {
 # `:bazel_tests` excludes them for that reason.
 bazel_test_suite("bazel_bootfs_tests") {
   visibility = [ "//src/bringup/tests:*" ]
-  tests = [
-    "//zircon/system/utest/debugger:debugger-bootfs-test",
-    "//zircon/system/utest/device-enumeration:device-enumeration-bootfs-test",
-    "//zircon/system/utest/namespace:namespace-bootfs-test",
-    "//zircon/system/utest/paver:paver-bootfs-test",
-    "//zircon/system/utest/psutils:ps-bootfs-test",
-    "//zircon/system/utest/race-tests:race-tests-bootfs-test",
-    "//zircon/system/utest/task-utils:task-utils-bootfs-test",
-    "//zircon/system/utest/utc-procargs:utc-procargs-bootfs-test",
-  ]
+  tests = [ "//zircon/system/utest/..." ]
+  test_kinds = [ "bootfs" ]
+
+  # GN still installs and registers trace; avoid scheduling it twice.
+  exclude_tests = [ "//zircon/system/utest/trace:trace-bootfs-test" ]
 }
 
 group("tests") {
