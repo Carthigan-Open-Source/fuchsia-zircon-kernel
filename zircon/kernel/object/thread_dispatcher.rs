@@ -1025,7 +1025,8 @@ impl ThreadDispatcher {
             Lifecycle::Initial | Lifecycle::Initialized => {
                 // thread was never started, leave in this state
             }
-            Lifecycle::Running | Lifecycle::Suspended => {
+            // Dying threads can still be blocked on a ZX_EXCP_THREAD_EXITING exception.
+            Lifecycle::Running | Lifecycle::Suspended | Lifecycle::Dying => {
                 // deliver a kernel kill signal to the thread
                 // SAFETY: `guard` holds `self`'s state lock and `core_thread` is live while the
                 // lifecycle is not yet `Dead`.
@@ -1037,8 +1038,8 @@ impl ThreadDispatcher {
                     self.set_state_locked(guard.as_mut().token_mut(), Lifecycle::Dying);
                 }
             }
-            Lifecycle::Dying | Lifecycle::Dead => {
-                // already going down
+            Lifecycle::Dead => {
+                // already dead
             }
         }
     }
