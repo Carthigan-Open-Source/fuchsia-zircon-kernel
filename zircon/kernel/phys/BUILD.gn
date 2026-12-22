@@ -66,6 +66,7 @@ if (current_toolchain == default_toolchain) {
     compiler_configs = [
       "//zircon/kernel/switch:standalone",
       "//zircon/kernel/arch/$zircon_cpu:abi",
+      "//zircon/kernel/lib/page:max-page-size",
     ]
 
     configs = [

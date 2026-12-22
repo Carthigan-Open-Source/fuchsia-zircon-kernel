@@ -4,36 +4,70 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
+import("//build/config/compiler_config.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/rust/rustc_library.gni")
 
+# Supported paging configurations per CPU, with each configuration's page size
+# in bytes and the default configuration name for that CPU.
+#
 # TODO(travisg, joshuaseaton): Let's enumerate all of the other 4KiB paging
 # configurations that the kernel is currently happy with.
+#
+# TODO(https://crbug.com/gn/455653681): Spell page sizes in hex when possible.
 # LINT.IfChange
 supported_paging_configurations_by_cpu = {
-  x64 = [ "4level" ]
-  arm64 = [ "4k-48bit" ]
-  riscv64 = [ "sv39" ]
+  x64 = {
+    default = "4level"
+    configurations = [
+      {
+        name = "4level"
+        page_size = 4096
+      },
+    ]
+  }
+  arm64 = {
+    default = "4k-48bit"
+    configurations = [
+      {
+        name = "4k-48bit"
+        page_size = 4096
+      },
+    ]
+  }
+  riscv64 = {
+    default = "sv39"
+    configurations = [
+      {
+        name = "sv39"
+        page_size = 4096
+      },
+    ]
+  }
 }
 
 # LINT.ThenChange(//zircon/kernel/lib/page/src/lib.rs)
 
-# A specific choice of paging configuration, necessarily one of
-# `supported_paging_configurations`.
-if (current_cpu == "x64") {
-  paging_configuration = "4level"
-} else if (current_cpu == "arm64") {
-  paging_configuration = "4k-48bit"
-} else if (current_cpu == "riscv64") {
-  paging_configuration = "sv39"
-} else {
-  assert(false, "Unsupported CPU: \"$current_cpu\"")
+assert(defined(supported_paging_configurations_by_cpu[current_cpu]),
+       "Unsupported CPU: \"$current_cpu\"")
+cpu_paging = supported_paging_configurations_by_cpu[current_cpu]
+paging_configuration = cpu_paging.default
+foreach(configuration, cpu_paging.configurations) {
+  if (configuration.name == paging_configuration) {
+    kernel_page_size = configuration.page_size
+  }
 }
-supported_paging_configurations =
-    supported_paging_configurations_by_cpu[current_cpu]
-assert(supported_paging_configurations + [ paging_configuration ] -
-           [ paging_configuration ] != supported_paging_configurations,
+assert(defined(kernel_page_size),
        "Unsupported paging configuration: \"$paging_configuration\"")
+
+# Explicitly sets the ELF maximum page size to match the kernel's configured
+# page size. Consumers must order this after `//build/config/zircon:compiler`
+# so it overrides both toolchain defaults and
+# `//build/config/fuchsia:max-page-size`.
+compiler_config("max-page-size") {
+  visibility = [ "//zircon/kernel/*" ]
+  linker_flags = [ "-zmax-page-size=$kernel_page_size" ]
+}
 
 config("configuration") {
   visibility = [

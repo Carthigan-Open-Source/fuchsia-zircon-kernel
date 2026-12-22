@@ -4,6 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
+import("//build/config/compiler_config.gni")
 import("//build/toolchain/ifs_extract.gni")
 import("//build/toolchain/stack_usage_check/verify_stack_sizes.gni")
 import("//build/toolchain/toolchain_environment.gni")
@@ -42,14 +43,6 @@ if (toolchain_environment == "user.basic") {
   loadable_module("libzircon") {
     visibility = [ ":*" ]
 
-    ldflags = [
-      "-Wl,-soname=libzircon.so",
-
-      # State the stack usage contract in PT_GNU_STACK p_memsz. See
-      # vdso_max_stack_usage.gni.
-      "-Wl,-z,stack-size=$vdso_max_stack_usage",
-    ]
-
     # Check the ABI, the segments, and the stack usage of every entry point
     # against the contract whenever the vDSO is linked. A violation fails
     # the build, but as validations these hold up nothing that depends on
@@ -60,7 +53,10 @@ if (toolchain_environment == "user.basic") {
       ":verify-stack-sizes",
     ]
 
-    configs += [ "//build/config/zircon:rodso" ]
+    configs += [
+      "//build/config/zircon:rodso",
+      ":libzircon.config",
+    ]
 
     exclude_toolchain_tags = [
       # The vDSO can use only the basic machine ABI.
@@ -120,12 +116,6 @@ if (toolchain_environment == "user.basic") {
     # Note, "./" makes GN realize this is a file rather than a -l switch.
     libs = [ "./alternates.ld" ]
 
-    # Set e_entry so _zx_process_exit is easy to find without reading .dynsym.
-    ldflags += [
-      "-Wl,-e,_zx_process_exit",
-      "-Wl,-z,max-page-size=$vdso_max_page_size",
-    ]
-
     # This target goes into a kernel package that expects the "vdso" filename,
     # and never goes into userland Fuchsia packages.
     metadata = {
@@ -141,6 +131,22 @@ if (toolchain_environment == "user.basic") {
 
     # workaround for b/349448459 to remote-link successfully
     configs += [ "//build/config/rbe:remote_link_scandeps_workaround" ]
+  }
+
+  compiler_config("libzircon.config") {
+    visibility = [ ":*" ]
+    linker_flags = [
+      "-soname=libzircon.so",
+
+      # State the stack usage contract in PT_GNU_STACK p_memsz. See
+      # vdso_max_stack_usage.gni.
+      "-zstack-size=$vdso_max_stack_usage",
+
+      # Set e_entry so _zx_process_exit is easy to find without reading .dynsym.
+      "--entry=_zx_process_exit",
+
+      "-zmax-page-size=$vdso_max_page_size",
+    ]
   }
 
   source_set("data") {
