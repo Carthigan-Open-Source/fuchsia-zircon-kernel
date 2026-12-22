@@ -541,12 +541,12 @@ void SetUpIdt() {
 
 }  // namespace
 
-void CppArchSetUpCpu() {
+void CppArchInitCpu() {
   gStandardSegments.Load();
   SetUpIdt();
 }
 
-void ArchSetUpZbi(EarlyBootZbi zbi) {}
+void ArchInitFromZbi(EarlyBootZbi zbi) {}
 
 uint64_t PhysExceptionResume(PhysExceptionState& state, uint64_t pc, uint64_t sp, uint64_t psr) {
   state.regs.rip = pc;

@@ -16,7 +16,7 @@
 #include <ktl/span.h>
 #include <ktl/string_view.h>
 #include <phys/handoff/handoff.h>
-#include <phys/runtime/info.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/symbolize.h>
 
 #include "../smccc.h"
@@ -92,12 +92,12 @@ bool ArchPatchCode(code_patching::Patcher& patcher, const ArchPatchInfo& info,
       ZX_ASSERT(insns.size_bytes() == sizeof(arch::ArmSmcccConduit));
       auto& insn = *reinterpret_cast<arch::ArmSmcccConduit*>(insns.data());
       ZX_ASSERT(insn == arch::ArmSmcccConduit::kSmc);
-      if (gArchPhysInfo.smccc_use_hvc) {
+      if (gArchInitInfo.smccc_use_hvc) {
         insn = arch::ArmSmcccConduit::kHvc;
       }
       print({
           "SMCCC conduit patched to use "sv,
-          gArchPhysInfo.smccc_use_hvc ? "HVC"sv : "SMC"sv,
+          gArchInitInfo.smccc_use_hvc ? "HVC"sv : "SMC"sv,
       });
       return true;
     }

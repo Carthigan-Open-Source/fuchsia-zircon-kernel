@@ -18,7 +18,7 @@
 
 #include <ktl/array.h>
 #include <phys/runtime/arm64/smccc.h>
-#include <phys/runtime/info.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>
@@ -38,19 +38,19 @@ constexpr uint64_t kReset2 = static_cast<uint64_t>(arch::ArmSmcccFunction::kPsci
 
 void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
   if (!cfg) {
-    gArchPhysInfo.smccc_disabled = true;
+    gArchInitInfo.smccc_disabled = true;
     printf("%s: No ZBI_KERNEL_DRIVER_ARM_PSCI item found in ZBI.  Early PSCI disabled.\n",
            ProgramName());
     return;
   }
 
   const bool use_hvc = cfg->use_hvc && arch::ArmCurrentEl::Read().el() < 2;
-  gArchPhysInfo.smccc_use_hvc = use_hvc;
+  gArchInitInfo.smccc_use_hvc = use_hvc;
 
   const uint64_t* reset_args = nullptr;
   switch (BootOptions::Get().arm64_phys_psci_reset) {
     case Arm64PhysPsciReset::kDisabled:
-      gArchPhysInfo.smccc_disabled = true;
+      gArchInitInfo.smccc_disabled = true;
       printf("%s: Early PSCI disabled by boot option.\n", ProgramName());
       return;
     case Arm64PhysPsciReset::kShutdown:
@@ -92,8 +92,8 @@ void ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
     reset_regs.front() = kReset2;
   }
 
-  gArchPhysInfo.have_psci_features = have_psci_features;
-  gArchPhysInfo.smccc_disabled = false;
+  gArchInitInfo.have_psci_features = have_psci_features;
+  gArchInitInfo.smccc_disabled = false;
 
   ZX_ASSERT(gArmPsciReset.mode == ArmPsciResetMode::kDisabled);
   for (size_t i = 0; i < reset_regs.size(); ++i) {

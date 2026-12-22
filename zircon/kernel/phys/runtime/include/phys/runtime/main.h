@@ -44,12 +44,12 @@ extern "C" [[noreturn]] void CppPhysMain(void*, arch::EarlyTicks) PHYS_SINGLETHR
 // function runs.
 //
 // This has C linkage so as to be callable from Rust.
-extern "C" void CppArchSetUpCpu();
+extern "C" void CppArchInitCpu();
 
 // Performs the rest of basic architecture-specific set-up based on ZBI
 // information. In contexts where there is a ZBI, this routine should be called
 // after UART configuration and as early as possible after the ZBI is parsed.
-void ArchSetUpZbi(EarlyBootZbi zbi);
+void ArchInitFromZbi(EarlyBootZbi zbi);
 
 // Try to reboot or shut down the machine in a panic situation.
 [[noreturn]] void ArchPanicReset();

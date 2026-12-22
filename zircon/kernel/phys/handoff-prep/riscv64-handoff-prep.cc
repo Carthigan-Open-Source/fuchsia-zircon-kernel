@@ -12,7 +12,7 @@
 
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
-#include <phys/runtime/info.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>
@@ -52,7 +52,7 @@ void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info) 
   ArchPhysHandoff& arch_handoff = handoff_->arch_handoff;
 
   arch_handoff.boot_hart_id = rust_riscv_boot_hart_id();
-  arch_handoff.cpu_features = gArchPhysInfo.cpu_features;
+  arch_handoff.cpu_features = gArchInitInfo.cpu_features;
 
   __asm__ volatile(
       // We want the kernel's main to be at the root of the call stack, so

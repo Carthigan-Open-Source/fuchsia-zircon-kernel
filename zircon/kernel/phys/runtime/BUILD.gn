@@ -43,10 +43,10 @@ rustc_library("runtime-rs") {
 library_headers("headers") {
   headers = [
     "phys/runtime/$zircon_cpu/early-boot.h",
-    "phys/runtime/$zircon_cpu/info.h",
+    "phys/runtime/$zircon_cpu/init-info.h",
     "phys/runtime/early-boot.h",
     "phys/runtime/exception.h",
-    "phys/runtime/info.h",
+    "phys/runtime/init-info.h",
     "phys/runtime/main.h",
     "phys/runtime/self.h",
     "phys/runtime/stack.h",
@@ -60,9 +60,10 @@ library_headers("headers") {
     # <phys/runtime/arm64/early-boot.h> has #include <lib/arch/cache.h>.
     # <phys/runtime/arm64/smccc.h> has #include <lib/arch/arm64/smccc.h>.
     # <phys/runtime/main.h> has #include <lib/arch/ticks.h>.
-    # <phys/runtime/riscv64/info.h> has #include <lib/arch/riscv64/feature.h>.
-    # <phys/runtime/stack.h> has #include <lib/arch/backtrace.h>.
-    # <phys/runtime/symbolize.h> has #include <lib/arch/backtrace.h>.
+    # <phys/runtime/riscv64/init-info.h> has #include
+    # <lib/arch/riscv64/feature.h>. <phys/runtime/stack.h> has #include
+    # <lib/arch/backtrace.h>. <phys/runtime/symbolize.h> has #include
+    # <lib/arch/backtrace.h>.
     "//zircon/kernel/lib/arch:headers",
 
     # <phys/runtime/early-boot.h> has #include <lib/fit/result.h>.
@@ -96,7 +97,7 @@ if (toolchain_environment == "kernel.phys") {
       "$zircon_cpu/reset.cc",
       "$zircon_cpu/start.S",
       "exception.cc",
-      "info.cc",
+      "init-info.cc",
       "panic.cc",
       "self-relocation.cc",
       "self.cc",

@@ -17,7 +17,7 @@
 
 // This is defined by each machine in <phys/handoff/arch-handoff.h>.  It's
 // computed in physboot by ArchPreparePatchInfo(), directly from machine
-// state and/or from state cached in gArchPhysInfo and the like.
+// state and/or from state cached in gArchInitInfo and the like.
 // ArchPatchCode can refer to its state as needed to control patching
 // behavior.  Its state may also be distilled into ArchHandoff data that
 // will be needed later in the kernel proper to align its expectations and

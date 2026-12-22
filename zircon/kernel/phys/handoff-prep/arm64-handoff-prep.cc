@@ -25,7 +25,7 @@
 #include <phys/handoff-prep/handoff-prep.h>
 #include <phys/handoff/handoff.h>
 #include <phys/runtime/arm64/smccc.h>
-#include <phys/runtime/info.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 #include <ktl/enforce.h>
@@ -68,11 +68,11 @@ bool SmcccAvailable(arch::ArmSmcccConduit conduit, arch::ArmSmcccFunction functi
 }
 
 Arm64AlternateVbar AutoAlternateVbar() {
-  if (gArchPhysInfo.smccc_disabled) {
+  if (gArchInitInfo.smccc_disabled) {
     printf("%s: SMCCC disabled, cannot query for SMCCC_ARCH_WORKAROUND functions\n", ProgramName());
     return kNoSmccc;
   }
-  if (!gArchPhysInfo.have_psci_features) {
+  if (!gArchInitInfo.have_psci_features) {
     printf(
         "%s: SMCCC 1.1 not available,"
         " cannot query for SMCCC_ARCH_WORKAROUND functions\n",
@@ -81,7 +81,7 @@ Arm64AlternateVbar AutoAlternateVbar() {
   }
 
   const arch::ArmSmcccConduit conduit =
-      gArchPhysInfo.smccc_use_hvc ? arch::ArmSmcccConduit::kHvc : arch::ArmSmcccConduit::kSmc;
+      gArchInitInfo.smccc_use_hvc ? arch::ArmSmcccConduit::kHvc : arch::ArmSmcccConduit::kSmc;
 
   // PSCI_FEATURES is available.  Use it to check for SMCCC_VERSION.
   if (arch::ArmSmcccGetReturnCode(

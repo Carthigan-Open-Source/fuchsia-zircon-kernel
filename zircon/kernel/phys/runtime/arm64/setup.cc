@@ -96,12 +96,12 @@ const zbi_dcfg_arm_psci_driver_t* FindPsciConfig(EarlyBootZbi zbi) {
 
 }  // namespace
 
-void CppArchSetUpCpu() {
+void CppArchInitCpu() {
   // Hereafter any machine exceptions should be handled.
   ArmSetVbar(phys_exception);
 }
 
-void ArchSetUpZbi(EarlyBootZbi zbi) { ArmPsciSetup(FindPsciConfig(zbi)); }
+void ArchInitFromZbi(EarlyBootZbi zbi) { ArmPsciSetup(FindPsciConfig(zbi)); }
 
 uint64_t PhysExceptionResume(PhysExceptionState& state, uint64_t pc, uint64_t sp, uint64_t psr) {
   // Update the fields in the trap frame just for consistency.  The PC and SPSR

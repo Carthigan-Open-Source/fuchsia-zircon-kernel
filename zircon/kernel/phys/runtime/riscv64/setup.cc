@@ -17,12 +17,12 @@
 #include <ktl/optional.h>
 #include <ktl/span.h>
 #include <ktl/string_view.h>
-#include <phys/runtime/info.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 
 #include "riscv64.h"
 
-void CppArchSetUpCpu() {
+void CppArchInitCpu() {
   arch::RiscvStvec::Get()
       .FromValue(0)
       .set_base(reinterpret_cast<uintptr_t>(ArchPhysExceptionEntry))
@@ -30,7 +30,7 @@ void CppArchSetUpCpu() {
       .Write();
 }
 
-void ArchSetUpZbi(EarlyBootZbi zbi) {
+void ArchInitFromZbi(EarlyBootZbi zbi) {
   zbitl::CpuTopologyTable topology;
   ktl::span<const char> strtab;
   for (auto it = zbi.begin(); it != zbi.end(); ++it) {
@@ -91,6 +91,6 @@ void ArchSetUpZbi(EarlyBootZbi zbi) {
     }
   }
   if (features) {
-    gArchPhysInfo.cpu_features = *features;
+    gArchInitInfo.cpu_features = *features;
   }
 }

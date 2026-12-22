@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 #include <phys/boot-zbi/boot-zbi.h>
-#include <phys/runtime/riscv64/info.h>
+#include <phys/runtime/riscv64/init-info.h>
 
 void BootZbi::ZbiBoot(uintptr_t entry, void* data) const {
   // Clear the stack and frame pointers and the link register so no misleading
