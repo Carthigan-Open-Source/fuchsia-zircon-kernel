@@ -51,6 +51,10 @@ define_kcounter!(PQ_PEEK_SYNC_AGING, "pq.peek.sync_aging", Sum);
 define_kcounter!(PQ_PEEK_PROCESS_LRU, "pq.peek.process_lru", Sum);
 define_kcounter!(PQ_PEEK_SYNC_AGING_ALL_INACTIVE, "pq.peek.sync_aging.all_inactive", Sum);
 define_kcounter!(PQ_PEEK_PROCESS_LRU_ALL_INACTIVE, "pq.peek.process_lru.all_inactive", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_ADDED, "pq.failed_reclaim.added", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_REMOVED, "pq.failed_reclaim.removed", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_MOVED, "pq.failed_reclaim.moved", Sum);
+define_kcounter!(PQ_FAILED_RECLAIM_MAX, "pq.failed_reclaim.max", Max);
 
 /// Used to identify the reason that aging is triggered, mostly for debugging and informational
 /// purposes.
@@ -1261,6 +1265,7 @@ impl PageQueues {
             Pin::new_unchecked(&mut page_queues[queue.0 as usize])
                 .push_front_raw(page.as_non_null());
         }
+        debug_assert!(queue != PageQueue::FAILED_RECLAIM);
         self.page_queue_counts[queue.0 as usize].fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1282,6 +1287,10 @@ impl PageQueues {
             let old_queue = raw.get_page_queue_ref().swap(PageQueue::NONE.0, Ordering::Relaxed);
             debug_assert_ne!(old_queue, PageQueue::NONE.0);
             self.page_queue_counts[old_queue as usize].fetch_sub(1, Ordering::Relaxed);
+            if old_queue == PageQueue::FAILED_RECLAIM.0 {
+                core::hint::cold_path();
+                PQ_FAILED_RECLAIM_REMOVED.add(1);
+            }
             raw.set_object(core::ptr::null_mut());
             raw.set_page_offset(0);
             remove_page_from_list_node(raw);
@@ -1320,7 +1329,18 @@ impl PageQueues {
             self.page_queue_counts
                 .get_unchecked(old_queue as usize)
                 .fetch_sub(1, Ordering::Relaxed);
-            self.page_queue_counts[queue.0 as usize].fetch_add(1, Ordering::Relaxed);
+            let new_count =
+                self.page_queue_counts[queue.0 as usize].fetch_add(1, Ordering::Relaxed) + 1;
+            if old_queue != queue.0 {
+                if old_queue == PageQueue::FAILED_RECLAIM.0 {
+                    core::hint::cold_path();
+                    PQ_FAILED_RECLAIM_MOVED.add(1);
+                } else if queue == PageQueue::FAILED_RECLAIM {
+                    core::hint::cold_path();
+                    PQ_FAILED_RECLAIM_ADDED.add(1);
+                    PQ_FAILED_RECLAIM_MAX.max(new_count as i64);
+                }
+            }
         }
     }
 
@@ -1357,6 +1377,10 @@ impl PageQueues {
             self.page_queue_counts
                 .get_unchecked(old_queue as usize)
                 .fetch_sub(1, Ordering::Relaxed);
+            if old_queue == PageQueue::FAILED_RECLAIM.0 {
+                core::hint::cold_path();
+                PQ_FAILED_RECLAIM_MOVED.add(1);
+            }
             self.page_queue_counts[PageQueue::RECLAIM_ISOLATE.0 as usize]
                 .fetch_add(1, Ordering::Relaxed);
         }
