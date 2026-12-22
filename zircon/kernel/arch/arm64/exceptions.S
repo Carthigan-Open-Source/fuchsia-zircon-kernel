@@ -432,6 +432,8 @@
     iframe.exc.save.el0
 
     // Collect the Exception Syndrome Register that explains what this is.
+    // If this is a syscall, the syscall path reads its number and arguments
+    // from the iframe.
     mrs x9, esr_el1
     ubfx x11, x9, #ESR_EL1_EC_SHIFT, #ESR_EL1_EC_WIDTH
     cmp x11, #ESR_EC_SVC64          // Check for 64-bit syscall...
@@ -545,6 +547,9 @@ iframe.async_exception32.el0 arm64_el1_exception_serror_lower_a32, \
     smccc_workaround_function_w0
     smccc_conduit
 
+    // The registers SMCCC may have clobbered, x0..x3, are already saved in the
+    // iframe, and nothing after this needs their values in registers.
+
     // Now pick up in the corresponding main vector code just after the
     // prefix that was repeated above.
     b arm64_el1_exception_\name + \
@@ -577,6 +582,9 @@ iframe.smccc11_workaround.el0 serror_lower_a32
     .label .L.arm64_el1_exception_smccc10_workaround_\name\().workaround
     smccc_workaround_function_w0
     smccc_conduit
+
+    // The registers SMCCC may have clobbered, x0..x17, are already saved in
+    // the iframe, and nothing after this needs their values in registers.
 
     // Now pick up in the corresponding main vector code just after the
     // prefix that was repeated above.

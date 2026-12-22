@@ -106,10 +106,10 @@ FUNCTION_LABEL(x86_syscall)
     cmpl    $0, %gs:PERCPU_IN_RESTRICTED_MODE
     jne     .Lrestricted_syscall
 
-    // Zero registers holding user values that the kernel does not need, to
-    // constrain speculative execution in the syscall path with user-controlled
-    // values.  The syscall number, arguments and return address are all read
-    // from the syscall_regs_t.
+    // Zero all registers holding user values, to constrain speculative
+    // execution in the syscall path with user-controlled values.  The syscall
+    // number, arguments and return address are all read from the
+    // syscall_regs_t, whose address goes in %rdi.
     xorl    %eax, %eax
     xorl    %ebx, %ebx
     xorl    %ecx, %ecx
