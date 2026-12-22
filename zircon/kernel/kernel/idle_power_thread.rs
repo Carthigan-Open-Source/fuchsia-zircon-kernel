@@ -4471,6 +4471,16 @@ mod tests {
         if !keep_cpu_state_supported() {
             return true;
         }
+        if IS_IRIS_PLATFORM.load(Ordering::Relaxed) {
+            // TODO(https://fxbug.dev/599403890): Re-enable on Iris before turning on
+            // `kernel.power.deep-suspend-keep-cpu-state` by default, once the firmware race
+            // between `PSCI_CPU_OFF` completion and a prompt `PSCI_CPU_ON` is fixed.
+            kprintln!(
+                "skipping test on Iris due to firmware CPU_OFF/CPU_ON race \
+                 (https://fxbug.dev/599403890)"
+            );
+            return true;
+        }
 
         let online_before = mp::get_online_mask();
         let active_before = peek_active_mask();
@@ -4722,6 +4732,16 @@ mod tests {
         // the suspend: the CPUs asked so far are resumed once all of them are off, the rest are
         // never asked, and the boot CPU is returned to `Active`.
         if !keep_cpu_state_supported() {
+            return true;
+        }
+        if IS_IRIS_PLATFORM.load(Ordering::Relaxed) {
+            // TODO(https://fxbug.dev/599403890): As for
+            // `suspend_all_active_keep_cpu_state_mixed_refusal`, re-enable on Iris before turning
+            // on `kernel.power.deep-suspend-keep-cpu-state` by default.
+            kprintln!(
+                "skipping test on Iris due to firmware CPU_OFF/CPU_ON race \
+                 (https://fxbug.dev/599403890)"
+            );
             return true;
         }
 
