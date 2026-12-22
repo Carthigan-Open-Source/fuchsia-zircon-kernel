@@ -182,7 +182,7 @@ pub struct BootOptions {
     /// size.
     ///
     /// Valid values are between 1 and 100, inclusive.
-    #[option("kernel.compression.threshold", default = 70)]
+    #[option("kernel.compression.threshold", default = 80)]
     pub compression_threshold: u32,
 
     /// Determines whether HW RNG will be used as an entropy source (used for testing)
