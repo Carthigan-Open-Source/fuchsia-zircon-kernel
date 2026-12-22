@@ -2242,6 +2242,17 @@ impl Thread {
         guard.proof().get_aspace_ref_locked()
     }
 
+    /// Returns `true` if this thread has a non-null address space attached.
+    ///
+    /// Unlocked `Relaxed` snapshot: meaningful only while the caller excludes concurrent address
+    /// space switches (for example, on a uniquely owned unstarted thread).
+    #[inline]
+    fn has_aspace(&self) -> bool {
+        // `Ordering::Relaxed` suffices because only nullness is inspected without dereferencing
+        // the pointer, and callers exclude concurrent `switch_aspace` calls.
+        !self.aspace.load(Ordering::Relaxed).is_null()
+    }
+
     /// Returns the last flow id allocated by [`Self::take_next_lock_flow_id_ptr`] for `this`
     /// (`Thread::lock_flow_id`), without forming a `&Thread`.
     ///
@@ -2316,6 +2327,60 @@ impl Thread {
         unsafe { *(&raw const (*this).migrate_pending).cast::<bool>() }
     }
 
+    /// Replaces this thread's migration callback under `Thread::get_list_lock()` and `self`'s
+    /// chain lock, dropping any previously registered callback outside the locks.
+    ///
+    /// When `reject_active` is `true` and `migrate_fn.is_some()`, panics (after releasing locks)
+    /// if a migration callback is already registered or a migration is pending.
+    ///
+    /// # Safety
+    ///
+    /// - [`thread_lists_init`] must have completed.
+    /// - `self` must not have been erased via [`Self::erase_from_lists_locked`] and must stay
+    ///   linked in `THREAD_LIST` until this call returns.
+    /// - The caller must not hold `self`'s lock, `Thread::get_list_lock()`, any scheduler
+    ///   `queue_lock_`, or have an active `ChainLockTransaction` on the current CPU
+    ///   (`TA_EXCL(get_list_lock(), get_lock())`).
+    ///
+    /// If these preconditions hold and the current CPU is in blockable context on entry
+    /// (`!ints_disabled()`, `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return whenever no existing
+    /// callback is replaced (for example, on a newly created thread) or the replaced callback's
+    /// `Drop` preserves blockable context.
+    #[inline(never)]
+    unsafe fn set_migrate_fn_inner(&self, migrate_fn: Option<MigrateFn>, reject_active: bool) {
+        let mut already_active = false;
+        let old = {
+            ksync::lock!(let mut list_guard = Self::get_list_lock().lock_policy::<IrqSavePolicy>());
+            crate::kconcurrent::single_chain_lock_guard_owned!(
+                thread_guard,
+                self,
+                NO_IRQ_SAVE_OPTION,
+                clt_tag!("Thread::SetMigrateFn")
+            );
+            let proof = thread_guard.proof();
+            if reject_active
+                && migrate_fn.is_some()
+                && (proof.has_migrate_fn() || proof.migrate_pending())
+            {
+                already_active = true;
+                None
+            } else {
+                // SAFETY: `self` stays linked in `THREAD_LIST` (`thread_lists_init()` completed,
+                // not erased via `erase_from_lists_locked`), the caller holds no scheduler
+                // `queue_lock_` (all per this function's `# Safety` contract), and `list_guard` +
+                // `thread_guard` hold `Thread::get_list_lock()` and `self`'s lock.
+                unsafe { proof.set_migrate_fn_locked(migrate_fn, list_guard.as_mut().token_mut()) }
+            }
+        };
+        assert!(
+            !already_active,
+            "set_migrate_fn cannot replace an active migration callback while running; \
+             clear it with None first"
+        );
+        drop(old);
+    }
+
     /// Sets or clears the migration callback for this thread (`Thread::SetMigrateFn`).
     ///
     /// The migrate function will be invoked twice when a thread is migrated between CPUs: first
@@ -2327,27 +2392,14 @@ impl Thread {
     /// # Safety
     ///
     /// - [`thread_lists_init`] must have completed.
-    /// - `self` must not have been erased via [`Self::erase_from_lists_locked`].
+    /// - `self` must not have been erased via [`Self::erase_from_lists_locked`] and must stay
+    ///   linked in `THREAD_LIST` until this call returns.
     /// - The caller must not hold `self`'s lock, `Thread::get_list_lock()`, any scheduler
     ///   `queue_lock_`, or have an active `ChainLockTransaction` on the current CPU
     ///   (`TA_EXCL(get_list_lock(), get_lock())`).
     pub unsafe fn set_migrate_fn(&self, migrate_fn: Option<MigrateFn>) {
-        let old = {
-            ksync::lock!(let mut list_guard = Self::get_list_lock().lock_policy::<IrqSavePolicy>());
-            crate::kconcurrent::single_chain_lock_guard_owned!(
-                thread_guard,
-                self,
-                NO_IRQ_SAVE_OPTION,
-                clt_tag!("Thread::SetMigrateFn")
-            );
-            // SAFETY: Forwarded from the caller's safety preconditions.
-            unsafe {
-                thread_guard
-                    .proof()
-                    .set_migrate_fn_locked(migrate_fn, list_guard.as_mut().token_mut())
-            }
-        };
-        drop(old);
+        // SAFETY: Forwarded from the caller's `# Safety` preconditions.
+        unsafe { self.set_migrate_fn_inner(migrate_fn, false) };
     }
 
     /// Invokes the thread's migrate callback (if set) for `stage`, without forming a `&Thread`.
@@ -2502,6 +2554,22 @@ impl Thread {
     /// from. This will be called when a thread is about to be run on a CPU, after it's stopped
     /// from running on a CPU, or about to exit. Any previously registered callback is dropped
     /// after releasing the thread lock and restoring interrupts.
+    ///
+    /// Callers replacing an existing callback should be in blockable context, because the replaced
+    /// callback's destructor runs after the lock is released.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a `ChainLockTransaction` is active on the current CPU.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If the current CPU is in blockable context on entry (`!ints_disabled()`,
+    /// `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return whenever no existing
+    /// callback is replaced (for example, on a newly created thread) or the replaced callback's
+    /// `Drop` preserves blockable context.
+    #[inline(never)]
     pub fn set_context_switch_fn(&self, context_switch_fn: Option<ContextSwitchFn>) {
         self.assert_canary();
         let old = {
@@ -2928,6 +2996,12 @@ impl ThreadPtr {
     /// - The caller must not hold `self`'s lock, any scheduler queue lock, or have an active
     ///   `ChainLockTransaction` on the current CPU
     ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    ///
+    /// If these preconditions hold and the current CPU is in blockable context on entry
+    /// (`!ints_disabled()`, `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return, provided the thread
+    /// has no migration callback registered (or its migration callback preserves blockable
+    /// context).
     #[inline]
     pub unsafe fn set_cpu_affinity(self, affinity: cpu_mask_t) -> cpu_mask_t {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`; `assert_canary_ptr`
@@ -2976,6 +3050,12 @@ impl ThreadPtr {
     /// - The caller must not hold `self`'s lock, any scheduler queue lock, or have an active
     ///   `ChainLockTransaction` on the current CPU
     ///   (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    ///
+    /// If these preconditions hold and the current CPU is in blockable context on entry
+    /// (`!ints_disabled()`, `!blocking_disallowed()`, `num_spinlocks_held() == 0`, and no active
+    /// `ChainLockTransaction`), it is still in blockable context on return, provided the thread
+    /// has no migration callback registered (or its migration callback preserves blockable
+    /// context).
     #[inline]
     pub unsafe fn set_soft_cpu_affinity(self, affinity: cpu_mask_t) -> cpu_mask_t {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread`; `assert_canary_ptr`

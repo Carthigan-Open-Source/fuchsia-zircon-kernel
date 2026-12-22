@@ -736,6 +736,11 @@ pub unsafe fn create_with_profile(
 /// - `entry`, `arg`, and `alt_trampoline` are valid to execute on the new thread, and if
 ///   `alt_trampoline` is provided it upholds `Scheduler::TrampolineLockHandoff` and never returns.
 /// - The caller may block and does not have an active `ChainLockTransaction`.
+///
+/// If these preconditions hold and this function returns `Ok`, the returned `Thread` is in
+/// `ThreadStateKind::Initial`, linked in `THREAD_LIST`, with no attached `VmAspace`,
+/// `ThreadDispatcher`, migration callback, or context-switch callback, and if the current CPU
+/// was in blockable context on entry it remains in blockable context on return.
 pub unsafe fn create_etc(
     t: *mut Thread,
     name: &[u8],
