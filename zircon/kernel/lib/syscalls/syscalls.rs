@@ -437,6 +437,14 @@ pub unsafe extern "C" fn syscall_dispatch(frame: *mut SyscallFrame) {
             thread::process_pending_signals(SYSCALL_REGS_SOURCE, frame.cast());
         }
     }
+
+    // Spectre V1: If the syscall is returning certain errors, flush the L1D$.
+    // TODO(https://fxbug.dev/42108888): Can this be folded together w/ MD_CLEAR on the way out?
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: The kernel runs at CPL 0.
+    unsafe {
+        crate::arch_rs::feature::cpu_maybe_l1d_flush(ret as zx_types::zx_status_t)
+    };
 }
 
 /// The Zither-generated syscall dispatch table.

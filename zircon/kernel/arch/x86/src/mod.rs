@@ -22,7 +22,6 @@ mod exceptions_ffi;
 #[cfg(ktest)]
 mod fake_msr_access;
 pub mod feature;
-mod feature_ffi;
 pub mod handoff;
 mod handoff_ffi;
 mod hwp;

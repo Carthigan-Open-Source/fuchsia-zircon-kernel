@@ -353,7 +353,6 @@ kernel_rust_mod("arch-x86-rs") {
     "src/exceptions_ffi.rs",
     "src/fake_msr_access.rs",
     "src/feature.rs",
-    "src/feature_ffi.rs",
     "src/handoff.rs",
     "src/handoff_ffi.rs",
     "src/hwp.rs",
