@@ -47,7 +47,7 @@ use crate::kernel::thread::{
     AutoPreemptDisabler, Thread, ThreadPtr, current_preemption_state, preempt_is_enabled,
     preempts_pending, reschedule, sleep,
 };
-use crate::kernel::timer::NextTimerDeadline;
+use crate::kernel::timer::NextTimerDeadlines;
 use crate::kernel::types::{
     AtomicCpuMask, BOOT_CPU_ID, INVALID_CPU, cpu_mask_t, cpu_num_t, cpu_num_to_mask,
     highest_cpu_set, is_valid_cpu_num,
@@ -57,11 +57,11 @@ use crate::ksync_kernel::{KSpinlock, NoIrqSavePolicy, TrackedSpinlock};
 use crate::lockup_detector::{IdleLockupGuard, lockup_percpu_idle_enter};
 use crate::pdev_power::PowerCpuState;
 use crate::platform_rs::power::{
-    CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PreparedCpuIdle,
-    platform_arm_idle_wakeup_timer, platform_disarm_idle_wakeup_timer, platform_enter_cpu_idle,
-    platform_get_cpu_state, platform_init_idle_wakeup_timer, platform_is_idle_state_supported,
-    platform_prepare_cpu_idle, platform_resume_off_cpu, platform_supports_cpu_idle,
-    platform_supports_suspend_cpu, platform_supports_suspend_off_cpu,
+    CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PlatformDeferrableTimers,
+    PreparedCpuIdle, platform_arm_idle_wakeup_timer, platform_disarm_idle_wakeup_timer,
+    platform_enter_cpu_idle, platform_get_cpu_state, platform_init_idle_wakeup_timer,
+    platform_is_idle_state_supported, platform_prepare_cpu_idle, platform_resume_off_cpu,
+    platform_supports_cpu_idle, platform_supports_suspend_cpu, platform_supports_suspend_off_cpu,
     platform_supports_suspend_system, platform_suspend_cpu, platform_suspend_off_cpu,
     platform_suspend_system,
 };
@@ -233,10 +233,12 @@ impl<const N: usize, H: HardwareWakeupTimer> BroadcastState<N, H> {
 
 /// Timer broadcast multiplexer backed by a single always-on hardware oneshot wakeup timer.
 ///
-/// Every CPU (including `BOOT_CPU_ID`) registers its armed local timer comparator deadline
-/// converted to `ZX_CLOCK_BOOT` before entering a `LOCAL_TIMER_STOPS` deep idle state under a
-/// dedicated spinlock (`hw_lock`, lock ordering: `hw_lock` -> hardware driver `irq_lock`; never
-/// acquires `TimerLock`, `QueueLock`, or sends IPIs while held):
+/// Every CPU (including `BOOT_CPU_ID`) registers its waking local timer deadline
+/// (`next_waking_timer_deadline`) converted to `ZX_CLOCK_BOOT` before entering a
+/// `LOCAL_TIMER_STOPS` deep idle state under a dedicated spinlock (`hw_lock`, lock ordering:
+/// `hw_lock` -> hardware driver `irq_lock`; never acquires `TimerLock`, `QueueLock`, or sends
+/// IPIs while held). Deferrable timers are deliberately excluded from registration so deep idle
+/// suppresses them:
 ///
 /// - Registration: records the CPU's deadline and `active_mask` bit; reprograms hardware directly
 ///   only when `deadline < armed_deadline`, updating the lock-free `Relaxed` `armed_deadline_hint`
@@ -252,11 +254,13 @@ impl<const N: usize, H: HardwareWakeupTimer> BroadcastState<N, H> {
 ///   active CPUs on re-arm failure), updates `armed_deadline_hint` once with the resulting
 ///   `armed_deadline`, and returns `(wake_mask, rearmed)` for IPI delivery outside `hw_lock`.
 ///
-/// Slots are registered at each CPU's armed local comparator deadline converted to `ZX_CLOCK_BOOT`
-/// (not reduced by exit latency, avoiding an early wakeup followed by a second idle cycle; may
-/// precede the earliest queued timer when the comparator is stale). Consequently, a secondary CPU
-/// waking from a `LOCAL_TIMER_STOPS` state observes up to one boot-CPU idle exit latency, IRQ/IPI
-/// delivery, and its own idle exit latency before its local timer runs.
+/// Slots are registered at each CPU's waking local timer deadline (`next_waking_timer_deadline`,
+/// excluding deferrable timers) converted to `ZX_CLOCK_BOOT` (not reduced by exit latency,
+/// avoiding an early wakeup followed by a second idle cycle; may precede the earliest queued
+/// waking timer when the cached deadline is stale). Consequently, a secondary CPU waking from a
+/// `LOCAL_TIMER_STOPS` state observes up to one boot-CPU idle exit latency, IRQ/IPI delivery, and
+/// its own idle exit latency before its waking local timer runs (and any overdue deferrable timer
+/// fires once interrupts re-enable).
 #[ksync::guarded]
 struct IdleWakeupBroadcast<const N: usize, H> {
     /// Updated under `hw_lock` and read lock-free (`Relaxed`) as a heuristic for boot-CPU and
@@ -565,32 +569,55 @@ fn clamp_horizon_with_broadcast_hint(
     local_remaining_ns.min(hint_remaining_ns)
 }
 
-/// Computes `(selection_horizon_ns, planned_wakeup_boot)` for `cpu_num`, clamping `BOOT_CPU_ID`'s
-/// local timer horizon and published planned wakeup deadline by any already-armed broadcast
-/// deadline (loaded lazily so secondary CPUs and non-broadcast configurations avoid extra atomic
-/// loads).
+/// Computed idle horizons and published wakeup deadline for a governed idle entry.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct IdleHorizons {
+    /// Horizon for deep-idle state selection and deep-idle predictor training (excluding
+    /// deferrable timers).
+    waking_horizon_ns: zx_duration_mono_t,
+    /// Horizon for shallow architectural idle predictor training (including deferrable timers).
+    all_timers_horizon_ns: zx_duration_mono_t,
+    /// Planned boot-clock wakeup deadline published in [`IDLE_NEXT_WAKEUP_BOOT_NS`] (excluding
+    /// deferrable timers, clamped by any already-armed broadcast hint on `BOOT_CPU_ID`).
+    planned_wakeup_boot: zx_instant_boot_t,
+}
+
+/// Computes [`IdleHorizons`] for `cpu_num`, clamping `BOOT_CPU_ID`'s local horizons and published
+/// planned wakeup deadline by any already-armed broadcast deadline (loaded lazily so secondary
+/// CPUs and non-broadcast configurations avoid extra atomic loads).
 #[inline]
-fn idle_horizon_and_planned_wakeup<H>(
+fn idle_horizons_and_planned_wakeup<H>(
     cpu_num: cpu_num_t,
     timer_stop_support: TimerStopSupport,
-    local_remaining_ns: zx_duration_mono_t,
-    local_boot_deadline: zx_instant_boot_t,
-    now_boot: zx_instant_boot_t,
+    next_deadlines: NextTimerDeadlines,
     load_armed_hint: H,
-) -> (zx_duration_mono_t, zx_instant_boot_t)
+) -> IdleHorizons
 where
     H: FnOnce() -> zx_instant_boot_t,
 {
+    let waking_rem = next_deadlines.waking.remaining_ns;
+    let all_rem = next_deadlines.all.remaining_ns;
+    let waking_boot = next_deadlines.waking.boot_deadline.0;
     if cpu_num == BOOT_CPU_ID && timer_stop_support == TimerStopSupport::AlwaysOnWakeupTimer {
         let armed_hint = load_armed_hint();
         if armed_hint < ZX_TIME_INFINITE {
-            return (
-                clamp_horizon_with_broadcast_hint(local_remaining_ns, now_boot, armed_hint),
-                local_boot_deadline.min(armed_hint),
-            );
+            let now_boot = next_deadlines.all.now_boot.0;
+            return IdleHorizons {
+                waking_horizon_ns: clamp_horizon_with_broadcast_hint(
+                    waking_rem, now_boot, armed_hint,
+                ),
+                all_timers_horizon_ns: clamp_horizon_with_broadcast_hint(
+                    all_rem, now_boot, armed_hint,
+                ),
+                planned_wakeup_boot: waking_boot.min(armed_hint),
+            };
         }
     }
-    (local_remaining_ns, local_boot_deadline)
+    IdleHorizons {
+        waking_horizon_ns: waking_rem,
+        all_timers_horizon_ns: all_rem,
+        planned_wakeup_boot: waking_boot,
+    }
 }
 
 fn idle_wakeup_timer_irq_handler() {
@@ -854,13 +881,14 @@ trait CpuIdleBackend {
     /// [`PlatformCpuIdleBackend`], matches [`idle_wakeup_broadcast`].
     fn wakeup_broadcast(&self) -> Option<Self::Broadcast>;
 
-    /// Returns this CPU's next timer deadline without taking `TimerLock`; for
-    /// [`PlatformCpuIdleBackend`], matches [`crate::kernel::timer::TimerQueue::peek_next_deadline`].
+    /// Returns this CPU's cached waking and full comparator deadlines without taking `TimerLock`;
+    /// for [`PlatformCpuIdleBackend`], matches
+    /// [`crate::kernel::timer::TimerQueue::peek_next_deadlines`].
     ///
     /// # Safety
     ///
     /// Must be called on the owning CPU with interrupts disabled.
-    unsafe fn peek_next_deadline(&self) -> NextTimerDeadline;
+    unsafe fn peek_next_deadlines(&self) -> NextTimerDeadlines;
 
     /// Returns whether any prepared candidate state stops the local architectural timer.
     fn prepared_local_timer_stops(prepared: &Self::Prepared) -> bool;
@@ -893,14 +921,18 @@ trait CpuIdleBackend {
     ///
     /// Must be called on the same CPU that created `prepared` with interrupts and preemption
     /// disabled, `idle_state` entered for that CPU, per-CPU lockup detection paused via
-    /// [`Self::try_enter_idle_lockup`] for the entire call, and, when
-    /// [`Self::prepared_local_timer_stops`] is `true`, the calling CPU's armed local comparator
-    /// deadline (if finite) registered with the always-on wakeup broadcast timer for the entire
-    /// call; for [`PlatformCpuIdleBackend`], matches [`platform_enter_cpu_idle`].
+    /// [`Self::try_enter_idle_lockup`] for the entire call, a `domain_peer_remaining` callback
+    /// that preserves interrupts/preemption disabled, acquires no forbidden locks, and (when
+    /// `deferrable_timers` is [`PlatformDeferrableTimers::Suppress`]) does not mutate
+    /// `TimerQueue`, and, when [`Self::prepared_local_timer_stops`] is `true`, the calling CPU's
+    /// waking local timer deadline (`next_waking_timer_deadline`, if finite) registered with the
+    /// always-on wakeup broadcast timer for the entire call; for [`PlatformCpuIdleBackend`],
+    /// matches [`platform_enter_cpu_idle`].
     unsafe fn enter(
         &mut self,
         prepared: Self::Prepared,
         idle_state: &ScopedCpuIdleState,
+        deferrable_timers: PlatformDeferrableTimers,
         domain_peer_remaining: impl FnMut(u64) -> DurationMono,
     ) -> Result<CpuIdleOutcome, CpuIdleError>;
 
@@ -930,9 +962,9 @@ impl CpuIdleBackend for PlatformCpuIdleBackend {
     }
 
     #[inline(always)]
-    unsafe fn peek_next_deadline(&self) -> NextTimerDeadline {
+    unsafe fn peek_next_deadlines(&self) -> NextTimerDeadlines {
         // SAFETY: Forwarded from caller (running on owning CPU with interrupts disabled).
-        unsafe { PerCpu::get_current().timer_queue.peek_next_deadline() }
+        unsafe { PerCpu::get_current().timer_queue.peek_next_deadlines() }
     }
 
     #[inline(always)]
@@ -960,11 +992,16 @@ impl CpuIdleBackend for PlatformCpuIdleBackend {
         &mut self,
         prepared: Self::Prepared,
         idle_state: &ScopedCpuIdleState,
+        deferrable_timers: PlatformDeferrableTimers,
         domain_peer_remaining: impl FnMut(u64) -> DurationMono,
     ) -> Result<CpuIdleOutcome, CpuIdleError> {
-        // SAFETY: Forwarded from caller (including paused per-CPU lockup detection and always-on
-        // wakeup broadcast registration when `prepared.local_timer_stops()` is `true`).
-        unsafe { platform_enter_cpu_idle(prepared, idle_state, domain_peer_remaining) }
+        // SAFETY: Forwarded from caller (including paused per-CPU lockup detection, non-mutating
+        // `domain_peer_remaining` under `PlatformDeferrableTimers::Suppress`, and always-on
+        // wakeup broadcast registration for `next_waking_timer_deadline` when
+        // `prepared.local_timer_stops()` is `true`).
+        unsafe {
+            platform_enter_cpu_idle(prepared, idle_state, deferrable_timers, domain_peer_remaining)
+        }
     }
 
     #[inline(always)]
@@ -2112,26 +2149,40 @@ impl IdlePowerThread {
             return;
         }
 
-        // Lock-free read of this CPU's armed hardware timer comparator (`next_timer_deadline`)
-        // without taking `TimerLock`. The comparator may be earlier than the earliest queued timer
-        // (it is only raised lazily); for `LOCAL_TIMER_STOPS` states this same value is registered
-        // with the wakeup broadcast backend, so a stale-early comparator costs a broadcast IPI
-        // wakeup.
+        // Lock-free read of this CPU's cached waking deadline (`next_waking_timer_deadline`) and
+        // full hardware comparator deadline (`next_timer_deadline`) without taking `TimerLock`.
+        // Deep-idle residency selection, broadcast registration, and peer-deadline publication
+        // ignore deferrable timers so quiet idle does not wake for 1 Hz lockup heartbeats, while
+        // shallow-idle fallback restores deferrable timers and trains against all timers.
         // SAFETY: Running on the owning CPU with interrupts disabled.
-        let next_deadline = unsafe { backend.peek_next_deadline() };
+        let next_deadlines = unsafe { backend.peek_next_deadlines() };
 
-        // `BOOT_CPU_ID` services the broadcast wakeup timer IRQ for all CPUs; clamp its selection
-        // and predictor horizons (and published planned wakeup deadline) by any already-armed
-        // broadcast deadline (lock-free `Relaxed` heuristic load) so peer wakeups neither break
-        // residency break-even nor pollute `BOOT_CPU_ID`'s predictor.
-        let (selection_horizon_ns, planned_wakeup_boot) = idle_horizon_and_planned_wakeup(
-            cpu_num,
-            timer_stop_support,
-            next_deadline.remaining_ns,
-            next_deadline.boot_deadline.0,
-            next_deadline.now_boot.0,
-            || broadcast.map_or(ZX_TIME_INFINITE, |b| b.armed_deadline_hint()),
-        );
+        // If any local timer (including a deferrable timer such as the lockup heartbeat) is
+        // already due, fall back to shallow idle without suppressing it so an overdue heartbeat
+        // cannot be starved across repeated non-preempting wakeups (for example, when GICv3
+        // services a lower-INTID SGI/SPI first and the idle loop re-masks IRQs before the timer
+        // PPI fires). Because `raw_ticks_to_next_deadline` rounds up and `current_boot_time`
+        // rounds down, `remaining_ns == 0` guarantees `all_ticks <= current_raw_ticks`, so shallow
+        // idle wakes immediately without poisoning the predictor (`planned_timer_ns == 0`). Check
+        // this before `idle_horizons_and_planned_wakeup` so `BOOT_CPU_ID` avoids an unnecessary
+        // shared broadcast-hint atomic load when the shallow horizon is already `0`.
+        if next_deadlines.all.remaining_ns == 0 {
+            core::hint::cold_path();
+            // SAFETY: Preconditions match `enter_shallow_idle_with`.
+            unsafe {
+                Self::enter_shallow_idle_with(cpu_num, this_scheduler, 0, backend);
+            }
+            return;
+        }
+
+        // `BOOT_CPU_ID` services the broadcast wakeup timer IRQ for all CPUs; clamp its horizons
+        // (and published planned wakeup deadline) by any already-armed broadcast deadline
+        // (lock-free `Relaxed` heuristic load) so peer wakeups neither break residency break-even
+        // nor pollute `BOOT_CPU_ID`'s predictor.
+        let horizons =
+            idle_horizons_and_planned_wakeup(cpu_num, timer_stop_support, next_deadlines, || {
+                broadcast.map_or(ZX_TIME_INFINITE, |b| b.armed_deadline_hint())
+            });
 
         // SAFETY: `is_valid_cpu_num(cpu_num)`, running on `cpu_num` with interrupts disabled,
         // `this_scheduler`'s `queue_lock_` not held, and no aliasing predictor reference.
@@ -2139,7 +2190,7 @@ impl IdlePowerThread {
             IDLE_PREDICTORS.with_current_cpu(cpu_num, |predictor| {
                 this_scheduler.select_idle_power_state(
                     timer_stop_support,
-                    selection_horizon_ns,
+                    horizons.waking_horizon_ns,
                     predictor,
                     |interface, control_argument| {
                         backend.is_state_supported(interface, control_argument)
@@ -2154,7 +2205,7 @@ impl IdlePowerThread {
                 Self::enter_shallow_idle_with(
                     cpu_num,
                     this_scheduler,
-                    selection_horizon_ns,
+                    horizons.all_timers_horizon_ns,
                     backend,
                 );
             }
@@ -2175,7 +2226,7 @@ impl IdlePowerThread {
                     Self::enter_shallow_idle_with(
                         cpu_num,
                         this_scheduler,
-                        selection_horizon_ns,
+                        horizons.all_timers_horizon_ns,
                         backend,
                     );
                 }
@@ -2191,22 +2242,23 @@ impl IdlePowerThread {
                     Self::enter_shallow_idle_with(
                         cpu_num,
                         this_scheduler,
-                        selection_horizon_ns,
+                        horizons.all_timers_horizon_ns,
                         backend,
                     );
                 }
                 return;
             };
-            if next_deadline.boot_deadline.0 == ZX_TIME_INFINITE {
-                // No local timer is armed on this CPU, so stopping the local timer cannot miss a
-                // wakeup; skip broadcast registration and clearance to avoid two `hw_lock`
-                // acquisitions on timerless deep idle.
+            if next_deadlines.waking.boot_deadline.0 == ZX_TIME_INFINITE {
+                // No waking local timer is armed on this CPU (only deferrable timers, if any), so
+                // stopping the local timer cannot miss a waking deadline; skip broadcast
+                // registration and clearance to avoid `hw_lock` acquisitions and wakeup IRQs
+                // during quiet idle.
                 None
             } else {
                 let (registration, rearmed) = broadcast.register_deadline(
                     cpu_num,
-                    next_deadline.boot_deadline.0,
-                    next_deadline.now_boot.0,
+                    next_deadlines.waking.boot_deadline.0,
+                    next_deadlines.waking.now_boot.0,
                 );
                 if registration == WakeupRegistration::Armed {
                     COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.add(1);
@@ -2232,7 +2284,7 @@ impl IdlePowerThread {
                             Self::enter_shallow_idle_with(
                                 cpu_num,
                                 this_scheduler,
-                                selection_horizon_ns,
+                                horizons.all_timers_horizon_ns,
                                 backend,
                             );
                         }
@@ -2262,7 +2314,7 @@ impl IdlePowerThread {
                 Self::enter_shallow_idle_with(
                     cpu_num,
                     this_scheduler,
-                    selection_horizon_ns,
+                    horizons.all_timers_horizon_ns,
                     backend,
                 );
             }
@@ -2272,8 +2324,14 @@ impl IdlePowerThread {
         let idle_start_time = current_mono_time();
         let idle_result = {
             let _lockup_guard = lockup_guard;
-            let _wakeup_deadline = ScopedIdleWakeupDeadline::enter(cpu_num, planned_wakeup_boot);
+            let _wakeup_deadline =
+                ScopedIdleWakeupDeadline::enter(cpu_num, horizons.planned_wakeup_boot);
             let idle_state = ScopedCpuIdleState::enter(cpu_num, 0);
+            let deferrable_timers = if next_deadlines.has_earlier_deferrable {
+                PlatformDeferrableTimers::Suppress
+            } else {
+                PlatformDeferrableTimers::Keep
+            };
             let peer_remaining = move |scope_mask| {
                 let now = current_boot_time().0;
                 let peer_ns = earliest_domain_peer_remaining_ns(
@@ -2294,15 +2352,18 @@ impl IdlePowerThread {
             };
             // SAFETY: Running after `LK_INIT_LEVEL_THREADING` on `cpu_num` with interrupts and
             // preemption disabled, no locks held (`TimerLock`, `DLog`/`DputcSpinLock`, or
-            // scheduler/`WaitQueue` chain locks), `idle_state` entered for `cpu_num`, and
+            // scheduler/`WaitQueue` chain locks), `idle_state` entered for `cpu_num`,
             // `_lockup_guard` pausing per-CPU lockup detection for the entire call (and on
             // `cpu_num`'s kernel-only idle/power thread when `backend` is
-            // `PlatformCpuIdleBackend`). Provided the registered platform energy model flags every
-            // timer-stopping state with `IdleStateFlags::LOCAL_TIMER_STOPS`, either the local
-            // architectural timer remains active, no local timer is armed, or the wakeup broadcast
-            // backend was armed above (and `platform_prepare_psci_idle` promotes
-            // `StateType`-compatible OSI candidates under an active wakeup timer).
-            unsafe { backend.enter(prepared, &idle_state, peer_remaining) }
+            // `PlatformCpuIdleBackend`), and `peer_remaining` performing only lock-free atomic
+            // reads without mutating `TimerQueue` while `deferrable_timers` is `Suppress`.
+            // Provided the registered platform energy model flags every timer-stopping state with
+            // `IdleStateFlags::LOCAL_TIMER_STOPS`, either the local architectural timer remains
+            // active (with earlier deferrable timers suppressed and restored by `backend.enter`),
+            // no waking local timer is armed, or the wakeup broadcast backend was armed above (and
+            // `platform_prepare_psci_idle` promotes `StateType`-compatible OSI candidates under an
+            // active wakeup timer).
+            unsafe { backend.enter(prepared, &idle_state, deferrable_timers, peer_remaining) }
         };
         if let Some(broadcast) = active_broadcast {
             broadcast.clear_deadline(cpu_num);
@@ -2334,13 +2395,13 @@ impl IdlePowerThread {
         let actual_sleep_ns = (current_mono_time() - idle_start_time).0;
         let attempt_outcome = attempt_outcome_from_cpu_idle_result(&idle_result);
 
-        // Lockup heartbeat timers stay armed across runtime deep idle (see
-        // https://fxbug.dev/594475776), so the deep-idle and all-timers horizons are identical.
+        // Deep idle suppresses deferrable timers (`waking_horizon_ns`), whereas a shallow fallback
+        // restores the full comparator first (`all_timers_horizon_ns`).
         let resolution = resolve_idle_wakeup(
             attempt_outcome,
             &selected.states,
-            selection_horizon_ns,
-            selection_horizon_ns,
+            horizons.waking_horizon_ns,
+            horizons.all_timers_horizon_ns,
         );
         if resolution.count_cpu_entry {
             COUNTER_CPU_IDLE_CPU_ENTRIES.add(1);
@@ -3929,6 +3990,7 @@ mod tests {
     use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
     use crate::kernel::scheduler_state::ThreadStateKind;
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
+    use crate::kernel::timer::NextTimerDeadline;
     use crate::kernel::types::lowest_cpu_set;
     use crate::platform_rs::power::platform_suspend_off_cpu_refuse_for_testing;
     use crate::power_management::{
@@ -5391,6 +5453,7 @@ mod tests {
         fake_lockup: Option<&'f FakeLockup>,
         fixed_now_boot: Option<zx_instant_boot_t>,
         next_timer_remaining_ns: zx_duration_mono_t,
+        next_deferrable_remaining_ns: Option<zx_duration_mono_t>,
         force_prepared_local_timer_stops: Option<bool>,
         prepare_returns_none: bool,
         prepare_error: Option<Status>,
@@ -5409,6 +5472,7 @@ mod tests {
         observed_armed_hint_on_shallow: zx_instant_boot_t,
         observed_lockup_paused_on_enter: bool,
         observed_lockup_paused_on_shallow: bool,
+        observed_deferrable_timers_on_enter: Option<PlatformDeferrableTimers>,
     }
 
     impl<'f, 'b, 'h> FakeBackend<'f, 'b, 'h> {
@@ -5421,6 +5485,7 @@ mod tests {
                 fake_lockup: None,
                 fixed_now_boot: None,
                 next_timer_remaining_ns: zx_msec(200),
+                next_deferrable_remaining_ns: None,
                 force_prepared_local_timer_stops: None,
                 prepare_returns_none: false,
                 prepare_error: None,
@@ -5443,6 +5508,7 @@ mod tests {
                 observed_armed_hint_on_shallow: IDLE_WAKEUP_ACTIVE_SENTINEL,
                 observed_lockup_paused_on_enter: false,
                 observed_lockup_paused_on_shallow: false,
+                observed_deferrable_timers_on_enter: None,
             }
         }
 
@@ -5462,6 +5528,7 @@ mod tests {
             self.observed_armed_hint_on_shallow = IDLE_WAKEUP_ACTIVE_SENTINEL;
             self.observed_lockup_paused_on_enter = false;
             self.observed_lockup_paused_on_shallow = false;
+            self.observed_deferrable_timers_on_enter = None;
         }
     }
 
@@ -5478,20 +5545,27 @@ mod tests {
             self.broadcast_enabled.then_some(self.fake_broadcast)
         }
 
-        unsafe fn peek_next_deadline(&self) -> NextTimerDeadline {
+        unsafe fn peek_next_deadlines(&self) -> NextTimerDeadlines {
             let now_boot = self.fixed_now_boot.unwrap_or_else(|| current_boot_time().0);
-            let remaining_ns = self.next_timer_remaining_ns;
-            let boot_deadline = if remaining_ns == ZX_TIME_INFINITE {
-                ZX_TIME_INFINITE
-            } else {
-                now_boot.saturating_add(remaining_ns)
+            let mk = |remaining_ns: zx_duration_mono_t| {
+                let boot_deadline = if remaining_ns == ZX_TIME_INFINITE {
+                    ZX_TIME_INFINITE
+                } else {
+                    now_boot.saturating_add(remaining_ns)
+                };
+                NextTimerDeadline {
+                    remaining_ns,
+                    boot_deadline: InstantBoot(boot_deadline),
+                    now_boot: InstantBoot(now_boot),
+                }
             };
-            self.last_peeked_boot_deadline.set(boot_deadline);
-            NextTimerDeadline {
-                remaining_ns,
-                boot_deadline: InstantBoot(boot_deadline),
-                now_boot: InstantBoot(now_boot),
-            }
+            let waking = mk(self.next_timer_remaining_ns);
+            self.last_peeked_boot_deadline.set(waking.boot_deadline.0);
+            let (all, has_earlier_deferrable) = match self.next_deferrable_remaining_ns {
+                Some(def_rem) if def_rem < self.next_timer_remaining_ns => (mk(def_rem), true),
+                _ => (waking, false),
+            };
+            NextTimerDeadlines { waking, all, has_earlier_deferrable }
         }
 
         fn prepared_local_timer_stops(prepared: &Self::Prepared) -> bool {
@@ -5536,11 +5610,13 @@ mod tests {
             &mut self,
             prepared: Self::Prepared,
             _idle_state: &ScopedCpuIdleState,
+            deferrable_timers: PlatformDeferrableTimers,
             mut domain_peer_remaining: impl FnMut(u64) -> DurationMono,
         ) -> Result<CpuIdleOutcome, CpuIdleError> {
             self.enter_calls += 1;
             self.observed_lockup_paused_on_enter =
                 self.fake_lockup.is_some_and(|lockup| lockup.paused.get());
+            self.observed_deferrable_timers_on_enter = Some(deferrable_timers);
             self.observed_wakeup_deadline = load_idle_wakeup_deadline_boot(self.cpu as usize);
             self.observed_peer_remaining =
                 domain_peer_remaining(prepared.primary_scope_mask).into_nanos();
@@ -5719,9 +5795,9 @@ mod tests {
             }
             sched.reset_processor_idle_time();
 
-            // 1. Governed domain entry: exercises `peek_next_deadline` -> `select_idle_power_state`
-            //    -> `prepare` -> `ScopedIdleWakeupDeadline` -> `enter` -> kcounter +
-            //    `complete_deep_idle` + predictor update.
+            // 1. Governed domain entry: exercises `peek_next_deadlines`, `select_idle_power_state`,
+            //    `prepare`, `ScopedIdleWakeupDeadline`, `enter`, kcounters, `complete_deep_idle`,
+            //    and predictor updates.
             let domain_before = COUNTER_CPU_IDLE_DOMAIN_ENTRIES.value_curr_cpu();
             let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
             // Populate `SELECTABLE_DEEP_IDLE_FLAGS` using `FakeBackend`'s predicate so this test
@@ -7440,18 +7516,324 @@ mod tests {
         expect_eq!(broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
     }
 
-    /// Verifies `idle_horizon_and_planned_wakeup` clamping and lazy reads across CPU/mode cases.
+    /// Verifies deferrable timers are suppressed in deep idle and skipped by wakeup broadcast.
     #[test]
-    fn idle_horizon_and_planned_wakeup_cases() {
+    fn enter_governed_idle_deferrable_suppression_and_horizons() {
+        // SAFETY: Called from normal thread context with no spinlocks held.
+        let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
+        let _restore_affinity = zr::defer(move || {
+            // SAFETY: Restores the original CPU affinity on exit.
+            let _ = unsafe { ThreadPtr::current().set_cpu_affinity(previous_affinity) };
+        });
+        let target_cpu = pick_governed_idle_test_cpu();
+        // SAFETY: Pins the test thread to `target_cpu` with no spinlocks held.
+        let _ = unsafe { ThreadPtr::current().set_cpu_affinity(cpu_num_to_mask(target_cpu)) };
+        let local_cpu = curr_cpu_num();
+        assert_eq!(local_cpu, target_cpu);
+
+        let long_ts_states = [
+            IdlePowerStateConfig::ARM_WFI,
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::PowerGated { residual_power_nw: 50_000 },
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                min_residency_ns: zx_sec(5),
+                entry_latency_ns: 200,
+                exit_latency_ns: 200,
+                scope_cpu_mask: 0,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: 0x0000_0005,
+                diagnostic_name: "test-long-ts",
+            },
+        ];
+        let long_ts_set = unwrap_ok!(make_test_domain_set(local_cpu, &long_ts_states));
+        let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
+        stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
+        let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+
+        let (_preempt, _irqd) = unwrap_some!(
+            acquire_governed_idle_irq_context(local_cpu),
+            "failed to acquire IRQ/preempt-disabled context on target CPU"
+        );
+
+        let sched = &PerCpu::get_current().scheduler;
+        let orig_active_level = sched.get_active_power_level();
+        let orig_domain_set = sched.exchange_power_domain_set(long_ts_set);
+        let mut orig_domain_slot = Some(orig_domain_set);
+        let mut retired_end: Option<PowerDomainSet> = None;
+
+        {
+            let _restore = zr::defer(|| {
+                if let Some(orig) = orig_domain_slot.take() {
+                    retired_end = Some(sched.exchange_power_domain_set(orig));
+                    if let Some(level) = orig_active_level {
+                        let _ = sched.update_active_power_level(level);
+                    }
+                }
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                sched.reset_processor_idle_time();
+            });
+
+            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
+            backend.broadcast_enabled = true;
+            backend.next_result = Ok(CpuIdleOutcome {
+                candidate_pos: 0,
+                domain_last_cpu: false,
+                denied_by_platform: false,
+            });
+            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
+            unsafe {
+                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
+                    backend.is_state_supported(interface, arg)
+                });
+            }
+
+            let predictor_is_clear = || {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS
+                        .with_current_cpu(local_cpu, |p| *p == IdleWakeupPredictor::new())
+                }
+            };
+
+            // 1. Deferrable-only timer (1 s < 5 s min_residency, waking == INFINITE): selects the
+            //    5 s deep state, skips broadcast registration, and requests deferrable suppression
+            //    on `enter`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let arms_before = fake_hw.arm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_sec(1));
+            // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
+            // held, using `FakeBackend`.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_eq!(backend.observed_wakeup_deadline, ZX_TIME_INFINITE);
+            expect_eq!(backend.observed_broadcast_slot, ZX_TIME_INFINITE);
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+
+            // 2. Already-due deferrable timer (`remaining_ns == 0`, `waking == INFINITE`): falls
+            //    back directly to shallow idle without calling `prepare` or `enter` so overdue
+            //    heartbeats cannot be starved across repeated non-preempting wakeups, and does
+            //    not poison the predictor (`planned_timer_ns == 0`).
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(0);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 0);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_deferrable_timers_on_enter.is_none());
+            expect_true!(predictor_is_clear(), "overdue fallback must not record an early wakeup");
+
+            // 3. Denied deep idle, `prepare` -> `None`, and `select_idle_power_state` -> `None`
+            //    with an imminent positive deferrable timer (`10 us < TIMER_WAKEUP_SLACK_NS`)
+            //    each fall back to shallow idle and train the predictor against
+            //    `all_timers_horizon_ns` rather than `waking_horizon_ns`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_usec(10));
+            backend.next_result = Err(CpuIdleError::Denied);
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+            expect_true!(predictor_is_clear(), "denied fallback must train against all timers");
+
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.prepare_returns_none = true;
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            backend.prepare_returns_none = false;
+            expect_eq!(backend.prepare_calls, 1);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_deferrable_timers_on_enter.is_none());
+            expect_true!(
+                predictor_is_clear(),
+                "prepare-none fallback must train against all timers"
+            );
+
+            // `select_idle_power_state` -> `None` (waking 1 s < 5 s min_residency, earlier
+            // deferrable 10 us): falls back directly to shallow idle and trains against `10 us`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = zx_sec(1);
+            backend.next_deferrable_remaining_ns = Some(zx_usec(10));
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.prepare_calls, 0);
+            expect_eq!(backend.enter_calls, 0);
+            expect_eq!(backend.shallow_idle_calls, 1);
+            expect_true!(backend.observed_deferrable_timers_on_enter.is_none());
+            expect_true!(
+                predictor_is_clear(),
+                "select-none fallback must train against all timers"
+            );
+
+            // 4. Aborted `enter` (`Err(CpuIdleError::Denied)` with `pend_preempt_on_enter`) and
+            //    an earlier deferrable timer passes `Suppress` to `enter`, skips shallow idle,
+            //    and leaves the predictor unbiased.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_sec(1));
+            backend.next_result = Err(CpuIdleError::Denied);
+            backend.pend_preempt_on_enter = true;
+            {
+                let _clear_pending = zr::defer(|| {
+                    // SAFETY: Running on `local_cpu` with interrupts and preemption disabled;
+                    // `current_preemption_state()` points to the current thread's live
+                    // `PreemptionState`.
+                    unsafe { (*current_preemption_state()).preempts_pending_clear() };
+                });
+                // SAFETY: Same as above.
+                unsafe {
+                    IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend)
+                };
+                expect_true!(preempts_pending() != 0);
+            }
+            backend.pend_preempt_on_enter = false;
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+            expect_true!(predictor_is_clear(), "aborted enter must leave predictor unbiased");
+
+            // 5. When a waking timer is earlier than or equal to any deferrable timer, `enter`
+            //    receives `PlatformDeferrableTimers::Keep`.
+            for deferrable_ns in [zx_sec(12), zx_sec(10)] {
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
+                unsafe {
+                    IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+                }
+                backend.reset_counts();
+                backend.next_result = Ok(CpuIdleOutcome {
+                    candidate_pos: 0,
+                    domain_last_cpu: false,
+                    denied_by_platform: false,
+                });
+                backend.next_timer_remaining_ns = zx_sec(10);
+                backend.next_deferrable_remaining_ns = Some(deferrable_ns);
+                // SAFETY: Same as above.
+                unsafe {
+                    IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend)
+                };
+                expect_eq!(backend.enter_calls, 1);
+                expect_true!(
+                    backend.observed_deferrable_timers_on_enter
+                        == Some(PlatformDeferrableTimers::Keep)
+                );
+            }
+
+            // 6. Mixed finite partition (`deferrable = 1 s < waking = 10 s < INFINITE`): arms
+            //    broadcast and publishes wakeup at the waking deadline (not the earlier
+            //    deferrable deadline) while requesting `PlatformDeferrableTimers::Suppress`.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            let fixed_now: zx_instant_boot_t = 1_000_000_000;
+            let arms_before_mixed = fake_hw.arm_calls.load(Ordering::Relaxed);
+            backend.reset_counts();
+            backend.fixed_now_boot = Some(fixed_now);
+            backend.next_timer_remaining_ns = zx_sec(10);
+            backend.next_deferrable_remaining_ns = Some(zx_sec(1));
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.observed_wakeup_deadline, fixed_now + zx_sec(10));
+            expect_eq!(backend.observed_broadcast_slot, fixed_now + zx_sec(10));
+            expect_eq!(fake_hw.arm_calls.load(Ordering::Relaxed), arms_before_mixed + 1);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+
+            // 7. Successful deep entry with an imminent deferrable timer (`10 us < slack`) and no
+            //    waking timer trains against `waking_horizon_ns` (`INFINITE`), recording an early
+            //    wakeup that training against `all_timers_horizon_ns` (`10 us`) would suppress.
+            // SAFETY: Running on `local_cpu` with interrupts disabled.
+            unsafe {
+                IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
+            }
+            backend.reset_counts();
+            backend.fixed_now_boot = None;
+            backend.next_timer_remaining_ns = ZX_TIME_INFINITE;
+            backend.next_deferrable_remaining_ns = Some(zx_usec(10));
+            // SAFETY: Same as above.
+            unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
+            expect_eq!(backend.enter_calls, 1);
+            expect_eq!(backend.shallow_idle_calls, 0);
+            expect_true!(
+                backend.observed_deferrable_timers_on_enter
+                    == Some(PlatformDeferrableTimers::Suppress)
+            );
+            expect_false!(
+                predictor_is_clear(),
+                "successful deep entry must train against waking_horizon_ns"
+            );
+        }
+
+        drop(_irqd);
+        drop(_preempt);
+        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
+        unsafe {
+            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
+        }
+        drop(retired_end);
+    }
+
+    /// Verifies `idle_horizons_and_planned_wakeup` clamping and lazy reads across CPU/mode cases.
+    #[test]
+    fn idle_horizons_and_planned_wakeup_cases() {
         const NOW: zx_instant_boot_t = 10_000;
         struct Case {
             name: &'static str,
             cpu_num: cpu_num_t,
             support: TimerStopSupport,
-            local_rem: zx_duration_mono_t,
-            local_boot: zx_instant_boot_t,
+            waking_rem: zx_duration_mono_t,
+            waking_boot: zx_instant_boot_t,
+            all_rem: zx_duration_mono_t,
             hint: zx_instant_boot_t,
-            exp_rem: zx_duration_mono_t,
+            exp_waking_rem: zx_duration_mono_t,
+            exp_all_rem: zx_duration_mono_t,
             exp_boot: zx_instant_boot_t,
             exp_hint_read: bool,
         }
@@ -7460,10 +7842,12 @@ mod tests {
                 name: "non-boot CPU skips hint read even with earlier armed hint",
                 cpu_num: 1,
                 support: TimerStopSupport::AlwaysOnWakeupTimer,
-                local_rem: 5_000,
-                local_boot: 15_000,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
                 hint: 10_300,
-                exp_rem: 5_000,
+                exp_waking_rem: 5_000,
+                exp_all_rem: 1_000,
                 exp_boot: 15_000,
                 exp_hint_read: false,
             },
@@ -7471,65 +7855,90 @@ mod tests {
                 name: "boot CPU without always-on wakeup timer skips hint read",
                 cpu_num: BOOT_CPU_ID,
                 support: TimerStopSupport::Unsupported,
-                local_rem: 5_000,
-                local_boot: 15_000,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
                 hint: 10_300,
-                exp_rem: 5_000,
+                exp_waking_rem: 5_000,
+                exp_all_rem: 1_000,
                 exp_boot: 15_000,
                 exp_hint_read: false,
             },
             Case {
-                name: "boot CPU with infinite armed hint loads hint and preserves local horizon",
+                name: "boot CPU with infinite armed hint loads hint and preserves horizons",
                 cpu_num: BOOT_CPU_ID,
                 support: TimerStopSupport::AlwaysOnWakeupTimer,
-                local_rem: 5_000,
-                local_boot: 15_000,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
                 hint: ZX_TIME_INFINITE,
-                exp_rem: 5_000,
+                exp_waking_rem: 5_000,
+                exp_all_rem: 1_000,
                 exp_boot: 15_000,
                 exp_hint_read: true,
             },
             Case {
-                name: "earlier armed hint clamps both horizon and planned wakeup",
+                name: "earlier armed hint clamps both waking/all horizons and planned wakeup",
                 cpu_num: BOOT_CPU_ID,
                 support: TimerStopSupport::AlwaysOnWakeupTimer,
-                local_rem: 5_000,
-                local_boot: 15_000,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
                 hint: 10_300,
-                exp_rem: 300,
+                exp_waking_rem: 300,
+                exp_all_rem: 300,
                 exp_boot: 10_300,
                 exp_hint_read: true,
             },
             Case {
-                name: "later armed hint preserves local horizon and planned wakeup",
+                name: "middle armed hint clamps waking horizon while preserving deferrable all",
                 cpu_num: BOOT_CPU_ID,
                 support: TimerStopSupport::AlwaysOnWakeupTimer,
-                local_rem: 200,
-                local_boot: 10_200,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
+                hint: 12_000,
+                exp_waking_rem: 2_000,
+                exp_all_rem: 1_000,
+                exp_boot: 12_000,
+                exp_hint_read: true,
+            },
+            Case {
+                name: "later armed hint preserves local horizons and planned wakeup",
+                cpu_num: BOOT_CPU_ID,
+                support: TimerStopSupport::AlwaysOnWakeupTimer,
+                waking_rem: 200,
+                waking_boot: 10_200,
+                all_rem: 200,
                 hint: 10_300,
-                exp_rem: 200,
+                exp_waking_rem: 200,
+                exp_all_rem: 200,
                 exp_boot: 10_200,
                 exp_hint_read: true,
             },
             Case {
-                name: "infinite local deadline with finite hint adopts hint for both outputs",
+                name: "infinite waking deadline with deferrable timer and finite hint",
                 cpu_num: BOOT_CPU_ID,
                 support: TimerStopSupport::AlwaysOnWakeupTimer,
-                local_rem: ZX_TIME_INFINITE,
-                local_boot: ZX_TIME_INFINITE,
+                waking_rem: ZX_TIME_INFINITE,
+                waking_boot: ZX_TIME_INFINITE,
+                all_rem: 1_000,
                 hint: 10_800,
-                exp_rem: 800,
+                exp_waking_rem: 800,
+                exp_all_rem: 800,
                 exp_boot: 10_800,
                 exp_hint_read: true,
             },
             Case {
-                name: "overdue armed hint clamps horizon to 0 and publishes overdue deadline",
+                name: "overdue armed hint clamps both horizons to 0 and publishes overdue deadline",
                 cpu_num: BOOT_CPU_ID,
                 support: TimerStopSupport::AlwaysOnWakeupTimer,
-                local_rem: 5_000,
-                local_boot: 15_000,
+                waking_rem: 5_000,
+                waking_boot: 15_000,
+                all_rem: 1_000,
                 hint: 9_500,
-                exp_rem: 0,
+                exp_waking_rem: 0,
+                exp_all_rem: 0,
                 exp_boot: 9_500,
                 exp_hint_read: true,
             },
@@ -7537,19 +7946,32 @@ mod tests {
 
         for case in cases {
             let mut hint_read = false;
-            let (rem, boot) = idle_horizon_and_planned_wakeup(
-                case.cpu_num,
-                case.support,
-                case.local_rem,
-                case.local_boot,
-                NOW,
-                || {
+            let all_boot = if case.all_rem == ZX_TIME_INFINITE {
+                ZX_TIME_INFINITE
+            } else {
+                NOW + case.all_rem
+            };
+            let deadlines = NextTimerDeadlines {
+                waking: NextTimerDeadline {
+                    remaining_ns: case.waking_rem,
+                    boot_deadline: InstantBoot(case.waking_boot),
+                    now_boot: InstantBoot(NOW),
+                },
+                all: NextTimerDeadline {
+                    remaining_ns: case.all_rem,
+                    boot_deadline: InstantBoot(all_boot),
+                    now_boot: InstantBoot(NOW),
+                },
+                has_earlier_deferrable: case.all_rem < case.waking_rem,
+            };
+            let horizons =
+                idle_horizons_and_planned_wakeup(case.cpu_num, case.support, deadlines, || {
                     hint_read = true;
                     case.hint
-                },
-            );
-            expect_eq!(rem, case.exp_rem, case.name);
-            expect_eq!(boot, case.exp_boot, case.name);
+                });
+            expect_eq!(horizons.waking_horizon_ns, case.exp_waking_rem, case.name);
+            expect_eq!(horizons.all_timers_horizon_ns, case.exp_all_rem, case.name);
+            expect_eq!(horizons.planned_wakeup_boot, case.exp_boot, case.name);
             expect_eq!(hint_read, case.exp_hint_read, case.name);
         }
     }

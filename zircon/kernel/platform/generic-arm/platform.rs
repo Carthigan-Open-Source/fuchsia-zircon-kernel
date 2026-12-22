@@ -59,8 +59,8 @@ use crate::platform_rs::crashlog::PlatformCrashlog;
 use crate::platform_rs::debug::platform_serial_drain_tx;
 use crate::platform_rs::mapped_crashlog::MappedCrashlog;
 use crate::platform_rs::power::{
-    CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PlatformHaltAction,
-    ZirconCrashReason,
+    CpuIdleError, CpuIdleOutcome, PlatformAllowDomainPowerDown, PlatformDeferrableTimers,
+    PlatformHaltAction, ZirconCrashReason,
 };
 use crate::platform_rs::timer::{
     DurationMono, InstantBoot, current_boot_time, current_mono_time, timer_current_boot_ticks,
@@ -1272,6 +1272,19 @@ trait PsciIdleHwOps {
     /// Interrupts must be disabled on the calling CPU and `PerCpu` must be initialized.
     unsafe fn rearm_local_timer(&mut self);
 
+    /// Re-arms (or stops) the local timer comparator from the waking-only cached deadline
+    /// (`next_waking_timer_deadline`), suppressing earlier deferrable timers on direct
+    /// non-timer-stopping entry and across mid-idle cascades out of a `local_timer_stops`
+    /// candidate.
+    ///
+    /// # Safety
+    ///
+    /// Interrupts must be disabled on the calling CPU and `PerCpu` must be initialized. Until
+    /// [`Self::rearm_local_timer`] restores `next_timer_deadline`, the caller must not arm or
+    /// cancel timers, call `preempt_reset`, or invoke any `update_platform_timer_*` helper on the
+    /// calling CPU.
+    unsafe fn rearm_local_timer_waking(&mut self);
+
     /// # Safety
     ///
     /// Interrupts and preemption must be disabled on the calling CPU, and interrupt controller ops
@@ -1325,6 +1338,17 @@ impl PsciIdleHwOps for PlatformPsciIdleHwOps {
     }
 
     #[inline]
+    unsafe fn rearm_local_timer_waking(&mut self) {
+        // Re-arm (or stop) the local comparator from this CPU's cached
+        // `next_waking_timer_deadline` so direct non-timer-stopping entry and mid-idle cascades
+        // out of `local_timer_stops` keep deferrable timers suppressed until idle exit.
+        // SAFETY: Forwarded from `PsciIdleHwState` (running on the owning CPU with interrupts
+        // disabled and no timer mutation before `rearm_local_timer` restores
+        // `next_timer_deadline`).
+        unsafe { PerCpu::get_current().timer_queue.rearm_platform_timer_waking_from_cache() };
+    }
+
+    #[inline]
     unsafe fn suspend_ints(&mut self) -> Result<(), Status> {
         // SAFETY: Forwarded from `PsciIdleHwState`.
         unsafe { suspend_interrupts_curr_cpu() }
@@ -1347,30 +1371,38 @@ impl PsciIdleHwOps for PlatformPsciIdleHwOps {
 ///
 /// Constructed only inside [`platform_enter_psci_idle`] with interrupts and preemption disabled
 /// and `CPU_SUSPEND_SUPPORTED == true` (upheld by [`PreparedPsciIdle`]). While
-/// `self.ints_suspended || self.timer_suspended`, interrupts and preemption must remain disabled on
-/// the same CPU until [`Self::restore`] or [`Drop::drop`] restores the hardware state.
+/// `self.ints_suspended || self.timer_suspended || self.comparator_waking_only`, interrupts and
+/// preemption must remain disabled on the same CPU until [`Self::restore`] or [`Drop::drop`]
+/// restores the hardware state. While `self.comparator_waking_only` is `true`, no code on the
+/// calling CPU may arm or cancel timers, call `preempt_reset`, or invoke any
+/// `update_platform_timer_*` helper (upheld by [`platform_enter_psci_idle`]'s
+/// `domain_peer_remaining` contract), so `next_timer_deadline` remains valid for restoration.
 struct PsciIdleHwState<O: PsciIdleHwOps = PlatformPsciIdleHwOps> {
+    suppress_deferrable: bool,
     timer_suspended: bool,
     cntkctl_saved: bool,
     ints_suspended: bool,
+    comparator_waking_only: bool,
     ops: O,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
 impl PsciIdleHwState<PlatformPsciIdleHwOps> {
     #[inline]
-    const fn new() -> Self {
-        Self::with_ops(PlatformPsciIdleHwOps)
+    const fn new(deferrable_timers: PlatformDeferrableTimers) -> Self {
+        Self::with_ops(PlatformPsciIdleHwOps, deferrable_timers)
     }
 }
 
 impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
     #[inline]
-    const fn with_ops(ops: O) -> Self {
+    const fn with_ops(ops: O, deferrable_timers: PlatformDeferrableTimers) -> Self {
         Self {
+            suppress_deferrable: matches!(deferrable_timers, PlatformDeferrableTimers::Suppress),
             timer_suspended: false,
             cntkctl_saved: false,
             ints_suspended: false,
+            comparator_waking_only: false,
             ops,
             _not_send_sync: PhantomData,
         }
@@ -1389,8 +1421,11 @@ impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
     ///
     /// Interrupts and preemption must be disabled on the calling CPU, and `CPU_SUSPEND_SUPPORTED`
     /// must be `true` (ensuring `PerCpu`, the timer, and interrupt controller ops are
-    /// initialized). If this leaves `ints_suspended || timer_suspended`, interrupts and preemption
-    /// must remain disabled on the same CPU until [`Self::restore`] or [`Drop::drop`] runs.
+    /// initialized). If this leaves `ints_suspended || timer_suspended || comparator_waking_only`,
+    /// interrupts and preemption must remain disabled on the same CPU until [`Self::restore`] or
+    /// [`Drop::drop`] runs. While `comparator_waking_only` is `true`, the caller must not arm or
+    /// cancel timers, call `preempt_reset`, or invoke any `update_platform_timer_*` helper on this
+    /// CPU.
     #[inline(never)]
     unsafe fn sync(&mut self, target: PsciIdleTarget) -> Result<(), Status> {
         let target_powerdown = self.ops.is_powerdown(target.power_state);
@@ -1417,6 +1452,7 @@ impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
                 unsafe { self.ops.suspend_timer()? };
                 self.timer_suspended = true;
                 self.cntkctl_saved = true;
+                self.comparator_waking_only = false;
             }
         } else if self.timer_suspended {
             core::hint::cold_path();
@@ -1427,11 +1463,31 @@ impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
                 "platform_restore_timer_curr_cpu: {}",
                 Status::result_into_raw(status)
             );
-            // Re-enable and reprogram the local hardware comparator from the cached tick deadline
-            // after leaving a suspended timer state.
-            // SAFETY: Running on the owning CPU with interrupts disabled.
-            unsafe { self.ops.rearm_local_timer() };
+            if self.suppress_deferrable {
+                // Re-enable and reprogram the local hardware comparator from the cached waking
+                // tick deadline after leaving a suspended timer state mid-idle so deferrable
+                // timers remain suppressed during the shallower candidate; `restore_in_place`
+                // restores the full comparator on exit.
+                // SAFETY: Running on the owning CPU with interrupts disabled; no timer mutation
+                // occurs before `restore_in_place` calls `rearm_local_timer`.
+                unsafe { self.ops.rearm_local_timer_waking() };
+                self.comparator_waking_only = true;
+            } else {
+                // SAFETY: Running on the owning CPU with interrupts disabled.
+                unsafe { self.ops.rearm_local_timer() };
+            }
             self.timer_suspended = false;
+        } else if self.suppress_deferrable && !self.comparator_waking_only {
+            // Entering a non-timer-stopping deep idle candidate directly with an earlier
+            // deferrable timer armed (guaranteed by `PlatformDeferrableTimers::Suppress`):
+            // reprogram (or stop) the local comparator from `next_waking_timer_deadline` until
+            // `restore_in_place` restores `next_timer_deadline` (or a later promotion suspends
+            // the local timer). `local_timer_stops` candidates skip this write because
+            // `suspend_timer` disables the comparator directly.
+            // SAFETY: Running on the owning CPU with interrupts disabled; no timer mutation
+            // occurs before `restore_in_place` calls `rearm_local_timer`.
+            unsafe { self.ops.rearm_local_timer_waking() };
+            self.comparator_waking_only = true;
         }
 
         if target_powerdown {
@@ -1483,6 +1539,7 @@ impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
 
         if self.timer_suspended {
             self.timer_suspended = false;
+            self.comparator_waking_only = false;
             // SAFETY: Matches `suspend_timer` in `sync`.
             let status = unsafe { self.ops.restore_timer() };
             debug_assert!(
@@ -1496,10 +1553,18 @@ impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
             // SAFETY: Running on the owning CPU with interrupts disabled.
             unsafe { self.ops.rearm_local_timer() };
         } else if powered_down == CpuPoweredDown::Yes {
+            self.comparator_waking_only = false;
             self.ops.restore_cntkctl();
             // Core warm reset leaves core-local timer registers in an architecturally UNKNOWN
             // state; reprogram (or stop) the hardware comparator from this CPU's cached
             // `next_timer_deadline` without acquiring `TimerLock`.
+            // SAFETY: Running on the owning CPU with interrupts disabled.
+            unsafe { self.ops.rearm_local_timer() };
+        } else if self.comparator_waking_only {
+            self.comparator_waking_only = false;
+            // Deferrable timer suppression (either on direct non-timer-stopping entry or after a
+            // mid-idle cascade out of a `local_timer_stops` candidate) programmed the comparator
+            // from `next_waking_timer_deadline`; restore the full `next_timer_deadline` on exit.
             // SAFETY: Running on the owning CPU with interrupts disabled.
             unsafe { self.ops.rearm_local_timer() };
         }
@@ -1509,7 +1574,7 @@ impl<O: PsciIdleHwOps> PsciIdleHwState<O> {
 impl<O: PsciIdleHwOps> Drop for PsciIdleHwState<O> {
     #[inline]
     fn drop(&mut self) {
-        if self.ints_suspended || self.timer_suspended {
+        if self.ints_suspended || self.timer_suspended || self.comparator_waking_only {
             core::hint::cold_path();
             // SAFETY: Upheld by `PsciIdleHwState`'s safety invariant; an early drop happens before
             // `psci_cpu_suspend` succeeds, so the CPU did not power down.
@@ -1588,15 +1653,18 @@ impl Drop for PsciIdleMaskGuard {
 /// detection paused via [`crate::lockup_detector::lockup_percpu_idle_enter`] for the entire call,
 /// the calling thread being a kernel-only thread (no attached user `VmAspace`; see
 /// [`platform_suspend_cpu`] for the `arm64` `TTBR0_EL1` requirement), a wakeup interrupt source
-/// configured, a `domain_peer_remaining` callback that preserves interrupts/preemption disabled
-/// and does not acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the
-/// calling CPU's armed local comparator deadline (if finite) registered with the always-on idle
-/// wakeup timer for the entire call (this function suspends the local timer and may enter a
-/// `LOCAL_TIMER_STOPS` domain state).
+/// configured, a `domain_peer_remaining` callback that preserves interrupts/preemption disabled,
+/// does not acquire forbidden locks, and (when `deferrable_timers` is
+/// [`PlatformDeferrableTimers::Suppress`]) does not arm or cancel timers, call `preempt_reset`, or
+/// invoke `update_platform_timer_*` on the calling CPU, and, when `prepared.local_timer_stops()`
+/// is `true`, the calling CPU's waking local timer deadline (`next_waking_timer_deadline`, if
+/// finite) registered with the always-on idle wakeup timer for the entire call (this function
+/// suspends the local timer and may enter a `LOCAL_TIMER_STOPS` domain state).
 #[inline(never)]
 pub unsafe fn platform_enter_psci_idle(
     prepared: PreparedPsciIdle,
     idle_state: &ScopedCpuIdleState,
+    deferrable_timers: PlatformDeferrableTimers,
     mut domain_peer_remaining: impl FnMut(u64) -> DurationMono,
 ) -> Result<CpuIdleOutcome, CpuIdleError> {
     debug_assert!(!thread::preempt_is_enabled());
@@ -1637,9 +1705,10 @@ pub unsafe fn platform_enter_psci_idle(
 
     // Declared before `mask_guard` so any early return unregisters `PSCI_IDLE_CPU_MASK` before
     // restoring the GIC CPU interface and local timer.
-    let mut hw_state = PsciIdleHwState::new();
-    // SAFETY: Interrupts and preemption are disabled, and `PreparedPsciIdle`'s safety invariant
-    // guarantees `CPU_SUSPEND_SUPPORTED == true`.
+    let mut hw_state = PsciIdleHwState::new(deferrable_timers);
+    // SAFETY: Interrupts and preemption are disabled, `PreparedPsciIdle`'s safety invariant
+    // guarantees `CPU_SUSPEND_SUPPORTED == true`, and `platform_enter_psci_idle`'s
+    // `domain_peer_remaining` contract forbids local timer mutations until `hw_state` restores.
     if let Err(err) = unsafe { hw_state.sync(candidates[spec_plan.candidate_pos]) } {
         core::hint::cold_path();
         return Err(CpuIdleError::Platform(err));
@@ -1694,7 +1763,7 @@ pub unsafe fn platform_enter_psci_idle(
         }
 
         // SAFETY: Same preconditions as `hw_state.sync` above (`PreparedPsciIdle` guarantees
-        // `CPU_SUSPEND_SUPPORTED == true`).
+        // `CPU_SUSPEND_SUPPORTED == true`, and no local timer mutations occur until restore).
         if let Err(err) = unsafe { hw_state.sync(candidates[resolved_plan.candidate_pos]) } {
             core::hint::cold_path();
             return Err(CpuIdleError::Platform(err));
@@ -1778,8 +1847,8 @@ pub unsafe fn platform_enter_psci_idle(
             current_state_index = retry.voted_state_index;
         }
 
-        // SAFETY: Interrupts remain disabled across the denied SMC, and `PreparedPsciIdle`
-        // guarantees `CPU_SUSPEND_SUPPORTED == true`.
+        // SAFETY: Interrupts remain disabled across the denied SMC, `PreparedPsciIdle` guarantees
+        // `CPU_SUSPEND_SUPPORTED == true`, and no local timer mutations occur until restore.
         if let Err(err) = unsafe { hw_state.sync(candidates[retry.plan.candidate_pos]) } {
             core::hint::cold_path();
             // A hardware sync failure takes precedence over the preceding firmware denial, so
@@ -4696,6 +4765,7 @@ mod tests {
             SaveCntkctl,
             RestoreCntkctl,
             RearmLocalTimer,
+            RearmLocalTimerWaking,
             SuspendInts,
             ResumeInts,
         }
@@ -4756,6 +4826,10 @@ mod tests {
                 self.push(HwOp::RearmLocalTimer);
             }
 
+            unsafe fn rearm_local_timer_waking(&mut self) {
+                self.push(HwOp::RearmLocalTimerWaking);
+            }
+
             unsafe fn suspend_ints(&mut self) -> Result<(), Status> {
                 self.push(HwOp::SuspendInts);
                 if self.fail_suspend_ints { Err(Status::NOT_SUPPORTED) } else { Ok(()) }
@@ -4780,51 +4854,74 @@ mod tests {
         let ret_ts = mk_target(false, true);
         let ret_no_ts = mk_target(false, false);
 
-        // 1. Retention non-timer-stopping is a no-op across sync and restore.
+        // 1. Retention non-timer-stopping is a no-op across sync and restore when `Keep`, and
+        //    suppresses/restores once when `Suppress`.
         let mut log = FakeHwLog::new();
         {
-            let mut hw = PsciIdleHwState::with_ops(&mut log);
+            let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
             // SAFETY: Fake ops have no hardware side effects.
             expect_true!(unsafe { hw.sync(ret_no_ts) } == Ok(()));
             expect_false!(hw.ints_suspended());
             // SAFETY: Fake ops have no hardware side effects.
             unsafe { hw.restore(CpuPoweredDown::No) };
         }
-        expect_true!(log.take_matches(&[]), "ret_no_ts sync+restore");
-
-        // 2. Power-down + timer-stopping: `suspend_timer` saves `CNTKCTL_EL1` (no separate
-        //    `SaveCntkctl`), second `sync` is idempotent, and both `Yes` and `No` restores run
-        //    strict LIFO `ResumeInts -> RestoreTimer -> RearmLocalTimer`.
-        for powered_down in [CpuPoweredDown::Yes, CpuPoweredDown::No] {
-            let mut log = FakeHwLog::new();
-            {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
-                // SAFETY: Fake ops have no hardware side effects.
-                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
-                expect_true!(hw.ints_suspended());
-                // SAFETY: Fake ops have no hardware side effects.
-                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
-                // SAFETY: Fake ops have no hardware side effects.
-                unsafe { hw.restore(powered_down) };
-            }
-            expect_true!(
-                log.take_matches(&[
-                    HwOp::SuspendTimer,
-                    HwOp::SuspendInts,
-                    HwOp::ResumeInts,
-                    HwOp::RestoreTimer,
-                    HwOp::RearmLocalTimer,
-                ]),
-                "pd_ts sync+idempotent+restore"
-            );
-        }
-
-        // 3. Power-down without timer-stopping restores `CNTKCTL_EL1` and rearms the comparator
-        //    only when `CpuPoweredDown::Yes`.
+        expect_true!(log.take_matches(&[]), "ret_no_ts Keep sync+restore");
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(ret_no_ts) } == Ok(()));
+                // Second sync is idempotent (no duplicate suppression write).
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(ret_no_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::No) };
+            }
+            expect_true!(
+                log.take_matches(&[HwOp::RearmLocalTimerWaking, HwOp::RearmLocalTimer]),
+                "ret_no_ts Suppress sync+restore"
+            );
+        }
+
+        // 2. Power-down + timer-stopping: `suspend_timer` saves `CNTKCTL_EL1` (no separate
+        //    `SaveCntkctl`), skips `RearmLocalTimerWaking` on entry even under `Suppress`,
+        //    second `sync` is idempotent, and both `Yes` and `No` restores run strict LIFO
+        //    `ResumeInts -> RestoreTimer -> RearmLocalTimer` once.
+        for defer in [PlatformDeferrableTimers::Keep, PlatformDeferrableTimers::Suppress] {
+            for powered_down in [CpuPoweredDown::Yes, CpuPoweredDown::No] {
+                let mut log = FakeHwLog::new();
+                {
+                    let mut hw = PsciIdleHwState::with_ops(&mut log, defer);
+                    // SAFETY: Fake ops have no hardware side effects.
+                    expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                    expect_true!(hw.ints_suspended());
+                    // SAFETY: Fake ops have no hardware side effects.
+                    expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                    // SAFETY: Fake ops have no hardware side effects.
+                    unsafe { hw.restore(powered_down) };
+                }
+                expect_true!(
+                    log.take_matches(&[
+                        HwOp::SuspendTimer,
+                        HwOp::SuspendInts,
+                        HwOp::ResumeInts,
+                        HwOp::RestoreTimer,
+                        HwOp::RearmLocalTimer,
+                    ]),
+                    "pd_ts sync+idempotent+restore"
+                );
+            }
+        }
+
+        // 3. Power-down without timer-stopping: under `Keep`, restores `CNTKCTL_EL1` and rearms
+        //    the comparator only when `CpuPoweredDown::Yes`; under `Suppress`, suppresses on entry
+        //    and rearms once on both `Yes` and `No`.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
                 expect_true!(hw.ints_suspended());
@@ -4839,13 +4936,13 @@ mod tests {
                     HwOp::RestoreCntkctl,
                     HwOp::RearmLocalTimer,
                 ]),
-                "pd_no_ts powered down"
+                "pd_no_ts Keep powered down"
             );
         }
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
                 // SAFETY: Fake ops have no hardware side effects.
@@ -4853,7 +4950,50 @@ mod tests {
             }
             expect_true!(
                 log.take_matches(&[HwOp::SaveCntkctl, HwOp::SuspendInts, HwOp::ResumeInts]),
-                "pd_no_ts warm return"
+                "pd_no_ts Keep warm return"
+            );
+        }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::Yes) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SaveCntkctl,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreCntkctl,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_no_ts Suppress powered down"
+            );
+        }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::No) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SaveCntkctl,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_no_ts Suppress warm return"
             );
         }
 
@@ -4862,7 +5002,7 @@ mod tests {
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(ret_ts) } == Ok(()));
                 expect_false!(hw.ints_suspended());
@@ -4876,11 +5016,13 @@ mod tests {
         }
 
         // 5. Denied-retry cascade `(pd_ts) -> (pd_no_ts)` toggles timer in strict LIFO order
-        //    outside GIC suspend and skips redundant `SaveCntkctl`.
+        //    outside GIC suspend and skips redundant `SaveCntkctl`. Under `Keep`, it rearms the
+        //    full comparator once; under `Suppress`, it rearms waking-only mid-idle and restores
+        //    the full comparator once on exit (`No` and `Yes`).
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
                 // SAFETY: Fake ops have no hardware side effects.
@@ -4899,16 +5041,72 @@ mod tests {
                     HwOp::SuspendInts,
                     HwOp::ResumeInts,
                 ]),
-                "pd_ts -> pd_no_ts LIFO cascade"
+                "pd_ts -> pd_no_ts Keep LIFO cascade"
+            );
+        }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                expect_true!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::No) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_ts -> pd_no_ts Suppress LIFO cascade"
+            );
+        }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::Yes) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreCntkctl,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_ts -> pd_no_ts Suppress LIFO cascade powered down"
             );
         }
 
         // 6. Promotion transition `(pd_no_ts) -> (pd_ts)` resumes GIC before suspending the local
-        //    timer and re-suspends GIC afterward.
+        //    timer and re-suspends GIC afterward. Under `Suppress`, successful promotion clears
+        //    comparator-suppression state without a premature `RearmLocalTimer`, while failed
+        //    `suspend_timer` rolls back the earlier comparator suppression on `Drop`.
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
                 // SAFETY: Fake ops have no hardware side effects.
@@ -4931,13 +5129,67 @@ mod tests {
                 "pd_no_ts -> pd_ts LIFO promotion"
             );
         }
-
-        // 7. Cascade `(pd_ts) -> (ret_ts) -> (ret_no_ts)` keeps the timer suspended across the
-        //    first step and restores it cleanly on the second step, leaving `Drop` a no-op.
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                expect_true!(hw.ints_suspended());
+                // SAFETY: Fake ops have no hardware side effects.
+                unsafe { hw.restore(CpuPoweredDown::Yes) };
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SaveCntkctl,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_no_ts -> pd_ts Suppress LIFO promotion"
+            );
+        }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+                hw.ops.fail_suspend_timer = true;
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Err(Status::NOT_SUPPORTED));
+                expect_false!(hw.ints_suspended());
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SaveCntkctl,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::SuspendTimer,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "pd_no_ts -> pd_ts Suppress failed suspend_timer rollback"
+            );
+        }
+
+        // 7. Cascade `(pd_ts) -> (ret_ts) -> (ret_no_ts)` under `Suppress` keeps the timer
+        //    suspended across the first step, restores it with waking-only comparator on the
+        //    second step, and restores the full comparator once on `Drop`.
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
                 // SAFETY: Fake ops have no hardware side effects.
@@ -4953,9 +5205,10 @@ mod tests {
                     HwOp::SuspendInts,
                     HwOp::ResumeInts,
                     HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimerWaking,
                     HwOp::RearmLocalTimer,
                 ]),
-                "pd_ts -> ret_ts -> ret_no_ts cascade"
+                "pd_ts -> ret_ts -> ret_no_ts Suppress cascade"
             );
         }
 
@@ -4965,7 +5218,7 @@ mod tests {
             let mut log = FakeHwLog::new();
             log.fail_suspend_timer = true;
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_ts) } == Err(Status::NOT_SUPPORTED));
                 expect_false!(hw.ints_suspended());
@@ -4974,12 +5227,13 @@ mod tests {
         }
 
         // 9. Error on `suspend_ints` after `suspend_timer` succeeded rolls back only the timer on
-        //    `Drop`.
+        //    `Drop`, and mid-cascade `suspend_ints` failure after `pd_ts -> pd_no_ts` under
+        //    `Suppress` rolls back `comparator_waking_only` on `Drop`.
         {
             let mut log = FakeHwLog::new();
             log.fail_suspend_ints = true;
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_ts) } == Err(Status::NOT_SUPPORTED));
                 expect_false!(hw.ints_suspended());
@@ -4994,13 +5248,38 @@ mod tests {
                 "suspend_ints failure rollback"
             );
         }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
+                hw.ops.fail_suspend_ints = true;
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Err(Status::NOT_SUPPORTED));
+                expect_false!(hw.ints_suspended());
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::SuspendTimer,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RestoreTimer,
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SuspendInts,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "mid-cascade pd_ts -> pd_no_ts suspend_ints failure rollback"
+            );
+        }
 
         // 10. Early `Drop` after full `sync(pd_ts)` (e.g., `Canceled` before PSCI SMC) restores
         //     GIC before timer in strict LIFO order.
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_ts) } == Ok(()));
             }
@@ -5017,17 +5296,37 @@ mod tests {
         }
 
         // 11. Early `Drop` after `sync(pd_no_ts)` (`ints_suspended: true, timer_suspended: false`)
-        //     resumes GIC without touching timer restore.
+        //     resumes GIC without touching timer restore under `Keep`, and also restores the
+        //     comparator once under `Suppress`.
         {
             let mut log = FakeHwLog::new();
             {
-                let mut hw = PsciIdleHwState::with_ops(&mut log);
+                let mut hw = PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Keep);
                 // SAFETY: Fake ops have no hardware side effects.
                 expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
             }
             expect_true!(
                 log.take_matches(&[HwOp::SaveCntkctl, HwOp::SuspendInts, HwOp::ResumeInts]),
-                "early drop ints_suspended-only rollback"
+                "early drop ints_suspended-only Keep rollback"
+            );
+        }
+        {
+            let mut log = FakeHwLog::new();
+            {
+                let mut hw =
+                    PsciIdleHwState::with_ops(&mut log, PlatformDeferrableTimers::Suppress);
+                // SAFETY: Fake ops have no hardware side effects.
+                expect_true!(unsafe { hw.sync(pd_no_ts) } == Ok(()));
+            }
+            expect_true!(
+                log.take_matches(&[
+                    HwOp::RearmLocalTimerWaking,
+                    HwOp::SaveCntkctl,
+                    HwOp::SuspendInts,
+                    HwOp::ResumeInts,
+                    HwOp::RearmLocalTimer,
+                ]),
+                "early drop ints_suspended-only Suppress rollback"
             );
         }
     }

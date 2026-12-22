@@ -119,6 +119,22 @@ pub enum PlatformAllowDomainPowerDown {
     Yes,
 }
 
+/// Whether [`platform_enter_cpu_idle`] should suppress earlier deferrable timers on the local
+/// comparator for the duration of the deep-idle transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformDeferrableTimers {
+    /// Leave the local comparator at `next_timer_deadline` (no earlier deferrable timer is armed).
+    Keep,
+    /// Suppress earlier deferrable timers (reprogramming or stopping the local comparator to
+    /// `next_waking_timer_deadline` when the local timer stays running, or letting
+    /// `LOCAL_TIMER_STOPS` suspend it directly) and restore `next_timer_deadline` on exit.
+    ///
+    /// Callers must pass `Suppress` only when an earlier deferrable timer is armed
+    /// (`next_timer_deadline < next_waking_timer_deadline`), as the platform path reprograms the
+    /// comparator unconditionally without re-checking.
+    Suppress,
+}
+
 /// Outcome of entering a platform runtime CPU idle state via [`platform_enter_cpu_idle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuIdleOutcome {
@@ -397,15 +413,18 @@ pub unsafe fn platform_prepare_cpu_idle(
 /// `idle_state` entered for the calling CPU, per-CPU lockup detection paused via
 /// [`crate::lockup_detector::lockup_percpu_idle_enter`] for the entire call (so `aarch64`
 /// power-down states cannot race with peer fatal DAP diagnostics), a wakeup interrupt source
-/// configured, a `domain_peer_remaining` callback that preserves interrupts/preemption disabled
-/// and does not acquire forbidden locks, and, when `prepared.local_timer_stops()` is `true`, the
-/// calling CPU's armed local comparator deadline (if finite) registered with the always-on idle
-/// wakeup timer for the entire call (this function may suspend the local timer and enter a
-/// `LOCAL_TIMER_STOPS` domain state).
+/// configured, a `domain_peer_remaining` callback that preserves interrupts/preemption disabled,
+/// does not acquire forbidden locks, and (when `deferrable_timers` is
+/// [`PlatformDeferrableTimers::Suppress`]) does not arm or cancel timers, call `preempt_reset`, or
+/// invoke `update_platform_timer_*` on the calling CPU, and, when `prepared.local_timer_stops()`
+/// is `true`, the calling CPU's waking local timer deadline (`next_waking_timer_deadline`, if
+/// finite) registered with the always-on idle wakeup timer for the entire call (this function may
+/// suspend the local timer and enter a `LOCAL_TIMER_STOPS` domain state).
 #[inline]
 pub unsafe fn platform_enter_cpu_idle(
     prepared: PreparedCpuIdle,
     idle_state: &ScopedCpuIdleState,
+    deferrable_timers: PlatformDeferrableTimers,
     domain_peer_remaining: impl FnMut(u64) -> DurationMono,
 ) -> Result<CpuIdleOutcome, CpuIdleError> {
     #[cfg(target_arch = "aarch64")]
@@ -415,20 +434,22 @@ pub unsafe fn platform_enter_cpu_idle(
         // attached user `VmAspace`), `TimerLock`/`DLog`/`DputcSpinLock`/scheduler chain locks not
         // held, `idle_state` entered for the calling CPU, per-CPU lockup detection paused via
         // `lockup_percpu_idle_enter`, a wakeup interrupt source configured, a non-blocking
-        // `domain_peer_remaining` callback, and always-on wakeup timer registration whenever
-        // `prepared.local_timer_stops()` is `true`, matching
-        // `generic_arm::platform::platform_enter_psci_idle`.
+        // `domain_peer_remaining` callback that does not mutate `TimerQueue` when
+        // `deferrable_timers` is `Suppress`, and always-on wakeup timer registration for
+        // `next_waking_timer_deadline` whenever `prepared.local_timer_stops()` is `true`,
+        // matching `generic_arm::platform::platform_enter_psci_idle`.
         unsafe {
             crate::generic_arm::platform::platform_enter_psci_idle(
                 prepared,
                 idle_state,
+                deferrable_timers,
                 domain_peer_remaining,
             )
         }
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
-        let _ = (idle_state, domain_peer_remaining);
+        let _ = (idle_state, deferrable_timers, domain_peer_remaining);
         match prepared.0 {}
     }
 }
