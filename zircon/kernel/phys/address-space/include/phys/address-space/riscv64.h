@@ -11,16 +11,15 @@
 #include <lib/arch/riscv64/paging-traits.h>
 
 #include <phys/runtime/init-info.h>
-#include <phys/runtime/main.h>
 
 using ArchLowerPagingTraits = arch::RiscvSv39PagingTraits;
 using ArchUpperPagingTraits = ArchLowerPagingTraits;
 
 inline constexpr auto kArchNormalMemoryType = arch::RiscvMemoryType::kPma;
 
-inline arch::RiscvMemoryType ArchMmioMemoryType() {
-  return gArchInitInfo.cpu_features[arch::RiscvFeature::kSvpbmt] ? arch::RiscvMemoryType::kIo
-                                                                 : arch::RiscvMemoryType::kPma;
+constexpr arch::RiscvMemoryType ArchMmioMemoryType(const ArchInitInfo& info) {
+  return info.cpu_features[arch::RiscvFeature::kSvpbmt] ? arch::RiscvMemoryType::kIo
+                                                        : arch::RiscvMemoryType::kPma;
 }
 
 inline arch::RiscvPagingTraitsBase::SystemState ArchCreatePagingState() { return {}; }

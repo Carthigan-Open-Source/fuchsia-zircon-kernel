@@ -25,7 +25,7 @@ void CppPhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
   printf("\n\n");
 
   // Run the test.
-  int status = TestMain(bootloader_data, {}, ticks);
+  int status = TestMain(bootloader_data, {}, ticks, {});
   if (status == 0) {
     printf("\n*** Test succeeded ***\n%s\n\n", BOOT_TEST_SUCCESS_STRING);
   } else {

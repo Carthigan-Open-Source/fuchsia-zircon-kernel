@@ -67,12 +67,12 @@ bool SmcccAvailable(arch::ArmSmcccConduit conduit, arch::ArmSmcccFunction functi
   return value >= 0;
 }
 
-Arm64AlternateVbar AutoAlternateVbar() {
-  if (gArchInitInfo.smccc_disabled) {
+Arm64AlternateVbar AutoAlternateVbar(const ArchInitInfo& init_info) {
+  if (init_info.smccc_disabled) {
     printf("%s: SMCCC disabled, cannot query for SMCCC_ARCH_WORKAROUND functions\n", ProgramName());
     return kNoSmccc;
   }
-  if (!gArchInitInfo.have_psci_features) {
+  if (!init_info.have_psci_features) {
     printf(
         "%s: SMCCC 1.1 not available,"
         " cannot query for SMCCC_ARCH_WORKAROUND functions\n",
@@ -81,7 +81,7 @@ Arm64AlternateVbar AutoAlternateVbar() {
   }
 
   const arch::ArmSmcccConduit conduit =
-      gArchInitInfo.smccc_use_hvc ? arch::ArmSmcccConduit::kHvc : arch::ArmSmcccConduit::kSmc;
+      init_info.smccc_use_hvc ? arch::ArmSmcccConduit::kHvc : arch::ArmSmcccConduit::kSmc;
 
   // PSCI_FEATURES is available.  Use it to check for SMCCC_VERSION.
   if (arch::ArmSmcccGetReturnCode(
@@ -127,9 +127,9 @@ Arm64AlternateVbar AutoAlternateVbar() {
   return kNoSmcccFunction;
 }
 
-Arm64AlternateVbar GetAlternateVbar() {
+Arm64AlternateVbar GetAlternateVbar(const ArchInitInfo& init_info) {
   if (BootOptions::Get().arm64_alternate_vbar == Arm64AlternateVbar::kAuto) {
-    return AutoAlternateVbar();
+    return AutoAlternateVbar(init_info);
   }
   return BootOptions::Get().arm64_alternate_vbar;
 }
@@ -168,10 +168,11 @@ Arm64Atomics UseAtomics() {
 
 }  // namespace
 
-ArchPatchInfo ArchPreparePatchInfo() {
+ArchPatchInfo ArchPreparePatchInfo(const ArchInitInfo& init_info) {
   return ArchPatchInfo{
-      .alternate_vbar = GetAlternateVbar(),
+      .alternate_vbar = GetAlternateVbar(init_info),
       .atomics = UseAtomics(),
+      .smccc_use_hvc = init_info.smccc_use_hvc,
   };
 }
 
@@ -305,7 +306,8 @@ void HandoffPrep::ArchSummarizeMiscZbiItem(const zbi_header_t& header,
 
 void HandoffPrep::ArchConstructKernelAddressSpace() {}
 
-void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info) {
+void HandoffPrep::ArchDoHandoff(ZirconAbi abi, const ArchPatchInfo& patch_info,
+                                const ArchInitInfo&) {
   ZX_DEBUG_ASSERT(handoff_);
   ArchPhysHandoff& arch_handoff = handoff_->arch_handoff;
 

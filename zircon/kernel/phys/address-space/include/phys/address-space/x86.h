@@ -12,8 +12,12 @@
 
 #include <hwreg/x86msr.h>
 
+struct ArchInitInfo;
+
 constexpr arch::X86PagingTraitsBase::MemoryType kArchNormalMemoryType = {};
-constexpr arch::X86PagingTraitsBase::MemoryType ArchMmioMemoryType() { return {}; }
+constexpr arch::X86PagingTraitsBase::MemoryType ArchMmioMemoryType(const ArchInitInfo&) {
+  return {};
+}
 
 inline auto ArchCreatePagingState() {
   auto state =

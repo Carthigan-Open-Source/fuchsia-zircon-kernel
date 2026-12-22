@@ -10,8 +10,8 @@
 
 #include <ktl/enforce.h>
 
-void ArchSetUpIdentityMap(AddressSpace& aspace) {
-  aspace.Init();
+void ArchSetUpIdentityMap(AddressSpace& aspace, const ArchInitInfo& init_info) {
+  aspace.Init(init_info);
   IdentityMapRam(aspace);
   IdentityMapUart(aspace);
   aspace.Install();

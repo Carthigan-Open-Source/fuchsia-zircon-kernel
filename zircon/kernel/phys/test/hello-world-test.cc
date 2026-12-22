@@ -19,7 +19,8 @@
 #include <hwreg/x86msr.h>
 #endif
 
-int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks) {
+int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks,
+             const ArchInitInfo&) {
   Symbolize symbolize("hello-world-test");
 
   printf("Hello, world!\n\n");

@@ -67,7 +67,7 @@ void IdentityMapRam(AddressSpace& aspace) {
 void IdentityMapUart(AddressSpace& aspace) {
   if (const ktl::optional uart_range = gPhysStdout.uart().maybe_mmio_range()) {
     const auto [start, size] = uart_range->AlignedTo(AddressSpace::PageSize());
-    auto result = aspace.IdentityMap(start, size, AddressSpace::MmioMapSettings());
+    auto result = aspace.IdentityMap(start, size, aspace.mmio_map_settings());
     ZX_ASSERT_MSG(result.is_ok(), "Failed to map in UART range: [%#" PRIx64 ", %#" PRIx64 ")",
                   start, size);
   }

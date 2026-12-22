@@ -35,12 +35,13 @@ constexpr uint32_t kTestPayloadSize = sizeof(kTestPayload) - 1;
 
 }  // namespace
 
-int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks) {
+int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks,
+             const ArchInitInfo& init_info) {
   Symbolize symbolize("decompress-test");
 
   // Initialize memory for allocation/free.
   AddressSpace aspace;
-  InitMemory(zbi_ptr, ktl::move(early_zbi), &aspace);
+  InitMemory(zbi_ptr, ktl::move(early_zbi), init_info, &aspace);
 
   zbitl::View zbi{zbitl::StorageFromRawHeader(static_cast<const zbi_header_t*>(zbi_ptr))};
   printf("Scanning ZBI of %zu bytes...\n", zbi.size_bytes());

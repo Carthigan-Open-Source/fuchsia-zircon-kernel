@@ -17,15 +17,16 @@
 
 // This is defined by each machine in <phys/handoff/arch-handoff.h>.  It's
 // computed in physboot by ArchPreparePatchInfo(), directly from machine
-// state and/or from state cached in gArchInitInfo and the like.
+// state and/or from the supplied ArchInitInfo.
 // ArchPatchCode can refer to its state as needed to control patching
 // behavior.  Its state may also be distilled into ArchHandoff data that
 // will be needed later in the kernel proper to align its expectations and
 // behavior with the patching decisions made by ArchPatchCode in physboot.
 struct ArchPatchInfo;
+struct ArchInitInfo;
 
 // This sets up any state that ArchPatchCode may need to refer to.
-ArchPatchInfo ArchPreparePatchInfo();
+ArchPatchInfo ArchPreparePatchInfo(const ArchInitInfo& init_info);
 
 // This applies a single patch by modifying the given instruction sequence
 // according to the case ID as documented in <arch/code-patches/case-id.h>,

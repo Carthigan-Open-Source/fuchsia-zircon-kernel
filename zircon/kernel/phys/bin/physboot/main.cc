@@ -35,6 +35,7 @@
 #include <phys/output/log.h>
 #include <phys/output/stdout.h>
 #include <phys/output/uart.h>
+#include <phys/runtime/init-info.h>
 #include <phys/runtime/main.h>
 #include <phys/runtime/self.h>
 #include <phys/runtime/symbolize.h>
@@ -96,7 +97,8 @@ void RelocateElfKernel(ElfImage& kernel) {
   kernel.Relocate();
 }
 
-[[noreturn]] void BootZircon(UartDriver& uart, KernelStorage kernel_storage, AddressSpace aspace) {
+[[noreturn]] void BootZircon(UartDriver& uart, KernelStorage kernel_storage, AddressSpace aspace,
+                             const ArchInitInfo& init_info) {
   KernelStorage::Bootfs package = kernel_storage.GetKernelPackage();
 
   ElfImage kernel;
@@ -127,7 +129,7 @@ void RelocateElfKernel(ElfImage& kernel) {
   Allocation loaded_kernel =
       kernel.Load(memalloc::Type::kKernel, emit_markup, kHandoffVirtualAddress);
 
-  const ArchPatchInfo patch_info = ArchPreparePatchInfo();
+  const ArchPatchInfo patch_info = ArchPreparePatchInfo(init_info);
   PatchElfKernel(kernel, patch_info);
 
   RelocateElfKernel(kernel);
@@ -147,12 +149,13 @@ void RelocateElfKernel(ElfImage& kernel) {
 
   Allocation::GetPool().PrintMemoryRanges(gSymbolize->name());
 
-  prep.DoHandoff(uart, kernel_storage.zbi().storage(), package, patch_info, gBootTimes);
+  prep.DoHandoff(uart, kernel_storage.zbi().storage(), package, patch_info, init_info, gBootTimes);
 }
 
 }  // namespace
 
-[[noreturn]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks ticks) {
+[[noreturn]] void ZbiMain(void* zbi_ptr, EarlyBootZbi zbi, arch::EarlyTicks ticks,
+                          const ArchInitInfo& init_info) {
   gBootTimes.Set(PhysBootTimes::kZbiEntry, ticks);
 
   Symbolize symbolize("physboot");
@@ -162,7 +165,7 @@ void RelocateElfKernel(ElfImage& kernel) {
   ArchPhysbootBeforeInitMemory();
 
   AddressSpace aspace;
-  InitMemory(zbi_ptr, ktl::move(zbi), &aspace);
+  InitMemory(zbi_ptr, ktl::move(zbi), init_info, &aspace);
 
   // This marks the interval between handoff from the boot loader (kZbiEntry)
   // and phys environment setup with identity-mapped memory management et al.
@@ -193,5 +196,5 @@ void RelocateElfKernel(ElfImage& kernel) {
   kernel_storage.Init(zbitl::View{zbi_storage});
   kernel_storage.GetTimes(gBootTimes);
 
-  BootZircon(gPhysStdout.uart(), ktl::move(kernel_storage), ktl::move(aspace));
+  BootZircon(gPhysStdout.uart(), ktl::move(kernel_storage), ktl::move(aspace), init_info);
 }

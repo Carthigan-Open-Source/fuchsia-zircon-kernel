@@ -11,6 +11,7 @@ library_headers("headers") {
   headers = [ "phys/zbi-runtime/main.h" ]
   public_deps = [
     # <phys/zbi-runtime/main.h> has #include <phys/runtime/early-boot.h>.
+    # <phys/zbi-runtime/main.h> has #include <phys/runtime/init-info.h>.
     # <phys/zbi-runtime/main.h> has #include <phys/runtime/main.h>.
     "../runtime:headers",
 

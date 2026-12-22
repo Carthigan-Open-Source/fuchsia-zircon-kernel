@@ -166,7 +166,7 @@ void HandoffPrep::ApplyMapping(const PhysMapping& mapping) {
       ZX_DEBUG_ASSERT(mapping.perms.readable());
       ZX_DEBUG_ASSERT(mapping.perms.writable());
       ZX_DEBUG_ASSERT(!mapping.perms.executable());
-      settings = AddressSpace::MmioMapSettings();
+      settings = aspace_.mmio_map_settings();
       break;
   }
   AddressSpace::PanicIfError(aspace_.Map(mapping.vaddr, mapping.size, mapping.paddr, settings));

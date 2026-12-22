@@ -45,6 +45,8 @@ constexpr arch::PagingConfiguration kArchPagingConfiguration =
 
 #undef LIB_ARCH_PAGING_CONFIGURATION
 
+struct ArchInitInfo;
+
 // Forward-declared; fully declared in <lib/memalloc/pool.h>.
 namespace memalloc {
 class Pool;
@@ -120,13 +122,6 @@ class AddressSpace {
   static constexpr uint64_t kUpperVirtualAddressRangeStart =
       *UpperPaging::kUpperVirtualAddressRangeStart;
 
-  static MapSettings MmioMapSettings() {
-    return {
-        .access = {.readable = true, .writable = true},
-        .memory = ArchMmioMemoryType(),
-    };
-  }
-
   static constexpr MapSettings NormalMapSettings(arch::AccessPermissions access) {
     return {.access = access, .memory = kArchNormalMemoryType};
   }
@@ -158,13 +153,14 @@ class AddressSpace {
     pt_allocation_upper_bound_ = high;
   }
 
-  // Initializes the address space, allocating the root page table(s), and
-  // initializes system paging state with the arguments specified by
-  // ArchCreatePagingState().
+  // Initializes the address space, allocating the root page table(s),
+  // configuring the MMIO memory type from `init_info`, and initializing system
+  // paging state with the arguments specified by ArchCreatePagingState().
   template <typename... Args>
-  void Init(Args&&... args) {
+  void Init(const ArchInitInfo& init_info, Args&&... args) {
     AllocateRootPageTables();
     state_ = ArchCreatePagingState(ktl::forward<Args>(args)...);
+    mmio_memory_ = ArchMmioMemoryType(init_info);
   }
 
   uint64_t lower_root_paddr() const { return lower_root_paddr_; }
@@ -184,6 +180,13 @@ class AddressSpace {
   }
 
   const SystemState& state() const { return state_; }
+
+  constexpr MapSettings mmio_map_settings() const {
+    return {
+        .access = {.readable = true, .writable = true},
+        .memory = mmio_memory_,
+    };
+  }
 
   // Maps the provided page-aligned physical memory region at the given virtual
   // address.
@@ -257,6 +260,7 @@ class AddressSpace {
   uint64_t lower_root_paddr_ = 0;
   uint64_t upper_root_paddr_ = 0;
   SystemState state_ = {};
+  MemoryType mmio_memory_ = {};
 
   // See SetPageTableAllocationBounds() above.
   ktl::optional<uint64_t> pt_allocation_lower_bound_;

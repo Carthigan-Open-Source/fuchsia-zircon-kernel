@@ -196,12 +196,13 @@ int TestTwinPatching(code_patching::PatcherWithGlobalCacheConsistency& patcher,
 
 }  // namespace
 
-int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks) {
+int TestMain(void* zbi_ptr, ktl::optional<EarlyBootZbi> early_zbi, arch::EarlyTicks,
+             const ArchInitInfo& init_info) {
   Symbolize symbolize("code-patching-test");
 
   // Initialize memory for allocation/free.
   AddressSpace aspace;
-  InitMemory(zbi_ptr, ktl::move(early_zbi), &aspace);
+  InitMemory(zbi_ptr, ktl::move(early_zbi), init_info, &aspace);
 
   zbitl::View zbi{zbitl::StorageFromRawHeader(static_cast<const zbi_header_t*>(zbi_ptr))};
 

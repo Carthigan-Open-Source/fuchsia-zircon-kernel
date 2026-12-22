@@ -44,7 +44,8 @@ bool EnableMmu(const BootOptions& boot_options) {
 }  // namespace
 
 void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
-                          ktl::span<memalloc::Range> special_ranges, AddressSpace* aspace) {
+                          ktl::span<memalloc::Range> special_ranges, const ArchInitInfo& init_info,
+                          AddressSpace* aspace) {
   const bool enable_mmu = aspace && EnableMmu(BootOptions::Get());
 
   // We page-align the special ranges (rounding down start addresses and
@@ -83,7 +84,7 @@ void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
 
   // Set up our own address space.
   if (enable_mmu) {
-    ArchSetUpIdentityMap(*aspace);
+    ArchSetUpIdentityMap(*aspace, init_info);
 
     // Data cache is now re-enabled and all allocation access should be kosher
     // again.

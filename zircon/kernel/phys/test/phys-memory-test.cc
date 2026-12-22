@@ -71,7 +71,8 @@ void LogMemory() { Allocation::GetPool().PrintMemoryRanges(ProgramName()); }
 
 }  // namespace
 
-int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks ticks) {
+int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::EarlyTicks ticks,
+             const ArchInitInfo& init_info) {
   Symbolize symbolize("phys-memory-test");
 
 #if defined(__riscv)
@@ -96,7 +97,7 @@ int TestMain(void* bootloader_data, ktl::optional<EarlyBootZbi> zbi, arch::Early
 
   // Initialize memory for allocation/free.
   AddressSpace aspace;
-  InitMemory(bootloader_data, ktl::move(zbi), &aspace);
+  InitMemory(bootloader_data, ktl::move(zbi), init_info, &aspace);
 
   LogMemory();
 
