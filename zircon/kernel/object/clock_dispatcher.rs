@@ -765,11 +765,6 @@ impl ClockDispatcher {
 
 impl crate::object::DispatcherImpl for ClockDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }

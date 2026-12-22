@@ -109,11 +109,6 @@ impl ProcessDispatcher {
 
 impl crate::object::DispatcherImpl for ProcessDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -920,7 +915,7 @@ impl ProcessDispatcher {
     /// Dispatcher implementation: runs the shutdown sequence for a process whose last handle was
     /// closed before it ever started.
     // Not inlined: acquiring the process lock and running shutdown would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         // If the process is in the initial state and the last handle is closed
@@ -2057,7 +2052,7 @@ impl ProcessDispatcher {
         rights: zx_rights_t,
     ) -> Result<HandleValue, Status>
     where
-        T: fbl::HasRefCount + fbl::Recyclable + DispatcherOps,
+        T: DispatcherOps,
     {
         let Some(handle) = HandleOwner::make(handle, rights) else {
             // Report handle allocation failure in order to trigger an OOM action. We do this for
@@ -2084,7 +2079,7 @@ impl ProcessDispatcher {
         rights: zx_rights_t,
     ) -> Result<HandleValue, Status>
     where
-        T: fbl::HasRefCount + fbl::Recyclable + DispatcherOps,
+        T: DispatcherOps,
     {
         let Some(handle) = HandleOwner::make_from_ref(dispatcher, rights) else {
             // See comment in `make_and_add_handle` above.

@@ -73,10 +73,8 @@ pub use diagnostics::{
     VmarMapsInfoWriter, VmoInfoWriter, dump_handles_for_koid, get_process_vmos, get_vm_aspace_maps,
     get_vm_aspace_vmos, get_vmar_maps, ktrace_report_live_processes,
 };
-pub use dispatcher::{
-    Dispatcher, DispatcherBase, DispatcherImpl, DispatcherKind, DispatcherOps, DispatcherRef,
-    DispatcherSubtype,
-};
+pub use dispatcher::{Dispatcher, DispatcherKind, DispatcherOps};
+use dispatcher::{DispatcherImpl, DispatcherSubtype};
 pub use event_dispatcher::EventDispatcher;
 pub use event_pair_dispatcher::EventPairDispatcher;
 pub use exception::{dispatch_user_exception, dump_common_exception_context};

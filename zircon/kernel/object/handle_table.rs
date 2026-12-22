@@ -18,8 +18,7 @@ use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{
-    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, HasRefCount, Recyclable,
-    RefPtr, is_sentinel_ptr,
+    DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode, RefPtr, is_sentinel_ptr,
 };
 use ksync::{BrwLockPi, guarded, kcell_init};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop, stack_pin_init};
@@ -480,7 +479,7 @@ impl HandleTable {
         handle_value: HandleValue,
     ) -> Result<RefPtr<T>, Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_with_rights::<T>(caller, handle_value, zx_types::ZX_RIGHT_NONE)
     }
@@ -498,7 +497,7 @@ impl HandleTable {
         handle_value: HandleValue,
     ) -> Result<(RefPtr<T>, zx_rights_t), Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_and_rights_opt::<T>(Some(caller), handle_value.raw_value(), None)
     }
@@ -519,7 +518,7 @@ impl HandleTable {
         rights: zx_rights_t,
     ) -> Result<(RefPtr<T>, zx_rights_t), Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_and_rights_opt::<T>(
             Some(caller),
@@ -544,7 +543,7 @@ impl HandleTable {
         rights: zx_rights_t,
     ) -> Result<RefPtr<T>, Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         self.get_dispatcher_with_rights_and_actual::<T>(caller, handle_value, rights)
             .map(|(d, _)| d)
@@ -569,7 +568,7 @@ impl HandleTable {
         rights: zx_rights_t,
     ) -> Result<RefPtr<T>, Status>
     where
-        T: DispatcherOps + HasRefCount + Recyclable,
+        T: DispatcherOps,
     {
         // A `None` caller means ZX_POL_BAD_HANDLE is not enforced on lookup failure.
         self.get_dispatcher_and_rights_opt::<T>(None, handle_value.raw_value(), Some(rights))
@@ -611,7 +610,7 @@ impl HandleTable {
     // `#[inline(always)]` (here and on the forwarding wrappers above) ensures callers unpack
     // `InRegs` directly instead of calling an outlined `sret` trampoline.
     #[inline(always)]
-    pub fn get_dispatcher_and_rights_opt<T: DispatcherOps + HasRefCount + Recyclable>(
+    pub fn get_dispatcher_and_rights_opt<T: DispatcherOps>(
         &self,
         caller: Option<&ProcessDispatcher>,
         handle_value: zx_handle_t,

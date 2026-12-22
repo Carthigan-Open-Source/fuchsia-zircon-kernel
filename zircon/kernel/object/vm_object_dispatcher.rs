@@ -138,11 +138,6 @@ impl VmObjectDispatcher {
 
 impl crate::object::DispatcherImpl for VmObjectDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -423,7 +418,7 @@ impl VmObjectDispatcher {
 
     /// Invoked when the last handle to this dispatcher is closed.
     // Not inlined: acquiring `CHILD_OBSERVER_LOCK` via `set_child_observer` would otherwise inline
-    // into `Dispatcher::visit<OnZeroHandles>`, forcing a stack frame on every dispatcher kind.
+    // into `Dispatcher::on_zero_handles_dynamic`, forcing a stack frame on every dispatcher kind.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         // Clear when handle count reaches zero rather in the destructor because we're retaining a

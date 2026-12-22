@@ -63,22 +63,12 @@ impl CounterDispatcher {
 
 impl crate::object::DispatcherImpl for CounterDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
     #[inline]
-    fn user_signal_self(&self, clear_mask: u32, set_mask: u32) -> Result<(), zx_status::Status> {
-        crate::object::dispatcher::user_signal_self_solo(
-            self,
-            clear_mask,
-            set_mask,
-            zx_types::ZX_COUNTER_SIGNALED,
-        )
+    fn extra_user_signals(&self) -> zx_types::zx_signals_t {
+        zx_types::ZX_COUNTER_SIGNALED
     }
 }
 

@@ -80,11 +80,6 @@ impl BusTransactionInitiatorDispatcher {
 
 impl crate::object::DispatcherImpl for BusTransactionInitiatorDispatcher {
     #[inline]
-    fn get_lock(&self) -> &crate::ksync_kernel::TrackedCriticalMutex {
-        Self::get_lock(self)
-    }
-
-    #[inline]
     fn is_waitable(&self) -> bool {
         Self::IS_WAITABLE
     }
@@ -223,7 +218,7 @@ impl BusTransactionInitiatorDispatcher {
 
     /// Called when the handle count drops to zero.
     // Not inlined: acquiring the BTI lock would otherwise inline into
-    // `Dispatcher::visit<OnZeroHandles>` on every last-handle close.
+    // `Dispatcher::on_zero_handles_dynamic` on every last-handle close.
     #[inline(never)]
     pub fn on_zero_handles(&self) {
         self.state().canary.assert();
