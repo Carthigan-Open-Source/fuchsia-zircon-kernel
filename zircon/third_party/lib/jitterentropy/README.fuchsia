@@ -20,4 +20,4 @@ Local Modifications:
   - Removed COPYING.gplv2
   - Added rules.mk.
   - Modified lib/jitterentropy/jitterentropy.h and jitterentropy-base.c.
-  - Added arch/*/include/lib/jitterentropy/internal.h.
+  - Added arch/internal.h and Rust arch clock hooks (jitterentropy.rs).
