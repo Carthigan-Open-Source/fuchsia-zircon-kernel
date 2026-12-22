@@ -8,17 +8,21 @@
 #[cfg(ktest)]
 #[unittest::suite]
 mod slab_rs {
+    use crate::kernel::thread;
+    use crate::platform_rs::timer::InstantMono;
     use crate::vm::page::VmPage;
     use crate::vm::page_slab_allocator::{
         BaseSlabProvider, FixedIdSlabAllocator, FixedIdSlabProvider, IdSlabAllocator,
-        IdSlabProvider, PageSlabAllocator, SlabAllocationError, SlabProvider,
+        IdSlabProvider, PageSlabAllocator, SlabAllocationError, SlabProvider, SyncSlabProvider,
         TwoLevelIdSlabAllocator,
     };
+    use crate::vm::page_state::VmPageState;
     use core::convert::Infallible;
     use core::ffi::c_void;
     use core::mem::size_of;
     use core::pin::Pin;
     use core::ptr::NonNull;
+    use core::sync::atomic::{AtomicPtr, Ordering};
     use kalloc::Box;
     use kalloc::prelude::*;
     use pin_init::{PinInit, pin_data, pin_init, stack_pin_init};
@@ -41,8 +45,8 @@ mod slab_rs {
     }
 
     // SAFETY: Delegates all slab allocation and deallocation directly to `BaseSlabProvider`, which
-    // satisfies `SlabProvider`'s validity, exclusivity, and cross-thread `Send` requirements, and
-    // only maintains `usize` counters on `self`.
+    // satisfies `SlabProvider`'s validity, provenance, exclusivity, and cross-thread `Send`
+    // requirements, and only maintains `usize` counters on `self`.
     unsafe impl SlabProvider for TestSlabProvider {
         fn alloc_slab(self: Pin<&mut Self>) -> Result<NonNull<VmPage>, SlabAllocationError> {
             let this = self.get_mut();
@@ -396,5 +400,128 @@ mod slab_rs {
             }
             expect_eq!(alloc.memory_usage(), 0);
         }
+    }
+
+    /// Tests concurrent and cross-thread slab allocation and freeing via SyncSlabProvider.
+    #[test]
+    fn slab_sync_provider_test() {
+        const COUNT: usize = 8;
+
+        struct Shared {
+            provider: BaseSlabProvider,
+            to_worker: [AtomicPtr<VmPage>; COUNT],
+            to_main: [AtomicPtr<VmPage>; COUNT],
+        }
+
+        impl Drop for Shared {
+            fn drop(&mut self) {
+                for slot in self.to_worker.iter_mut().chain(self.to_main.iter_mut()) {
+                    if let Some(page) = NonNull::new(core::mem::take(slot.get_mut())) {
+                        // SAFETY: Each non-null slot holds an unfreed, unlinked, unloaned
+                        // `SLAB`-state page returned by `self.provider.alloc_slab()` with
+                        // exclusive ownership, and `Shared` is only dropped after `worker` is
+                        // joined (or if `worker` was never spawned).
+                        unsafe {
+                            self.provider.free_slab(page);
+                        }
+                    }
+                }
+            }
+        }
+
+        let shared = Shared {
+            provider: BaseSlabProvider {},
+            to_worker: [const { AtomicPtr::new(core::ptr::null_mut()) }; COUNT],
+            to_main: [const { AtomicPtr::new(core::ptr::null_mut()) }; COUNT],
+        };
+
+        for slot in &shared.to_worker {
+            let page = unwrap_ok!(shared.provider.alloc_slab());
+            // SAFETY: `page` was freshly returned by `alloc_slab` in `SLAB` state.
+            expect_true!(unsafe { page.as_ref().state() } == VmPageState::SLAB);
+            slot.store(page.as_ptr(), Ordering::Release);
+        }
+
+        extern "C" fn worker(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to `shared`, which lives until this thread is joined.
+            let shared = unsafe { &*arg.cast::<Shared>() };
+            for slot in &shared.to_worker {
+                let raw = slot.swap(core::ptr::null_mut(), Ordering::AcqRel);
+                let Some(page) = NonNull::new(raw) else {
+                    return 1;
+                };
+                // SAFETY: `page` was allocated by `shared.provider` on the main thread and
+                // transferred exclusively to this thread.
+                unsafe {
+                    shared.provider.free_slab(page);
+                }
+            }
+            for slot in &shared.to_main {
+                let Ok(page) = shared.provider.alloc_slab() else {
+                    return 2;
+                };
+                slot.store(page.as_ptr(), Ordering::Release);
+            }
+            0
+        }
+
+        let arg: *mut c_void = (&raw const shared).cast_mut().cast();
+        // SAFETY: `worker` is a valid entry point, `arg` points to `shared`, and `t` is joined
+        // before `shared` is dropped.
+        let t = unwrap_ok!(unsafe { thread::spawn(c"sync-slab-prov".as_ptr(), worker, arg) });
+        // SAFETY: Thread has not yet been joined.
+        let ret = unwrap_ok!(unsafe { t.join(InstantMono::INFINITE) });
+        expect_eq!(0, ret);
+
+        for slot in &shared.to_main {
+            let page =
+                unwrap_some!(NonNull::new(slot.swap(core::ptr::null_mut(), Ordering::AcqRel)));
+            // SAFETY: `page` was allocated by `shared.provider` on the worker thread and
+            // transferred exclusively to this thread.
+            unsafe {
+                shared.provider.free_slab(page);
+            }
+        }
+    }
+
+    /// Tests u16 slot indexing (>255 slots/slab) and narrowed-provenance frees on small entries.
+    #[test]
+    fn slab_small_u16_entry_test() {
+        type SmallAlloc = PageSlabAllocator<2, BaseSlabProvider>;
+        const PER_SLAB: usize = SmallAlloc::ALLOCS_PER_SLAB;
+        expect_true!(PER_SLAB > u8::MAX as usize);
+
+        stack_pin_init!(let alloc = SmallAlloc::new_with(pin_init::init!(BaseSlabProvider {})));
+
+        // Allocate > 1 full slab of 1-byte `u8` objects and free via narrowed shared references to
+        // verify exposed-provenance free-list writes and u16 slot indices above 255.
+        let count = PER_SLAB + 17;
+        let mut ptrs = unwrap_ok!(Box::<[NonNull<u8>]>::try_new_uninit_slice(count));
+        for (i, slot) in ptrs.iter_mut().enumerate() {
+            let p = unwrap_ok!(alloc.as_mut().allocate_object::<u8>());
+            // SAFETY: `p` is a uniquely owned 2-byte slab slot aligned for `u8`.
+            unsafe { p.write((i & 0xFF) as u8) };
+            slot.write(p);
+        }
+        expect_eq!(alloc.allocated_slabs(), 2);
+
+        for (i, slot) in ptrs.iter().enumerate() {
+            // SAFETY: Every slot in `ptrs` was initialized above.
+            let p = unsafe { slot.assume_init() };
+            // SAFETY: `p` is still live and initialized with `(i & 0xFF) as u8`.
+            let val_ref: &u8 = unsafe { p.as_ref() };
+            expect_eq!(*val_ref, (i & 0xFF) as u8);
+            let narrowed = NonNull::from(val_ref);
+            // SAFETY: `narrowed` has the base address of a live allocation from `alloc`, and no
+            // references to it remain after this call.
+            unsafe { alloc.as_mut().deallocate_object(narrowed) };
+        }
+        expect_eq!(alloc.allocated_slabs(), 0);
+
+        // Also exercise ZST `()` allocation and deallocation through `PageSlabAllocator<2, _>`.
+        let zst = unwrap_ok!(alloc.as_mut().allocate_object::<()>());
+        // SAFETY: `zst` was returned by `allocate_object` above and is freed once.
+        unsafe { alloc.as_mut().deallocate_object(zst) };
+        expect_eq!(alloc.allocated_slabs(), 0);
     }
 }

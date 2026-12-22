@@ -203,10 +203,14 @@ pub struct VmPageAllocState {
 #[derive(Clone, Copy, Debug)]
 pub struct VmPageSlabState {
     pub id: u32,
-    pub free_slot: u32,
-    pub peak_allocated: u32,
-    pub allocated: u32,
     pub profile_cookie: u32,
+    /// Packed atomic remote freelist and slab lifecycle state for `PerCpuPageSlabAllocator`.
+    /// Positioned at offset +8 inside `state_union` (overall `VmPage` offset 32) so it is 8-byte
+    /// aligned for `AtomicU64` access.
+    pub remote_state: u64,
+    pub free_slot: u16,
+    pub peak_allocated: u16,
+    pub allocated: u16,
 }
 
 /// Union of all possible state-dependent metadata in `VmPage`.
@@ -317,6 +321,20 @@ zr::static_assert!(core::mem::align_of::<VmPage>() == arena::BOOKKEEPING_ALIGNME
 zr::static_assert!(core::mem::offset_of!(VmPage, queue_node) == 0);
 zr::static_assert!(core::mem::offset_of!(VmPage, paddr_priv) == 16);
 zr::static_assert!(core::mem::offset_of!(VmPage, state_union) == 24);
+zr::static_assert!(
+    core::mem::align_of::<VmPage>()
+        .is_multiple_of(core::mem::align_of::<core::sync::atomic::AtomicU64>())
+);
+zr::static_assert!(
+    core::mem::offset_of!(VmPage, state_union)
+        + core::mem::offset_of!(VmPageSlabState, remote_state)
+        == 32
+);
+zr::static_assert!(
+    (core::mem::offset_of!(VmPage, state_union)
+        + core::mem::offset_of!(VmPageSlabState, remote_state))
+    .is_multiple_of(core::mem::align_of::<core::sync::atomic::AtomicU64>())
+);
 zr::static_assert!(core::mem::offset_of!(VmPage, state_priv) == 46);
 zr::static_assert!(core::mem::offset_of!(VmPage, loaned_state_priv) == 47);
 
