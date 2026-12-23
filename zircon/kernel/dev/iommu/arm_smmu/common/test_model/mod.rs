@@ -20,6 +20,7 @@ use core::ffi::c_char;
 use core::fmt;
 
 use debug::dprintf;
+use fbl::StringBuffer;
 use zx_status::Status;
 
 use super::constants::{
@@ -136,40 +137,9 @@ pub const MAX_DISCONTIG_PAGES: usize = 64;
 /// and printed, but their text is not retained).
 pub const MAX_HAZARD_RECORDS: usize = 32;
 
-/// Maximum number of bytes of formatted text retained per [`HazardRecord`].
+/// Maximum number of bytes of formatted text retained per hazard. A longer report is
+/// truncated, so it still yields its leading context.
 pub const MAX_HAZARD_TEXT: usize = 224;
-
-/// One formatted hardware-model hazard report.
-#[derive(Clone, Copy)]
-pub(crate) struct HazardRecord {
-    len: usize,
-    text: [u8; MAX_HAZARD_TEXT],
-}
-
-impl HazardRecord {
-    /// Returns the formatted text of this hazard.
-    pub fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.text[..self.len]).unwrap_or("<hazard text is not UTF-8>")
-    }
-}
-
-impl fmt::Debug for HazardRecord {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("HazardRecord").field(&self.as_str()).finish()
-    }
-}
-
-impl fmt::Write for HazardRecord {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        // Truncate (rather than fail) when the record is full, so a long report still yields its
-        // leading context.
-        let room = MAX_HAZARD_TEXT - self.len;
-        let take = s.len().min(room);
-        self.text[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
-        self.len += take;
-        Ok(())
-    }
-}
 
 /// Fixed-capacity log of every hazard detected by a hardware model.
 ///
@@ -177,7 +147,7 @@ impl fmt::Write for HazardRecord {
 /// allocating while driver locks are held.
 pub struct HazardLog {
     total: usize,
-    records: [HazardRecord; MAX_HAZARD_RECORDS],
+    records: [StringBuffer<{ MAX_HAZARD_TEXT + 1 }>; MAX_HAZARD_RECORDS],
 }
 
 impl fmt::Debug for HazardLog {
@@ -191,7 +161,7 @@ impl HazardLog {
     pub fn clear(&mut self) {
         self.total = 0;
         for record in &mut self.records {
-            record.len = 0;
+            record.clear();
         }
     }
 
@@ -200,7 +170,7 @@ impl HazardLog {
         dprintf!(INFO, "[SMMU model HAZARD #{}] {}\n", self.total, args);
         if self.total < MAX_HAZARD_RECORDS {
             let record = &mut self.records[self.total];
-            record.len = 0;
+            record.clear();
             let _ = fmt::Write::write_fmt(record, args);
         }
         self.total += 1;
@@ -214,13 +184,14 @@ impl HazardLog {
 
     /// Returns `true` if any retained hazard's text contains `needle`.
     pub fn contains(&self, needle: &str) -> bool {
-        (0..self.total.min(MAX_HAZARD_RECORDS)).any(|i| self.records[i].as_str().contains(needle))
+        (0..self.total.min(MAX_HAZARD_RECORDS))
+            .any(|i| self.records[i].valid_utf8_prefix().contains(needle))
     }
 
     /// Returns the text of hazard `idx`, if it was retained.
     pub fn get(&self, idx: usize) -> Option<&str> {
         if idx < self.total.min(MAX_HAZARD_RECORDS) {
-            Some(self.records[idx].as_str())
+            Some(self.records[idx].valid_utf8_prefix())
         } else {
             None
         }
@@ -751,12 +722,16 @@ impl SimStage1TlbAndPwc {
     ///
     /// `ptr` must be valid, writable, and properly aligned for `SimStage1TlbAndPwc`.
     pub unsafe fn init_in_place(ptr: *mut Self) {
-        // SAFETY: All array/integer/bool/repr(u8) fields are valid when zeroed, and each
-        // `Option<u32>` in `cbs` is explicitly written before the caller assumes initialization.
+        // SAFETY: Apart from `cbs` and `hazards`, the fields are integers, bools, `repr(u8)` enums,
+        // and arrays and structs of these, for which zero is valid. Each `Option<u32>` in `cbs` and
+        // each record in `hazards` is written before the caller assumes initialization.
         unsafe {
             core::ptr::write_bytes(ptr.cast::<u8>(), 0, core::mem::size_of::<Self>());
             for i in 0..MAX_SIM_CONTEXT_BANKS {
                 (&raw mut (*ptr).cbs[i].output_addr_bits).write(None);
+            }
+            for i in 0..MAX_HAZARD_RECORDS {
+                (&raw mut (*ptr).hazards.records[i]).write(StringBuffer::new());
             }
         }
     }

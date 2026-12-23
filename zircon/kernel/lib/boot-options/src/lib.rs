@@ -28,6 +28,7 @@ use core::{fmt, mem};
 
 use boot_options_bindings as bindings;
 use boot_options_macro::{boot_options, check_cpp_layout};
+use debug::KernelConsoleWriter;
 
 /// The kernel's boot options. The doc comment of each field is the
 /// documentation of its option, from which `//docs/gen/boot-options.md` is
@@ -1702,20 +1703,11 @@ unsafe extern "C" fn rust_boot_options_set(
     cmdline: *mut core::ffi::c_char,
     len: usize,
 ) {
-    struct KprintWriter;
-
-    impl fmt::Write for KprintWriter {
-        fn write_str(&mut self, text: &str) -> fmt::Result {
-            kprint::kprint!("{text:s}");
-            Ok(())
-        }
-    }
-
     // SAFETY: Per the safety contract above, when `len > 0`, `cmdline` is
     // non-null and valid for reads and writes of `len` bytes.
     let bytes = unsafe { zr::slice_from_raw_parts_mut(cmdline.cast::<u8>(), len) };
     let cmdline = core::str::from_utf8_mut(bytes).expect("kernel command line is not valid UTF-8");
-    opts.set(cmdline, &mut KprintWriter);
+    opts.set(cmdline, &mut KernelConsoleWriter);
 }
 
 /// Calls `f` with the name and value of each whitespace-separated word of a

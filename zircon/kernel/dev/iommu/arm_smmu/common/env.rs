@@ -2198,15 +2198,12 @@ impl SmmuEnv {
         }
     }
 
-    /// Emits a fully rendered `DRIVER OOPS` `report` with a single console write in kernel builds,
-    /// and suppresses it in host test builds so CI `tefmocheck` does not flag expected negative
-    /// tests.
+    /// Prints a fully rendered `DRIVER OOPS` `report` in kernel builds, and suppresses it in host
+    /// test builds so CI `tefmocheck` does not flag expected negative tests.
     ///
     /// `report` must start with [`DRIVER_OOPS_BANNER`] (or [`DRIVER_TEST_OOPS_BANNER`] for
-    /// unit-test SMMU instances under `cfg(ktest)`). Callers render the entire report into a
-    /// buffer first instead of using `dprintf!` directly: `dprintf!` issues a separate console
-    /// write for every literal fragment and argument of its format string, which would allow a
-    /// multi-line report to be interleaved with output from other CPUs.
+    /// unit-test SMMU instances under `cfg(ktest)`). The console prints line by line and splits
+    /// long lines, so output from other CPUs can appear inside a report.
     #[inline]
     pub fn print_driver_oops_report(report: &str) {
         #[cfg(ktest)]

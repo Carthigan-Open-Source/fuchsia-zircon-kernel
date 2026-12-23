@@ -16,6 +16,7 @@ rustc_library("acpi_lite") {
     "//sdk/rust/zx-status",
     "//src/lib/kprint",
     "//third_party/rust_crates:zerocopy",
+    "//zircon/kernel/lib/debug",
     "//zircon/system/ulib/pretty/rust:pretty",
   ]
 
@@ -64,6 +65,7 @@ fuzzer_deps = [
   "//src/lib/fuzzing/rust:fuzz",
   "//src/lib/kprint",
   "//third_party/rust_crates:zerocopy",
+  "//zircon/kernel/lib/debug",
   "//zircon/system/ulib/pretty/rust:pretty",
 ]
 

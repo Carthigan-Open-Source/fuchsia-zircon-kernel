@@ -166,9 +166,9 @@ rustc_library("boot-options-rs") {
   ]
   deps = [
     ":boot-options-bindings",
-    "//src/lib/kprint",
     "//src/lib/stdbind:stdbind-rs",
     "//src/lib/zr",
+    "//zircon/kernel/lib/debug",
     "//zircon/system/ulib/uart:uart-rs",
   ]
   proc_macro_deps = [ "macro:boot-options-macro" ]

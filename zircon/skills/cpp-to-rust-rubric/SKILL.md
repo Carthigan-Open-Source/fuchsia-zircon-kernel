@@ -449,6 +449,11 @@ pin_init!(Self {
 - Before writing a helper, search for an existing one: status conversions
   (`zx_status::Status` methods such as `result_into_raw`), the rights-checking
   handle lookups, `pin_init!`, `kernel_oops!`, `zerocopy`, and `core` methods.
+- To format text, do not write a custom buffer or console sink implementing
+  `core::fmt::Write` (thin test adapters are fine). Use `fbl::StringBuffer`,
+  `fbl::NameArray::from_fmt` (object names), `libc::stdio::StringFile` or
+  `debug::KernelConsoleWriter`. See
+  `zircon/skills/kernel-review/references/cpp_to_rust_checklist.md`.
 - Never call a `cpp_*` function directly where a Rust facade for that object
   already exists; use the facade.
 

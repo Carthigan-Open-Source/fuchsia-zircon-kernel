@@ -2242,16 +2242,16 @@ pub fn test_escaped_name() -> bool {
     for &(raw, expected) in cases {
         let mut buf = TagBuf::new();
         check!(write!(&mut buf, "{}", EscapedName::new(raw)).is_ok());
-        check_eq!(buf.as_str(), expected);
+        check_eq!(buf.valid_utf8_prefix(), expected);
         check_eq!(EscapedName::new(raw).is_empty(), expected.is_empty());
     }
 
     let mut buf = TagBuf::new();
     check!(write!(&mut buf, "{}", EscapedName::new_or_unknown(b"\0")).is_ok());
-    check_eq!(buf.as_str(), "<unknown>");
+    check_eq!(buf.valid_utf8_prefix(), "<unknown>");
     buf.clear();
     check!(write!(&mut buf, "{}", EscapedName::new_or_unknown(b"x\0")).is_ok());
-    check_eq!(buf.as_str(), "x");
+    check_eq!(buf.valid_utf8_prefix(), "x");
 
     true
 }

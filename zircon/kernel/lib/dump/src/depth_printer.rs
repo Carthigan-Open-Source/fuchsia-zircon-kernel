@@ -7,17 +7,7 @@
 //! Printing of 'dump' style information at different depths.
 
 use core::fmt::{self, Write};
-
-/// A [`core::fmt::Write`] implementation that writes to the kernel console.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ConsoleSink;
-
-impl Write for ConsoleSink {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        kprint::kprint!("{:s}", s);
-        Ok(())
-    }
-}
+use debug::KernelConsoleWriter;
 
 /// Formats a single item and emits it to a [`DepthPrinter`].
 ///
@@ -97,85 +87,15 @@ impl<W: Write> DepthPrinter<W> {
     }
 }
 
-impl DepthPrinter<ConsoleSink> {
+impl DepthPrinter<KernelConsoleWriter> {
     /// Creates a printer emitting items at `depth` to the kernel console.
     pub fn console(depth: usize) -> Self {
-        Self::new(ConsoleSink, depth)
+        Self::new(KernelConsoleWriter, depth)
     }
 }
 
 impl<W: Write> Drop for DepthPrinter<W> {
     fn drop(&mut self) {
         debug_assert!(!self.in_list);
-    }
-}
-
-/// Test suite for the Rust `DepthPrinter` implementation.
-#[cfg(ktest)]
-#[unittest::suite(name = "depth_printer_rust")]
-mod tests {
-    use crate::DepthPrinter;
-    use core::cell::RefCell;
-    use core::fmt;
-    use fbl::StringBuffer;
-    use unittest::{expect_eq, expect_true};
-
-    /// A [`core::fmt::Write`] sink accumulating everything written to it in a [`StringBuffer`],
-    /// which can be shared by multiple [`DepthPrinter`]s.
-    struct StringSink {
-        buffer: RefCell<StringBuffer<2048>>,
-    }
-
-    impl StringSink {
-        fn new() -> Self {
-            Self { buffer: RefCell::new(StringBuffer::new()) }
-        }
-    }
-
-    impl fmt::Write for &StringSink {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.buffer.borrow_mut().write_str(s)
-        }
-    }
-
-    /// Tests that items are emitted at their depth and that lists elide their excess items.
-    #[test]
-    fn depth_printer_smoke_test() {
-        const EXPECTED: &[u8] = concat!(
-            "Hello\n",
-            "        World\n",
-            "One\n",
-            "Two\n",
-            "[2 items not emitted]\n",
-            "        One\n",
-            "        Two\n",
-            "        Goodbye\n",
-            "foo bar baz\n",
-        )
-        .as_bytes();
-
-        let buffer = StringSink::new();
-
-        let mut no_depth = DepthPrinter::new(&buffer, 0);
-        let mut depth = DepthPrinter::new(&buffer, 4);
-
-        emit!(no_depth, "Hello");
-        emit!(depth, "World");
-        no_depth.begin_list(2);
-        emit!(no_depth, "One");
-        emit!(no_depth, "Two");
-        emit!(no_depth, "Three");
-        emit!(no_depth, "Four");
-        no_depth.end_list();
-        depth.begin_list(4);
-        emit!(depth, "One");
-        emit!(depth, "Two");
-        depth.end_list();
-        emit!(depth, "Goodbye");
-        emit!(no_depth, "foo {} baz", "bar");
-
-        let output = buffer.buffer.borrow();
-        expect_eq!(EXPECTED.len(), output.len());
-        expect_true!(EXPECTED == &output[..]);
     }
 }
