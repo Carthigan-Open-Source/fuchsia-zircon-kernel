@@ -160,11 +160,11 @@ impl MappingTree {
         // The value upholds the `# Safety` of `self.0` by this function's `# Safety`.
         match self.0.insert_value(MappingKey::new(mapping), NonNull::from_ref(mapping)) {
             Ok(()) => Ok(()),
-            Err(InsertError::OutOfMemory(_)) => {
+            Err(InsertError::OutOfMemory) => {
                 core::hint::cold_path();
                 Err(Status::NO_MEMORY)
             }
-            Err(InsertError::DuplicateKey(_)) => panic!("mapping must not already be in the tree"),
+            Err(InsertError::DuplicateKey) => panic!("mapping must not already be in the tree"),
         }
     }
 

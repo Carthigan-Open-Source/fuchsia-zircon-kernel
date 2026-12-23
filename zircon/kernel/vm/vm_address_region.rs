@@ -3291,7 +3291,7 @@ impl VmAddressRegion {
             Ok(()) => Ok(()),
             Err(err) => {
                 hint::cold_path();
-                debug_assert!(matches!(err, btree::InsertError::OutOfMemory(_)));
+                debug_assert!(matches!(err, btree::InsertError::OutOfMemory));
                 Err(Status::NO_MEMORY)
             }
         }

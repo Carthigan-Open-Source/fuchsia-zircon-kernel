@@ -316,9 +316,9 @@ impl ProtectionRangesCursorMut<'_> {
 }
 
 #[inline]
-fn map_insert_error(err: InsertError<ArchMmuFlags>) -> Status {
+fn map_insert_error(err: InsertError) -> Status {
     hint::cold_path();
-    debug_assert!(matches!(err, InsertError::OutOfMemory(_)));
+    debug_assert!(matches!(err, InsertError::OutOfMemory));
     Status::NO_MEMORY
 }
 

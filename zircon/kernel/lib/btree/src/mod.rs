@@ -144,8 +144,9 @@
 //! from there returns to the first item.
 //!
 //! Insertions pre-reserve every allocation before modifying the tree. Allocation failure and
-//! exhaustion of the fixed path depth return InsertError::OutOfMemory with the original value;
-//! duplicate keys return InsertError::DuplicateKey. Both errors leave the tree unchanged.
+//! exhaustion of the fixed path depth return `InsertError::OutOfMemory`; duplicate keys return
+//! `InsertError::DuplicateKey`. Both errors drop the supplied value and leave the tree
+//! unchanged.
 //!
 //! Value destructors and observer callbacks must not unwind through tree mutations (the kernel
 //! uses panic=abort). On an unexpected unwind, the detached allocations are leaked rather than

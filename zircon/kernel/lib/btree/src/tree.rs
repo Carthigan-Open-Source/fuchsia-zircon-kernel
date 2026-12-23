@@ -63,6 +63,18 @@ unsafe fn node_of<
     unsafe { node.unwrap_unchecked() }
 }
 
+/// Drops the value of a failed insertion out of line, so that its destructor does not grow the
+/// caller's stack frame. A value that needs no drop costs no call.
+#[inline(always)]
+fn drop_out_of_line<V>(value: V) {
+    #[cold]
+    #[inline(never)]
+    fn outlined<V>(_value: V) {}
+    if mem::needs_drop::<V>() {
+        outlined(value);
+    }
+}
+
 // Out of line so the panic setup stays off the hot callers; cold as it only runs on a bug.
 #[cold]
 #[inline(never)]
@@ -385,15 +397,15 @@ impl<
     ///
     /// Inserting a duplicate key fails with [`InsertError::DuplicateKey`]. If nodes needed to,
     /// but could not be, allocated, or the tree would exceed its fixed depth limit, it fails with
-    /// [`InsertError::OutOfMemory`]. In both cases the value is handed back and the tree is left
-    /// in an unmodified state.
+    /// [`InsertError::OutOfMemory`]. In both cases the value is dropped and the tree is left in an
+    /// unmodified state.
     ///
     /// To insert near a known position, use [`CursorMut::insert`] with a cursor as the hint.
     pub fn insert(
         &mut self,
         key: K,
         value: V,
-    ) -> Result<CursorMut<'_, K, V, O, A, N, C, PB, NB>, InsertError<V>> {
+    ) -> Result<CursorMut<'_, K, V, O, A, N, C, PB, NB>, InsertError> {
         let mut pos = MaybeUninit::uninit();
         // SAFETY: `mutate` detaches the tree when a panic can unwind.
         self.mutate(|tree| unsafe { tree.insert_internal(key, value, Some(&mut pos)) })?;
@@ -407,7 +419,7 @@ impl<
     /// As [`insert`](Self::insert) without the cursor. Returns `Ok` or the insertion error.
     /// Prefer this to `insert` when the new item's position is not needed: no cursor is returned
     /// through memory, and no position is kept.
-    pub fn insert_value(&mut self, key: K, value: V) -> Result<(), InsertError<V>> {
+    pub fn insert_value(&mut self, key: K, value: V) -> Result<(), InsertError> {
         // SAFETY: `mutate` detaches the tree when a panic can unwind.
         self.mutate(|tree| unsafe { tree.insert_internal(key, value, None) })
     }
@@ -1284,10 +1296,20 @@ impl<
         key: K,
         value: V,
         pos: Option<&mut MaybeUninit<Location<K, V, O, N, C, PB, NB>>>,
-    ) -> Result<(), InsertError<V>> {
-        // SAFETY: The value is either inserted or handed back. This exclusively borrowed tree
-        // keeps every accessed node live. All moves update counts, and no fallible allocation
-        // occurs after the reservation pass.
+    ) -> Result<(), InsertError> {
+        // SAFETY: `self` is exclusively borrowed (`&mut self`) and detached per `# Safety`.
+        // - `TreeNode::init`: `size` (`SMALLEST_ONE_ITEM_NODE`) is a power of two that holds one
+        //   item, and `check_layout()` keeps it at most `N`. `block` is an exclusively owned
+        //   allocation of `size` bytes, aligned to `size`, from `self.allocator`. `Item::new` sets
+        //   the value slot, which is the field of a leaf (`leaf = true`).
+        // - `root.is_leaf()`, `root.is_full()`, `root.upper_bound(key)`: `root` is a live node of
+        //   `self`, so its header and keys are readable.
+        // - `root.key(index - 1)`: when `index > 0`, `index - 1 < root.count()`, because
+        //   `upper_bound` returns at most the count.
+        // - `root.insert`: the root is a leaf that is not full (checked above), `index` is at most
+        //   its count, and `Item::new` sets the value slot.
+        // - `update_leaf_augmented_state`: the leaf is live, exclusively held and initialized.
+        // - `insert_with_path`: `self.root` is `Some` (checked above) and `# Safety` holds.
         unsafe {
             let Some(root) = self.root else {
                 // Insertion into an empty tree. Start the root node at the smallest size.
@@ -1295,7 +1317,8 @@ impl<
                 let Some(block) = self.allocator.allocate(size) else {
                     core::hint::cold_path();
                     // Nothing modified yet, can just abort the operation.
-                    return Err(InsertError::OutOfMemory(value));
+                    drop_out_of_line(value);
+                    return Err(InsertError::OutOfMemory);
                 };
                 let leaf = TreeNode::<K, V, O, N, C, PB, NB>::init(
                     block,
@@ -1317,7 +1340,8 @@ impl<
                 // Only the slot before the upper bound can hold the key (see `find_item`).
                 if index > 0 && root.key(index - 1) == key {
                     core::hint::cold_path();
-                    return Err(InsertError::DuplicateKey(value));
+                    drop_out_of_line(value);
+                    return Err(InsertError::DuplicateKey);
                 }
                 root.insert(index, Item::new(key, value));
                 Self::update_leaf_augmented_state(root);
@@ -1343,7 +1367,7 @@ impl<
         key: K,
         value: V,
         pos: Option<&mut MaybeUninit<Location<K, V, O, N, C, PB, NB>>>,
-    ) -> Result<(), InsertError<V>> {
+    ) -> Result<(), InsertError> {
         // SAFETY: As for `insert_internal`.
         unsafe {
             // Search for the insertion slot.
@@ -1353,7 +1377,8 @@ impl<
             // Only the slot before the upper bound can hold the key (see `find_item`).
             if target.index > 0 && node.key(target.index - 1) == key {
                 core::hint::cold_path();
-                return Err(InsertError::DuplicateKey(value));
+                drop_out_of_line(value);
+                return Err(InsertError::DuplicateKey);
             }
             if !node.is_full() {
                 node.insert(target.index, Item::new(key, value));
@@ -1369,8 +1394,8 @@ impl<
     }
 
     /// Inserts `value` with `key` at `target`, a slot of a full leaf, setting `pos` to its
-    /// position, or hands the value back (leaving `pos` unchanged) if the nodes this needs cannot
-    /// be allocated.
+    /// position, or drops the value (leaving `pos` unchanged) if the nodes this needs cannot be
+    /// allocated.
     ///
     /// Kept out of line so that the node reservations (and the stack space for them) are not part
     /// of the frame of every insertion: only an insertion into a full leaf gets here.
@@ -1388,7 +1413,7 @@ impl<
         key: K,
         value: V,
         pos: Option<&mut MaybeUninit<Location<K, V, O, N, C, PB, NB>>>,
-    ) -> Result<(), InsertError<V>> {
+    ) -> Result<(), InsertError> {
         // SAFETY: The caller guarantees a full leaf of this exclusively borrowed tree and its
         // ancestors in `path`. No fallible allocation occurs
         // after the reservation pass.
@@ -1400,7 +1425,10 @@ impl<
             let root = &mut self.root;
             if !Self::reserve_upwards(*root, &mut allocations, path, target) {
                 core::hint::cold_path();
-                return Err(InsertError::OutOfMemory(value));
+                // Free the reserved nodes before the value's destructor runs.
+                drop(allocations);
+                drop_out_of_line(value);
+                return Err(InsertError::OutOfMemory);
             }
             // Put the path back to the start so it can be traversed again.
             path.reset_path();
@@ -1776,7 +1804,7 @@ impl<
         key: K,
         value: V,
         pos: &mut Location<K, V, O, N, C, PB, NB>,
-    ) -> Result<(), InsertError<V>> {
+    ) -> Result<(), InsertError> {
         // SAFETY: `MaybeUninit<T>` has the same size, alignment and ABI as `T` (std docs,
         // "Layout"), so the pointer cast is valid, and the reborrow is unique. The
         // `&mut MaybeUninit` would let a callee leave `*pos` uninitialized, but `insert_internal`
@@ -1801,7 +1829,7 @@ impl<
         pos: &mut Location<K, V, O, N, C, PB, NB>,
         key: K,
         value: V,
-    ) -> Result<(), InsertError<V>> {
+    ) -> Result<(), InsertError> {
         let mut hint = *pos;
         // SAFETY: The caller guarantees a hint whose leaf, if any, is live in this exclusively
         // borrowed tree. Strict key
@@ -2818,9 +2846,9 @@ impl<
     /// Inserts `value` with `key`, using this cursor as a hint of an item to insert near. The
     /// cursor may be at any position, including `end()`, before the first item, or reset; a hint
     /// that does not help costs a full search. On success the cursor is left at the new item. On
-    /// failure (see [`BTree::insert`] for the errors) the value is handed back and both the cursor
-    /// and the tree are unchanged.
-    pub fn insert(&mut self, key: K, value: V) -> Result<(), InsertError<V>> {
+    /// failure (see [`BTree::insert`] for the errors) the value is dropped and both the cursor and
+    /// the tree are unchanged.
+    pub fn insert(&mut self, key: K, value: V) -> Result<(), InsertError> {
         // When panics unwind, an unwind leaks the detached tree, so the cursor must not keep a
         // position into it: the hint is a copy, and `self.pos` stays cleared until the insertion
         // has returned. When they abort, nothing can observe the cursor, and the hint is
@@ -4218,7 +4246,7 @@ mod tests {
         }
     }
 
-    /// Allocation failures during insertion return the value and leave the tree unmodified.
+    /// Allocation failures during insertion leave the tree unmodified.
     #[test]
     fn allocation_failure() {
         let alloc = HeapTestingAllocator::new();
@@ -4226,7 +4254,7 @@ mod tests {
 
         // An empty tree must allocate to insert.
         alloc.set_fail();
-        assert_eq!(tree.insert(0, 0), Err(InsertError::OutOfMemory(0)));
+        assert_eq!(tree.insert(0, 0).err(), Some(InsertError::OutOfMemory));
         assert!(tree.is_empty());
         assert_eq!(alloc.outstanding_allocs(), 0);
 
@@ -4257,16 +4285,16 @@ mod tests {
         // Attempting to insert again should fail with allocations disallowed.
         alloc.set_fail();
         assert_eq!(
-            tree.insert(LEAF_SLOTS_KEY, LEAF_SLOTS_KEY),
-            Err(InsertError::OutOfMemory(LEAF_SLOTS_KEY))
+            tree.insert(LEAF_SLOTS_KEY, LEAF_SLOTS_KEY).err(),
+            Some(InsertError::OutOfMemory)
         );
 
         // An allocation needs to be done at every level before the insertion can succeed.
         for i in 1..4 {
             alloc.set_succeed_n(i);
             assert_eq!(
-                tree.insert(LEAF_SLOTS_KEY, LEAF_SLOTS_KEY),
-                Err(InsertError::OutOfMemory(LEAF_SLOTS_KEY))
+                tree.insert(LEAF_SLOTS_KEY, LEAF_SLOTS_KEY).err(),
+                Some(InsertError::OutOfMemory)
             );
         }
         alloc.set_succeed_n(4);
@@ -4365,11 +4393,8 @@ mod tests {
                 let is_find = c.seek(&key) && c.get().map(|(k, v)| (k, *v)) == here;
                 Some((here, is_find))
             }
-            Err(InsertError::OutOfMemory(v)) => {
-                assert_eq!(v, value);
-                None
-            }
-            Err(InsertError::DuplicateKey(_)) => panic!("unexpected duplicate key {key}"),
+            Err(InsertError::OutOfMemory) => None,
+            Err(InsertError::DuplicateKey) => panic!("unexpected duplicate key {key}"),
         }
     }
 
@@ -5382,9 +5407,8 @@ mod tests {
     // Ownership, drop guarantees and duplicate keys.
     // ---------------------------------------------------------------------------------------------
 
-    /// Values are dropped exactly once, only when they leave the tree: never by splits, merges or
-    /// rotations; once by `replace` (the returned old value), `remove`, `clear` and tree `Drop`;
-    /// and never by a failed insert (the value is handed back).
+    /// Values are dropped exactly once: never by splits, merges or rotations; once by `replace`
+    /// (the returned old value), `remove`, `clear`, tree `Drop`, or a failed insert.
     #[test]
     fn drop_counts_exact() {
         let alloc = HeapTestingAllocator::new();
@@ -5393,15 +5417,12 @@ mod tests {
         {
             let mut tree = TestTree::<u64, DropTracker>::new(&alloc);
 
-            // A failed insert hands the value back undropped.
+            // A failed insert drops the value.
             alloc.set_fail();
-            match tree.insert(1, DropTracker::new(&drops)) {
-                Err(InsertError::OutOfMemory(v)) => {
-                    assert_eq!(drops.get(), 0);
-                    drop(v);
-                }
-                _ => panic!("insert into an empty tree must fail with allocations disallowed"),
-            }
+            assert_eq!(
+                tree.insert(1, DropTracker::new(&drops)).err(),
+                Some(InsertError::OutOfMemory),
+            );
             assert_eq!(drops.get(), 1);
             alloc.set_succeed();
             let base = drops.get();
@@ -5424,15 +5445,12 @@ mod tests {
                 assert_eq!(drops.get(), before + 1);
             }
 
-            // Duplicate key: the value is handed back and the stored one is untouched.
+            // Duplicate key: the supplied value is dropped and the stored one is untouched.
             let before = drops.get();
-            match tree.insert(7, DropTracker::new(&drops)) {
-                Err(InsertError::DuplicateKey(v)) => {
-                    assert_eq!(drops.get(), before);
-                    drop(v);
-                }
-                _ => panic!("duplicate insert must fail"),
-            }
+            assert_eq!(
+                tree.insert(7, DropTracker::new(&drops)).err(),
+                Some(InsertError::DuplicateKey),
+            );
             assert_eq!(drops.get(), before + 1);
 
             // Remove half in random order: merges and rotations.
@@ -5487,28 +5505,28 @@ mod tests {
         let mid = num_keys / 2;
         let last = num_keys - 1;
 
-        assert_eq!(tree.insert(mid, 999), Err(InsertError::DuplicateKey(999)));
+        assert_eq!(tree.insert(mid, 999).err(), Some(InsertError::DuplicateKey));
         {
             // Hint at the key itself; on failure the cursor is unchanged.
             let mut c = tree.find_mut(&mid);
-            assert_eq!(c.insert(mid, 998), Err(InsertError::DuplicateKey(998)));
+            assert_eq!(c.insert(mid, 998), Err(InsertError::DuplicateKey));
             assert_eq!(c.key(), Some(mid));
         }
         {
             // Tail hint with the last key.
             let mut c = tree.end_mut();
-            assert_eq!(c.insert(last, 997), Err(InsertError::DuplicateKey(997)));
+            assert_eq!(c.insert(last, 997), Err(InsertError::DuplicateKey));
         }
         {
             // Head hint with the first key.
             let mut c = tree.first_mut();
-            assert_eq!(c.insert(0, 996), Err(InsertError::DuplicateKey(996)));
+            assert_eq!(c.insert(0, 996), Err(InsertError::DuplicateKey));
             assert_eq!(c.key(), Some(0));
         }
         {
             // Hint just past the key.
             let mut c = tree.upper_bound_mut(&mid);
-            assert_eq!(c.insert(mid, 995), Err(InsertError::DuplicateKey(995)));
+            assert_eq!(c.insert(mid, 995), Err(InsertError::DuplicateKey));
             assert_eq!(c.key(), Some(mid + 1));
         }
 
@@ -5519,8 +5537,7 @@ mod tests {
         assert_eq!(after, before);
     }
 
-    /// Duplicate keys are rejected by plain and hinted insertion with the value handed back and the
-    /// tree unchanged.
+    /// Duplicate keys are rejected by plain and hinted insertion and leave the tree unchanged.
     #[test]
     fn duplicate_key_rejected() {
         check_duplicates_rejected(100);
@@ -7223,36 +7240,30 @@ mod tests {
         assert_eq!(items(&tree), model.into_iter().collect::<Vec<_>>());
     }
 
-    /// `insert_value` of a key that is present fails with `DuplicateKey` and hands the value back,
-    /// leaving the tree unchanged, in a single leaf and in a tree of more levels.
+    /// `insert_value` of a key that is present fails with `DuplicateKey`, leaving the tree
+    /// unchanged, in a single leaf and in a tree of more levels.
     #[test]
-    fn insert_value_duplicate_key_returns_the_value() {
+    fn insert_value_duplicate_key_fails() {
         let alloc = HeapTestingAllocator::new();
         for count in [3, 1500] {
             let mut tree = build_tree(&alloc, count);
             let before = items(&tree);
             for key in [10, 10 + 2 * (count - 1), 10 + 2 * (count / 2)] {
-                match tree.insert_value(key, 777) {
-                    Err(InsertError::DuplicateKey(value)) => assert_eq!(value, 777),
-                    _ => panic!("expected DuplicateKey for key {key}"),
-                }
+                assert_eq!(tree.insert_value(key, 777), Err(InsertError::DuplicateKey));
             }
             assert!(tree.debug_validate_tree());
             assert_eq!(items(&tree), before);
         }
     }
 
-    /// `insert_value` that needs an allocation that fails returns `OutOfMemory` with the value, and
-    /// leaves the tree unchanged, for an empty tree and for a tree that must split.
+    /// `insert_value` that needs an allocation that fails returns `OutOfMemory`, leaving the tree
+    /// unchanged, for an empty tree and for a tree that must split.
     #[test]
-    fn insert_value_out_of_memory_returns_the_value() {
+    fn insert_value_out_of_memory_fails() {
         let alloc = HeapTestingAllocator::new();
         let mut empty = TestTree::<u64, u64>::new(&alloc);
         alloc.set_fail();
-        match empty.insert_value(1, 555) {
-            Err(InsertError::OutOfMemory(value)) => assert_eq!(value, 555),
-            _ => panic!("expected OutOfMemory for an empty tree"),
-        }
+        assert_eq!(empty.insert_value(1, 555), Err(InsertError::OutOfMemory));
         assert!(empty.is_empty());
         alloc.set_succeed();
 
@@ -7269,12 +7280,11 @@ mod tests {
                     Ok(()) => {
                         model.insert(key, 888);
                     }
-                    Err(InsertError::OutOfMemory(value)) => {
-                        assert_eq!(value, 888);
+                    Err(InsertError::OutOfMemory) => {
                         failed = true;
                         break;
                     }
-                    Err(InsertError::DuplicateKey(_)) => panic!("unexpected DuplicateKey"),
+                    Err(InsertError::DuplicateKey) => panic!("unexpected DuplicateKey"),
                 }
             }
             alloc.set_succeed();
@@ -7307,7 +7317,9 @@ mod tests {
     // ---------------------------------------------------------------------------------------------
 
     /// Returns the number of levels of `tree`, which is 0 if it is empty.
-    fn levels(tree: &TestTree<'_, u64, u64>) -> usize {
+    fn levels<V, const C: bool>(
+        tree: &BTree<u64, V, NoopObserver, &HeapTestingAllocator, DEFAULT_NODE_SIZE, C>,
+    ) -> usize {
         let mut levels = 0;
         let mut node = tree.root;
         while let Some(current) = node {
@@ -7489,5 +7501,63 @@ mod tests {
     #[test]
     fn remove_key_down_to_single_leaf() {
         check_remove_down_to_single_leaf(true);
+    }
+
+    /// `insert_value` and `CursorMut::insert` drop the rejected value on both `OutOfMemory` and
+    /// `DuplicateKey`.
+    #[test]
+    fn insert_drops_value_on_error() {
+        let alloc = HeapTestingAllocator::new();
+        let log = RefCell::new(Vec::new());
+        let mut tree = UncheckedTree::<u64, DropLogger<'_>>::new(&alloc);
+
+        // OutOfMemory on an empty tree.
+        alloc.set_fail();
+        assert_eq!(
+            tree.insert_value(1, DropLogger { key: 10, log: &log, panic_on_drop: false }),
+            Err(InsertError::OutOfMemory)
+        );
+        assert_eq!(*log.borrow(), vec![10]);
+        alloc.set_succeed();
+
+        // DuplicateKey on a single leaf and via CursorMut::insert.
+        assert_eq!(
+            tree.insert_value(2, DropLogger { key: 20, log: &log, panic_on_drop: false }),
+            Ok(())
+        );
+        assert_eq!(
+            tree.insert_value(2, DropLogger { key: 21, log: &log, panic_on_drop: false }),
+            Err(InsertError::DuplicateKey)
+        );
+        let mut cursor = tree.first_mut();
+        assert_eq!(
+            cursor.insert(2, DropLogger { key: 22, log: &log, panic_on_drop: false }),
+            Err(InsertError::DuplicateKey)
+        );
+        assert_eq!(cursor.get().map(|(k, v)| (k, v.key)), Some((2, 20)));
+        assert_eq!(*log.borrow(), vec![10, 21, 22]);
+
+        // OutOfMemory when splitting via CursorMut::insert.
+        let mut i = 10u64;
+        while tree.insert_value(i, DropLogger { key: 100, log: &log, panic_on_drop: false }).is_ok()
+            && levels(&tree) == 1
+        {
+            i += 10;
+        }
+        // Fill until the next insert needs a split, then fail allocation.
+        let mut cursor = tree.last_mut();
+        alloc.set_fail();
+        let mut oom_key = None;
+        for k in (i + 1)..(i + 200) {
+            if let Err(err) = cursor
+                .insert(k, DropLogger { key: 200 + k as u32, log: &log, panic_on_drop: false })
+            {
+                assert_eq!(err, InsertError::OutOfMemory);
+                oom_key = Some(200 + k as u32);
+                break;
+            }
+        }
+        alloc.set_succeed();
+        assert_eq!(log.borrow().last().copied(), oom_key);
     }
 }

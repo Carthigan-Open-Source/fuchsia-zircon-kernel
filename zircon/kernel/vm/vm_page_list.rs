@@ -1215,11 +1215,11 @@ fn insert_node(
     let node_ptr = VmPlnOwner::as_ptr(&node).cast_mut();
     match cursor.insert(offset, node) {
         Ok(()) => NonNull::new(node_ptr),
-        Err(InsertError::OutOfMemory(_)) => {
+        Err(InsertError::OutOfMemory) => {
             core::hint::cold_path();
             None
         }
-        Err(InsertError::DuplicateKey(_)) => {
+        Err(InsertError::DuplicateKey) => {
             core::hint::cold_path();
             debug_assert!(false, "page list node already present at offset {offset:#x}");
             None

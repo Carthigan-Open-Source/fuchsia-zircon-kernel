@@ -119,25 +119,27 @@ impl<K, V> Observer<K, V> for NoopObserver {
     fn fold(_: (), _: ()) {}
 }
 
-/// An insertion failure returns ownership of the supplied value.
+/// Reason an insertion failed. The supplied value is dropped on failure so
+/// `Result<(), InsertError>` stays 1 byte: returning a large value would need an `sret` pointer.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InsertError<V> {
+pub enum InsertError {
     /// Allocation failed, or the fixed eight-entry path would overflow.
-    OutOfMemory(V),
+    OutOfMemory,
     /// An entry with the same key already exists in the tree.
-    DuplicateKey(V),
+    DuplicateKey,
 }
 
-impl<V> fmt::Display for InsertError<V> {
+impl fmt::Display for InsertError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OutOfMemory(_) => f.write_str("out of memory or tree depth limit reached"),
-            Self::DuplicateKey(_) => f.write_str("duplicate key"),
+            Self::OutOfMemory => f.write_str("out of memory or tree depth limit reached"),
+            Self::DuplicateKey => f.write_str("duplicate key"),
         }
     }
 }
 
-impl<V: fmt::Debug> core::error::Error for InsertError<V> {}
+impl core::error::Error for InsertError {}
 
 /// A key and its slot: a custom type rather than a pair, for readability. The slot holds
 /// the value in a leaf node and the child link in an intermediate node. `Item` has no `Drop` and
