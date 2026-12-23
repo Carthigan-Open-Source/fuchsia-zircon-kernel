@@ -38,8 +38,8 @@ void EntropyHandoff::AddEntropy(ktl::span<ktl::byte> payload) {
 #endif
 }
 
-void EntropyHandoff::AddEntropy(BootOptions& options) {
-  ktl::string_view cmdline_entropy{options.entropy_mixin};
+void EntropyHandoff::AddEntropy(RedactedHex& entropy_mixin) {
+  ktl::string_view cmdline_entropy{entropy_mixin};
 
   if (cmdline_entropy.empty()) {
     return;
@@ -54,19 +54,24 @@ void EntropyHandoff::AddEntropy(BootOptions& options) {
 
   size_t digest_size = pool_.AddFromDigest(ktl::span<const uint8_t>(
       reinterpret_cast<const uint8_t*>(cmdline_entropy.data()), cmdline_entropy.size()));
-  mandatory_memset(options.entropy_mixin.hex.data(), 'x', options.entropy_mixin.hex.size());
+  mandatory_memset(entropy_mixin.hex.data(), 'x', entropy_mixin.hex.size());
   size_t added_entropy = ktl::min(cmdline_entropy.size() / 2, digest_size);
   if (added_entropy >= crypto::kMinEntropyBytes) {
     has_valid_item_ = true;
   }
 }
 
-ktl::optional<crypto::EntropyPool> EntropyHandoff::Take(const BootOptions& options) && {
+void EntropyHandoff::AddEntropy(BootOptions& options) {
+  require_cmdline_ |= options.cprng_seed_require_cmdline;
+  AddEntropy(options.entropy_mixin);
+}
+
+ktl::optional<crypto::EntropyPool> EntropyHandoff::Take() && {
   if (HasEnoughEntropy()) {
     return ktl::move(pool_);
   }
 
-  if (options.cprng_seed_require_cmdline) {
+  if (require_cmdline_) {
     ZX_PANIC(
         "ZBI_TYPE_SECURE_ENTROPY zbi item or 'kernel.mixin-entropy' command line option did not "
         "provide enough entropy.");

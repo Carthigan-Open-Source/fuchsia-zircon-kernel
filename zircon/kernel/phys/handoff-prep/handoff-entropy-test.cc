@@ -6,7 +6,7 @@
 
 #include "handoff-entropy.h"
 
-#include <lib/boot-options/boot-options.h>
+#include <lib/boot-options/types.h>
 #include <lib/crypto/entropy_pool.h>
 #include <lib/unittest/unittest.h>
 #include <lib/zbitl/image.h>
@@ -28,7 +28,6 @@ namespace {
 
 bool ValidZbiItem() {
   BEGIN_TEST;
-  static BootOptions options;
   crypto::EntropyPool zero_pool = {};
 
   ktl::array<uint8_t, crypto::kMinEntropyBytes> entropy = {1, 2, 3};
@@ -41,13 +40,12 @@ bool ValidZbiItem() {
   auto payload = ktl::as_writable_bytes(ktl::span<uint8_t>(entropy));
 
   EntropyHandoff handoff;
-  options.cprng_seed_require_cmdline = false;
   handoff.AddEntropy(payload);
   ASSERT_TRUE(memcmp(payload.data(), zero_pool.contents().data(), payload.size()) == 0);
 
   // Check non-zero
   ASSERT_TRUE(handoff.HasEnoughEntropy());
-  auto pool_or = ktl::move(handoff).Take(options);
+  auto pool_or = ktl::move(handoff).Take();
   ASSERT_TRUE(pool_or);
   ASSERT_TRUE(memcmp(pool_or->contents().data(), zero_pool.contents().data(),
                      pool_or->contents().size()) != 0);
@@ -56,7 +54,6 @@ bool ValidZbiItem() {
 
 bool SmallZbiItem() {
   BEGIN_TEST;
-  static BootOptions options;
   crypto::EntropyPool zero_pool = {};
 
   ktl::array<uint8_t, crypto::kMinEntropyBytes - 1> entropy = {1, 2, 3};
@@ -64,34 +61,33 @@ bool SmallZbiItem() {
   auto payload = ktl::as_writable_bytes(ktl::span<uint8_t>(entropy));
 
   EntropyHandoff handoff;
-  options.cprng_seed_require_cmdline = false;
   handoff.AddEntropy(payload);
 
   ASSERT_FALSE(handoff.HasEnoughEntropy());
-  auto pool_or = ktl::move(handoff).Take(options);
+  auto pool_or = ktl::move(handoff).Take();
   ASSERT_FALSE(pool_or);
   END_TEST;
 }
 
 bool ValidCmdlineItem() {
   BEGIN_TEST;
-  static BootOptions options;
+  RedactedHex entropy_mixin;
   crypto::EntropyPool zero_pool = {};
 
-  memcpy(options.entropy_mixin.hex.data(), "0123456789ABCDEF0123456789ABCDEF", 32);
-  memcpy(options.entropy_mixin.hex.data() + 32, "0123456789ABCDEF0123456789ABCDEF", 32);
-  options.entropy_mixin.len = 64;
+  memcpy(entropy_mixin.hex.data(), "0123456789ABCDEF0123456789ABCDEF", 32);
+  memcpy(entropy_mixin.hex.data() + 32, "0123456789ABCDEF0123456789ABCDEF", 32);
+  entropy_mixin.len = 64;
 
   EntropyHandoff handoff;
-  handoff.AddEntropy(options);
+  handoff.AddEntropy(entropy_mixin);
 
   for (size_t i = 0; i < 64; ++i) {
-    EXPECT_EQ(options.entropy_mixin.hex[i], 'x');
+    EXPECT_EQ(entropy_mixin.hex[i], 'x');
   }
 
   // Check non-zero
   ASSERT_TRUE(handoff.HasEnoughEntropy());
-  auto pool_or = ktl::move(handoff).Take(options);
+  auto pool_or = ktl::move(handoff).Take();
   ASSERT_TRUE(pool_or);
   ASSERT_TRUE(memcmp(pool_or->contents().data(), zero_pool.contents().data(),
                      pool_or->contents().size()) != 0);
@@ -100,20 +96,20 @@ bool ValidCmdlineItem() {
 
 bool SmallCmdlineItem() {
   BEGIN_TEST;
-  static BootOptions options;
+  RedactedHex entropy_mixin;
   crypto::EntropyPool zero_pool = {};
 
-  memcpy(options.entropy_mixin.hex.data(), "0123456789ABCDEF0123456789ABCDE", 31);
-  options.entropy_mixin.len = 31;
+  memcpy(entropy_mixin.hex.data(), "0123456789ABCDEF0123456789ABCDE", 31);
+  entropy_mixin.len = 31;
 
   EntropyHandoff handoff;
-  handoff.AddEntropy(options);
+  handoff.AddEntropy(entropy_mixin);
 
   for (size_t i = 0; i < 64; ++i) {
-    EXPECT_EQ(options.entropy_mixin.hex[i], 'x');
+    EXPECT_EQ(entropy_mixin.hex[i], 'x');
   }
   ASSERT_FALSE(handoff.HasEnoughEntropy());
-  auto pool_or = ktl::move(handoff).Take(options);
+  auto pool_or = ktl::move(handoff).Take();
   ASSERT_FALSE(pool_or);
   END_TEST;
 }
