@@ -5,6 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::current::current_get;
+use super::handle::assert_no_queue_lock_held;
 use super::{
     THREAD_FLAG_DETACHED, THREAD_FLAG_FREE_STRUCT, THREAD_FLAG_IDLE, THREAD_FLAG_VCPU, Thread,
     ThreadListLockClass, for_each_thread_raw,
@@ -29,7 +30,9 @@ impl Thread {
     ///
     /// If `full` is true then a multi-line verbose dump of much information is performed, otherwise
     /// a single short summary line is dumped.
+    #[inline(never)]
     pub fn dump(&self, full: bool) {
+        assert_no_queue_lock_held("Thread::dump");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             _guard,
             self,
@@ -231,7 +234,9 @@ impl Thread {
     ///
     /// `out_bt` will be `reset()` prior to be filled in and if a backtrace cannot be
     /// obtained, it will be left empty.
+    #[inline(never)]
     pub fn get_backtrace(&self, out_bt: &mut Backtrace) {
+        assert_no_queue_lock_held("Thread::get_backtrace");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
