@@ -16,12 +16,13 @@ use ksync::{KMutex, guarded, lock};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_INTERRUPT_RIGHTS, ZX_INTERRUPT_VIRTUAL, ZX_OBJ_TYPE_INTERRUPT,
-    ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, zx_info_interrupt_t, zx_instant_boot_t, zx_koid_t,
-    zx_rights_t, zx_time_t,
+    ZX_DEFAULT_INTERRUPT_RIGHTS, ZX_INTERRUPT_VIRTUAL, ZX_VIRTUAL_INTERRUPT_UNTRIGGERED,
+    zx_info_interrupt_t, zx_instant_boot_t, zx_koid_t, zx_rights_t, zx_time_t,
 };
 
-use super::dispatcher::{Dispatcher, free_exposed};
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher, free_exposed,
+};
 use super::interrupt_event_dispatcher::InterruptEventDispatcher;
 use super::msi_interrupt_dispatcher::MsiInterruptDispatcher;
 use super::port_dispatcher::{PortDispatcher, PortInterruptPacket};
@@ -238,6 +239,7 @@ unsafe impl Sync for InterruptDispatcherState {}
 
 impl InterruptDispatcherState {
     /// Creates a pin-initializer for `InterruptDispatcherState`.
+    #[inline]
     fn init(flags: u32, options: u32) -> impl PinInit<Self, Infallible> {
         DISPATCHER_INTERRUPT_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -429,30 +431,31 @@ impl InterruptDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Dispatcher for hardware, MSI, and virtual interrupts.
-    pub struct InterruptDispatcher,
-    InterruptDispatcherState,
-    ZX_OBJ_TYPE_INTERRUPT
-);
+/// Dispatcher for hardware, MSI, and virtual interrupts.
+pub type InterruptDispatcher = TypedDispatcher<InterruptDispatcherState>;
 
-impl InterruptDispatcher {
-    pub(crate) const IS_WAITABLE: bool = true;
-}
+// SAFETY: `InterruptDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_INTERRUPT` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)`
+// consistently returns `&self.lock`, the single mutex exclusively guarding signal/observer state,
+// without acquiring locks or blocking.
+unsafe impl DispatcherState for InterruptDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Interrupt;
+    const IS_WAITABLE: bool = true;
+    type LockClass = InterruptDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for InterruptDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
     fn extra_user_signals(&self) -> zx_types::zx_signals_t {
-        if self.state().is_virtual() { zx_types::ZX_VIRTUAL_INTERRUPT_UNTRIGGERED } else { 0 }
+        if self.is_virtual() { ZX_VIRTUAL_INTERRUPT_UNTRIGGERED } else { 0 }
     }
 
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &InterruptDispatcher) {
+        InterruptDispatcher::on_zero_handles(disp);
     }
 }
 

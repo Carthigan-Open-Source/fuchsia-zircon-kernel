@@ -17,13 +17,13 @@ use ksync::{KMutex, guarded, kcell_init};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_PAGER, ZX_PAGER_OP_DIRTY, ZX_PAGER_OP_FAIL,
-    ZX_PAGER_OP_WRITEBACK_BEGIN, ZX_PAGER_OP_WRITEBACK_END, ZX_PAGER_RESET_VMO_STATS,
-    ZX_RIGHT_ATTACH_VMO, ZX_RIGHT_INSPECT, ZX_RIGHT_MANAGE_VMO, ZX_RIGHT_TRANSFER,
-    ZX_VMO_DIRTY_RANGE_IS_ZERO, ZX_VMO_TRAP_DIRTY, zx_pager_vmo_stats_t, zx_rights_t, zx_status_t,
-    zx_vaddr_t, zx_vmo_dirty_range_t,
+    ZX_MAX_NAME_LEN, ZX_PAGER_OP_DIRTY, ZX_PAGER_OP_FAIL, ZX_PAGER_OP_WRITEBACK_BEGIN,
+    ZX_PAGER_OP_WRITEBACK_END, ZX_PAGER_RESET_VMO_STATS, ZX_RIGHT_ATTACH_VMO, ZX_RIGHT_INSPECT,
+    ZX_RIGHT_MANAGE_VMO, ZX_RIGHT_TRANSFER, ZX_VMO_DIRTY_RANGE_IS_ZERO, ZX_VMO_TRAP_DIRTY,
+    zx_pager_vmo_stats_t, zx_rights_t, zx_status_t, zx_vaddr_t, zx_vmo_dirty_range_t,
 };
 
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::pager_proxy::{PagerProxy, PagerProxyMtxTokenGuard};
 use super::port_dispatcher::PortDispatcher;
 use super::{KernelHandle, Name};
@@ -70,6 +70,7 @@ unsafe impl Sync for PagerDispatcherState {}
 
 impl PagerDispatcherState {
     /// Initializes the `PagerDispatcherState`.
+    #[inline]
     fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_PAGER_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -94,25 +95,26 @@ impl PinnedDrop for PagerDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Dispatcher for a userspace pager service.
-    pub struct PagerDispatcher,
-    PagerDispatcherState,
-    ZX_OBJ_TYPE_PAGER
-);
+/// Dispatcher for a userspace pager service.
+pub type PagerDispatcher = TypedDispatcher<PagerDispatcherState>;
 
-impl PagerDispatcher {
-    pub(crate) const IS_WAITABLE: bool = false;
-}
+// SAFETY: `PagerDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PAGER` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for PagerDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Pager;
+    const IS_WAITABLE: bool = false;
+    type LockClass = PagerDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for PagerDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &PagerDispatcher) {
+        PagerDispatcher::on_zero_handles(disp);
     }
 }
 

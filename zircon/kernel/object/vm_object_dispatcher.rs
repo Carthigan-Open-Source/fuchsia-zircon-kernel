@@ -4,7 +4,9 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{Dispatcher, DispatcherOps, free_exposed};
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher, free_exposed,
+};
 use super::handle::KernelHandle;
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
@@ -29,15 +31,14 @@ use zx_types::{
     ZX_DEFAULT_VMO_RIGHTS, ZX_INFO_VMO_CONTIGUOUS, ZX_INFO_VMO_DISCARDABLE, ZX_INFO_VMO_IMMUTABLE,
     ZX_INFO_VMO_IS_COW_CLONE, ZX_INFO_VMO_PAGER_BACKED, ZX_INFO_VMO_RESIZABLE,
     ZX_INFO_VMO_TYPE_PAGED, ZX_INFO_VMO_VIA_HANDLE, ZX_INFO_VMO_VIA_IOB_HANDLE,
-    ZX_INFO_VMO_VIA_MAPPING, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_VMO, ZX_RIGHT_READ,
-    ZX_RIGHT_RESIZE, ZX_RIGHT_WRITE, ZX_VMO_CHILD_REFERENCE, ZX_VMO_CHILD_RESIZABLE,
-    ZX_VMO_CHILD_SLICE, ZX_VMO_CHILD_SNAPSHOT, ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE,
-    ZX_VMO_CHILD_SNAPSHOT_MODIFIED, ZX_VMO_DISCARDABLE, ZX_VMO_OP_ALWAYS_NEED,
-    ZX_VMO_OP_CACHE_CLEAN, ZX_VMO_OP_CACHE_CLEAN_INVALIDATE, ZX_VMO_OP_CACHE_INVALIDATE,
-    ZX_VMO_OP_CACHE_SYNC, ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_DONT_NEED,
-    ZX_VMO_OP_LOCK, ZX_VMO_OP_PREFETCH, ZX_VMO_OP_TRY_LOCK, ZX_VMO_OP_UNLOCK, ZX_VMO_OP_ZERO,
-    ZX_VMO_RESIZABLE, ZX_VMO_UNBOUNDED, ZX_VMO_ZERO_CHILDREN, zx_info_vmo_t, zx_koid_t,
-    zx_rights_t,
+    ZX_INFO_VMO_VIA_MAPPING, ZX_KOID_INVALID, ZX_MAX_NAME_LEN, ZX_RIGHT_READ, ZX_RIGHT_RESIZE,
+    ZX_RIGHT_WRITE, ZX_VMO_CHILD_REFERENCE, ZX_VMO_CHILD_RESIZABLE, ZX_VMO_CHILD_SLICE,
+    ZX_VMO_CHILD_SNAPSHOT, ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE, ZX_VMO_CHILD_SNAPSHOT_MODIFIED,
+    ZX_VMO_DISCARDABLE, ZX_VMO_OP_ALWAYS_NEED, ZX_VMO_OP_CACHE_CLEAN,
+    ZX_VMO_OP_CACHE_CLEAN_INVALIDATE, ZX_VMO_OP_CACHE_INVALIDATE, ZX_VMO_OP_CACHE_SYNC,
+    ZX_VMO_OP_COMMIT, ZX_VMO_OP_DECOMMIT, ZX_VMO_OP_DONT_NEED, ZX_VMO_OP_LOCK, ZX_VMO_OP_PREFETCH,
+    ZX_VMO_OP_TRY_LOCK, ZX_VMO_OP_UNLOCK, ZX_VMO_OP_ZERO, ZX_VMO_RESIZABLE, ZX_VMO_UNBOUNDED,
+    ZX_VMO_ZERO_CHILDREN, zx_info_vmo_t, zx_koid_t, zx_rights_t,
 };
 
 const LOCAL_TRACE: u32 = 0;
@@ -126,39 +127,40 @@ impl PinnedDrop for VmObjectDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct VmObjectDispatcher,
-    VmObjectDispatcherState,
-    ZX_OBJ_TYPE_VMO
-);
+pub type VmObjectDispatcher = TypedDispatcher<VmObjectDispatcherState>;
 
-impl VmObjectDispatcher {
-    pub(crate) const IS_WAITABLE: bool = true;
-}
+// SAFETY: `VmObjectDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_VMO` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for VmObjectDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::VmObject;
+    const IS_WAITABLE: bool = true;
+    type LockClass = VmObjectDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for VmObjectDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &VmObjectDispatcher) {
+        VmObjectDispatcher::on_zero_handles(disp);
     }
 
     #[inline]
     fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        self.state().canary.assert();
-        self.vmo().get_name_into_bytes(out_name);
+        disp: &VmObjectDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        disp.state().canary.assert();
+        disp.vmo().get_name_into_bytes(out_name);
         Ok(())
     }
 
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name_from_bytes(self, name)
+    fn set_name(disp: &VmObjectDispatcher, name: &[u8]) -> Result<(), Status> {
+        disp.set_name_from_bytes(name)
     }
 }
 
@@ -292,8 +294,8 @@ impl VmObjectDispatcher {
     /// `observer` must point to the `child_observer` field of a live [`VmObjectDispatcher`]
     /// allocated via `allocate_exposed`.
     unsafe fn on_zero_child_observer(observer: *const VmObjectChildObserver) {
-        let offset = core::mem::offset_of!(Self, state)
-            + core::mem::offset_of!(VmObjectDispatcherState, child_observer);
+        let offset =
+            Self::STATE_OFFSET + core::mem::offset_of!(VmObjectDispatcherState, child_observer);
         let disp_ptr =
             core::ptr::with_exposed_provenance::<Self>(observer.addr().wrapping_sub(offset));
         // SAFETY: Caller guarantees `observer` points to `child_observer` inside a live

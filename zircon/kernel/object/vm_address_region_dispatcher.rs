@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::handle::KernelHandle;
 use crate::counters::define_kcounter;
 use crate::kernel::types::VAddr;
@@ -23,14 +24,14 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_VMAR_RIGHTS, ZX_OBJ_TYPE_VMAR, ZX_RIGHT_EXECUTE, ZX_RIGHT_OP_CHILDREN,
-    ZX_RIGHT_READ, ZX_RIGHT_WRITE, ZX_VM_ALIGN_BASE, ZX_VM_ALLOW_FAULTS, ZX_VM_CAN_MAP_EXECUTE,
-    ZX_VM_CAN_MAP_READ, ZX_VM_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_WRITE, ZX_VM_COMPACT,
-    ZX_VM_FAULT_BEYOND_STREAM_SIZE, ZX_VM_OFFSET_IS_UPPER_LIMIT, ZX_VM_PERM_EXECUTE,
-    ZX_VM_PERM_READ, ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED, ZX_VM_PERM_WRITE,
-    ZX_VM_REQUIRE_NON_RESIZABLE, ZX_VM_SPECIFIC, ZX_VM_SPECIFIC_OVERWRITE, ZX_VMAR_OP_ALWAYS_NEED,
-    ZX_VMAR_OP_COMMIT, ZX_VMAR_OP_DECOMMIT, ZX_VMAR_OP_DONT_NEED, ZX_VMAR_OP_MAP_RANGE,
-    ZX_VMAR_OP_PREFETCH, ZX_VMAR_OP_ZERO, zx_info_vmar_t, zx_rights_t,
+    ZX_DEFAULT_VMAR_RIGHTS, ZX_RIGHT_EXECUTE, ZX_RIGHT_OP_CHILDREN, ZX_RIGHT_READ, ZX_RIGHT_WRITE,
+    ZX_VM_ALIGN_BASE, ZX_VM_ALLOW_FAULTS, ZX_VM_CAN_MAP_EXECUTE, ZX_VM_CAN_MAP_READ,
+    ZX_VM_CAN_MAP_SPECIFIC, ZX_VM_CAN_MAP_WRITE, ZX_VM_COMPACT, ZX_VM_FAULT_BEYOND_STREAM_SIZE,
+    ZX_VM_OFFSET_IS_UPPER_LIMIT, ZX_VM_PERM_EXECUTE, ZX_VM_PERM_READ,
+    ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED, ZX_VM_PERM_WRITE, ZX_VM_REQUIRE_NON_RESIZABLE,
+    ZX_VM_SPECIFIC, ZX_VM_SPECIFIC_OVERWRITE, ZX_VMAR_OP_ALWAYS_NEED, ZX_VMAR_OP_COMMIT,
+    ZX_VMAR_OP_DECOMMIT, ZX_VMAR_OP_DONT_NEED, ZX_VMAR_OP_MAP_RANGE, ZX_VMAR_OP_PREFETCH,
+    ZX_VMAR_OP_ZERO, zx_info_vmar_t, zx_rights_t,
 };
 
 define_kcounter!(DISPATCHER_VMAR_CREATE_COUNT, "dispatcher.vmar.create", Sum);
@@ -132,20 +133,20 @@ impl PinnedDrop for VmAddressRegionDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct VmAddressRegionDispatcher,
-    VmAddressRegionDispatcherState,
-    ZX_OBJ_TYPE_VMAR
-);
+pub type VmAddressRegionDispatcher = TypedDispatcher<VmAddressRegionDispatcherState>;
 
-impl VmAddressRegionDispatcher {
-    pub(crate) const IS_WAITABLE: bool = false;
-}
+// SAFETY: `VmAddressRegionDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_VMAR` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for VmAddressRegionDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::VmAddressRegion;
+    const IS_WAITABLE: bool = false;
+    type LockClass = VmAddressRegionDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for VmAddressRegionDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

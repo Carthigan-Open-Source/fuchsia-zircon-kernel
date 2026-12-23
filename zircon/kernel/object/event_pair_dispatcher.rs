@@ -4,9 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{
-    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState, define_peered_dispatcher,
-};
+use super::dispatcher::{PeerHolder, PeerHolderMuClass, PeeredState, define_peered_dispatcher};
 use super::handle::KernelHandle;
 use crate::counters::define_kcounter;
 use core::convert::Infallible;
@@ -35,6 +33,7 @@ pub struct EventPairDispatcherState {
 }
 
 impl EventPairDispatcherState {
+    #[inline]
     pub fn init(holder: RefPtr<PeerHolder<EventPairDispatcher>>) -> impl PinInit<Self, Infallible> {
         DISPATCHER_EVENTPAIR_CREATE_COUNT.add(1);
         pin_init!(Self {

@@ -10,10 +10,10 @@ use fbl::Canary;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS, ZX_OBJ_TYPE_SUSPEND_TOKEN, zx_rights_t};
+use zx_types::{ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS, zx_rights_t};
 
 use super::KernelHandle;
-use super::dispatcher::Dispatcher;
+use super::dispatcher::{Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher};
 use super::process_dispatcher::ProcessDispatcher;
 use super::thread_dispatcher::ThreadDispatcher;
 
@@ -82,6 +82,7 @@ pub struct SuspendTokenDispatcherState {
 
 impl SuspendTokenDispatcherState {
     /// Initializes the `SuspendTokenDispatcherState`.
+    #[inline]
     fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_SUSPEND_TOKEN_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -111,27 +112,27 @@ impl PinnedDrop for SuspendTokenDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// A SuspendTokenDispatcher suspends a process or thread when created and resumes it when
-    /// destroyed.
-    pub struct SuspendTokenDispatcher,
-    SuspendTokenDispatcherState,
-    ZX_OBJ_TYPE_SUSPEND_TOKEN
-);
+/// A SuspendTokenDispatcher suspends a process or thread when created and resumes it when
+/// destroyed.
+pub type SuspendTokenDispatcher = TypedDispatcher<SuspendTokenDispatcherState>;
 
-impl SuspendTokenDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `SuspendTokenDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_SUSPEND_TOKEN` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)`
+// consistently returns `&self.lock`, the single mutex exclusively guarding signal/observer state,
+// without acquiring locks or blocking.
+unsafe impl DispatcherState for SuspendTokenDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::SuspendToken;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_SUSPEND_TOKEN_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = SuspendTokenDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for SuspendTokenDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &SuspendTokenDispatcher) {
+        SuspendTokenDispatcher::on_zero_handles(disp);
     }
 }
 
@@ -167,6 +168,9 @@ impl SuspendTokenDispatcher {
     }
 
     /// Callback invoked when all handles to this dispatcher are closed.
+    // Not inlined so `Dispatcher::on_zero_handles_dynamic` keeps all arms as pure tail calls
+    // without setting up a stack frame or spilling callee-saved registers on every handle close.
+    #[inline(never)]
     pub fn on_zero_handles(&self) {
         if let Some(task) = self.state().take_task() {
             resume_task(&task);

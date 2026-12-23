@@ -6,7 +6,9 @@
 
 use super::Name;
 use super::channel_dispatcher::ChannelDispatcher;
-use super::dispatcher::{Dispatcher, DispatcherOps, free_exposed};
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher, free_exposed,
+};
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
 use super::job_policy::JobPolicy;
@@ -36,7 +38,7 @@ use zx_status::Status;
 use zx_types::{
     ZX_DEFAULT_JOB_RIGHTS, ZX_EXCEPTION_CHANNEL_JOB_DEBUGGER_MAX_COUNT,
     ZX_EXCEPTION_CHANNEL_TYPE_JOB, ZX_EXCEPTION_CHANNEL_TYPE_JOB_DEBUGGER, ZX_JOB_NO_JOBS,
-    ZX_JOB_NO_PROCESSES, ZX_JOB_TERMINATED, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_JOB, ZX_OBJECT_SIGNAL_6,
+    ZX_JOB_NO_PROCESSES, ZX_JOB_TERMINATED, ZX_MAX_NAME_LEN, ZX_OBJECT_SIGNAL_6,
     ZX_POL_OVERRIDE_DENY, ZX_TASK_RETCODE_CRITICAL_PROCESS_KILL, ZX_TASK_RETCODE_OOM_KILL,
     ZX_TIMER_SLACK_CENTER, ZX_TIMER_SLACK_EARLY, ZX_TIMER_SLACK_LATE, zx_info_job_t,
     zx_info_task_runtime_t, zx_koid_t, zx_policy_basic_v1_t, zx_policy_basic_v2_t,
@@ -446,29 +448,25 @@ impl JobDispatcherStateLockTokenGuardMut<'_, '_> {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Implements the Job object kernel interface. Each Job has a parent
-    /// Job and zero or more child Jobs and zero or more Child processes. This
-    /// creates a DAG (tree) that connects every living task in the system.
-    /// This is critically important because of the bottoms up refcount nature of
-    /// the system in which the scheduler keeps alive the thread and the thread keeps
-    /// alive the process, so without the Job it would not be possible to enumerate
-    /// or control the tasks in the system for which there are no outstanding handles.
-    ///
-    /// The second important job of the Job is to apply policies that cannot otherwise
-    /// be easily enforced by capabilities, for example kernel object creation.
-    ///
-    /// The third one is to support exception propagation from the leaf tasks to
-    /// the root tasks.
-    ///
-    /// Obviously there is a special case for the 'root' Job whose parent is `None`
-    /// and in the current implementation will call platform_halt() when its process
-    /// and job count reaches zero. The root job is not exposed to user mode, instead
-    /// the single child Job of the root job is given to the userboot process.
-    pub struct JobDispatcher,
-    JobDispatcherState,
-    ZX_OBJ_TYPE_JOB
-);
+/// Implements the Job object kernel interface. Each Job has a parent
+/// Job and zero or more child Jobs and zero or more Child processes. This
+/// creates a DAG (tree) that connects every living task in the system.
+/// This is critically important because of the bottoms up refcount nature of
+/// the system in which the scheduler keeps alive the thread and the thread keeps
+/// alive the process, so without the Job it would not be possible to enumerate
+/// or control the tasks in the system for which there are no outstanding handles.
+///
+/// The second important job of the Job is to apply policies that cannot otherwise
+/// be easily enforced by capabilities, for example kernel object creation.
+///
+/// The third one is to support exception propagation from the leaf tasks to
+/// the root tasks.
+///
+/// Obviously there is a special case for the 'root' Job whose parent is `None`
+/// and in the current implementation will call platform_halt() when its process
+/// and job count reaches zero. The root job is not exposed to user mode, instead
+/// the single child Job of the root job is given to the userboot process.
+pub type JobDispatcher = TypedDispatcher<JobDispatcherState>;
 
 impl DoublyLinkedListContainable<JobDispatcher, JobDispatcherRawListTag> for JobDispatcher {
     /// The node through which the parent's raw `jobs` list links this job.
@@ -484,32 +482,33 @@ impl SinglyLinkedListContainable<JobDispatcher, JobDispatcherListTag> for JobDis
     }
 }
 
-impl JobDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_JOB_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
-
-impl crate::object::DispatcherImpl for JobDispatcher {
-    #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn get_related_koid(&self) -> zx_types::zx_koid_t {
-        Self::get_related_koid(self)
-    }
+// SAFETY: `JobDispatcher` is the unique concrete dispatcher type registered for `ZX_OBJ_TYPE_JOB`
+// (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently returns `&self.lock`,
+// the single mutex exclusively guarding signal/observer state, without acquiring locks or
+// blocking.
+unsafe impl DispatcherState for JobDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Job;
+    const IS_WAITABLE: bool = (zx_types::ZX_DEFAULT_JOB_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = JobDispatcherStateLockClass;
 
     #[inline]
-    fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name)
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name(self, name)
+    fn get_related_koid(disp: &JobDispatcher) -> zx_types::zx_koid_t {
+        JobDispatcher::get_related_koid(disp)
+    }
+
+    #[inline]
+    fn get_name(disp: &JobDispatcher, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
+        JobDispatcher::get_name(disp, out_name)
+    }
+
+    #[inline]
+    fn set_name(disp: &JobDispatcher, name: &[u8]) -> Result<(), Status> {
+        JobDispatcher::set_name(disp, name)
     }
 }
 

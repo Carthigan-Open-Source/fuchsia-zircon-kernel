@@ -11,10 +11,10 @@ use kalloc::Box;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_IOMMU_RIGHTS, ZX_OBJ_TYPE_IOMMU, zx_rights_t};
+use zx_types::{ZX_DEFAULT_IOMMU_RIGHTS, zx_rights_t};
 
 use super::KernelHandle;
-use super::dispatcher::define_dispatcher;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use crate::iommu::Iommu;
 
 define_kcounter!(DISPATCHER_IOMMU_CREATE_COUNT, "dispatcher.iommu.create", Sum);
@@ -37,6 +37,7 @@ pub struct IommuDispatcherState {
 
 impl IommuDispatcherState {
     /// Initializes the `IommuDispatcherState`.
+    #[inline]
     fn init(iommu: Iommu) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_IOMMU_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -61,21 +62,20 @@ impl PinnedDrop for IommuDispatcherState {
     }
 }
 
-define_dispatcher!(
-    pub struct IommuDispatcher,
-    IommuDispatcherState,
-    ZX_OBJ_TYPE_IOMMU
-);
+pub type IommuDispatcher = TypedDispatcher<IommuDispatcherState>;
 
-impl IommuDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_IOMMU_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `IommuDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_IOMMU` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for IommuDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Iommu;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_IOMMU_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = IommuDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for IommuDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

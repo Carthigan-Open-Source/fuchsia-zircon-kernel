@@ -12,8 +12,8 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_CLOCK_MONOTONIC, ZX_DEFAULT_TIMER_RIGHTS, ZX_OBJ_TYPE_TIMER, ZX_TIMER_SIGNALED, zx_clock_t,
-    zx_duration_t, zx_rights_t, zx_time_t,
+    ZX_CLOCK_MONOTONIC, ZX_DEFAULT_TIMER_RIGHTS, ZX_TIMER_SIGNALED, zx_clock_t, zx_duration_t,
+    zx_rights_t, zx_time_t,
 };
 
 use crate::kernel::deadline::{Deadline, SlackMode, TimerSlack};
@@ -23,7 +23,8 @@ use crate::platform_rs::timer::{
     DurationUnknown, InstantUnknown, current_boot_time, current_mono_time,
 };
 
-use super::{DispatcherOps, KernelHandle};
+use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 
 /// Timer IRQ callback that enqueues the timer's low-latency DPC.
 ///
@@ -105,6 +106,7 @@ unsafe impl Send for TimerDispatcherState {}
 unsafe impl Sync for TimerDispatcherState {}
 
 impl TimerDispatcherState {
+    #[inline]
     fn init(
         dispatcher: *const TimerDispatcher,
         options: u32,
@@ -135,25 +137,25 @@ impl PinnedDrop for TimerDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct TimerDispatcher,
-    TimerDispatcherState,
-    ZX_OBJ_TYPE_TIMER
-);
+pub type TimerDispatcher = TypedDispatcher<TimerDispatcherState>;
 
-impl TimerDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_TIMER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `TimerDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_TIMER` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for TimerDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Timer;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_TIMER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = TimerDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for TimerDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &TimerDispatcher) {
+        TimerDispatcher::on_zero_handles(disp);
     }
 }
 

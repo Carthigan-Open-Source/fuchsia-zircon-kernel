@@ -4,9 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{
-    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState, define_peered_dispatcher,
-};
+use super::dispatcher::{PeerHolder, PeerHolderMuClass, PeeredState, define_peered_dispatcher};
 use super::handle::KernelHandle;
 use crate::arch_rs::{
     CopyContext, UserCopyCaptureFaultsError, arch_copy_from_user_capture_faults,
@@ -57,6 +55,7 @@ pub struct FifoDispatcherState {
 
 impl FifoDispatcherState {
     /// Returns an initializer for the state of a new `FifoDispatcher`.
+    #[inline]
     fn init(
         holder: RefPtr<PeerHolder<FifoDispatcher>>,
         count: u32,

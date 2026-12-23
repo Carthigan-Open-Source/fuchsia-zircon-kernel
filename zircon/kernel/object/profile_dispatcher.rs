@@ -10,13 +10,14 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_PROFILE_RIGHTS, ZX_OBJ_TYPE_PROFILE, ZX_PRIORITY_DEFAULT, ZX_PRIORITY_HIGH,
+    ZX_DEFAULT_PROFILE_RIGHTS, ZX_PRIORITY_DEFAULT, ZX_PRIORITY_HIGH,
     ZX_PROFILE_INFO_FLAG_CPU_MASK, ZX_PROFILE_INFO_FLAG_CRITICAL, ZX_PROFILE_INFO_FLAG_DEADLINE,
     ZX_PROFILE_INFO_FLAG_MEMORY_PRIORITY, ZX_PROFILE_INFO_FLAG_NO_INHERIT,
     ZX_PROFILE_INFO_FLAG_PRIORITY, zx_cpu_set_t, zx_profile_info_t, zx_rights_t,
 };
 
 use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::thread_dispatcher::ThreadDispatcher;
 use super::vm_address_region_dispatcher::{MemoryPriority, VmAddressRegionDispatcher};
 use crate::counters;
@@ -179,6 +180,7 @@ pub struct ProfileDispatcherState {
 
 impl ProfileDispatcherState {
     /// Initializes a `ProfileDispatcherState` from parsed profile parameters.
+    #[inline]
     fn init(parsed: ParsedProfileInfo) -> impl PinInit<Self, core::convert::Infallible> {
         let ParsedProfileInfo { profile, cpu_mask, memory_priority } = parsed;
         DISPATCHER_PROFILE_CREATE_COUNT.add(1);
@@ -200,23 +202,22 @@ impl PinnedDrop for ProfileDispatcherState {
     }
 }
 
-super::dispatcher::define_dispatcher!(
-    pub struct ProfileDispatcher,
-    ProfileDispatcherState,
-    ZX_OBJ_TYPE_PROFILE
-);
+pub type ProfileDispatcher = TypedDispatcher<ProfileDispatcherState>;
 
-impl ProfileDispatcher {
+// SAFETY: `ProfileDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PROFILE` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for ProfileDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Profile;
     // Profiles are not waitable, so the default `user_signal_self` fails with
     // `Status::NOT_SUPPORTED` whatever the masks are.
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_PROFILE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+    const IS_WAITABLE: bool = (ZX_DEFAULT_PROFILE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = ProfileDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for ProfileDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

@@ -36,7 +36,7 @@ use zx_types::{
     zx_clock_update_args_v2_t, zx_koid_t, zx_rights_t, zx_time_t,
 };
 
-use super::dispatcher::DispatcherOps;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::{KernelHandle, Name};
 
 define_kcounter!(DISPATCHER_CLOCK_CREATE_COUNT, "dispatcher.clock.create", Sum);
@@ -752,33 +752,33 @@ impl PinnedDrop for ClockDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct ClockDispatcher,
-    ClockDispatcherState,
-    ZX_OBJ_TYPE_CLOCK
-);
+pub type ClockDispatcher = TypedDispatcher<ClockDispatcherState>;
 
-impl ClockDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_CLOCK_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `ClockDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_CLOCK` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for ClockDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Clock;
+    const IS_WAITABLE: bool = (zx_types::ZX_DEFAULT_CLOCK_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = ClockDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for ClockDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
     fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name)
+        disp: &ClockDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        ClockDispatcher::get_name(disp, out_name)
     }
 
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name(self, name)
+    fn set_name(disp: &ClockDispatcher, name: &[u8]) -> Result<(), Status> {
+        ClockDispatcher::set_name(disp, name)
     }
 }
 
@@ -857,12 +857,10 @@ impl ClockDispatcher {
 
         let initial_signals =
             if (options & ZX_CLOCK_OPT_AUTO_START) != 0 { ZX_CLOCK_STARTED } else { 0 };
-        let disp = Self::alloc_with_state(initial_signals, |_, base| {
+        let disp = Self::alloc_with_state(initial_signals, |_, koid| {
             // SAFETY: When `vmo` is `Some`, it was created above with `ALWAYS_PINNED` and
             // `ClockDispatcher::MAPPED_SIZE` bytes and has not been exposed to any mappings yet.
-            unsafe {
-                ClockDispatcherState::init(base.get_koid(), options, create_args.backstop_time, vmo)
-            }
+            unsafe { ClockDispatcherState::init(koid, options, create_args.backstop_time, vmo) }
         })?;
         let handle = KernelHandle::new(disp);
 

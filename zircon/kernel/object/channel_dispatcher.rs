@@ -5,8 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::dispatcher::{
-    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState, PeeredStateMuGuard,
-    define_peered_dispatcher,
+    PeerHolder, PeerHolderMuClass, PeeredState, PeeredStateMuGuard, define_peered_dispatcher,
 };
 use super::handle::KernelHandle;
 use super::message_packet::{MessagePacket, MessagePacketPtr};
@@ -274,6 +273,7 @@ unsafe impl Sync for ChannelDispatcherState {}
 
 impl ChannelDispatcherState {
     /// In-place pinned initializer for `ChannelDispatcherState`.
+    #[inline]
     fn init(holder: RefPtr<PeerHolder<ChannelDispatcher>>) -> impl PinInit<Self, Infallible> {
         DISPATCHER_CHANNEL_CREATE_COUNT.add(1);
         pin_init!(Self {

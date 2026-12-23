@@ -11,8 +11,9 @@ use fbl::{Canary, RefPtr, UniquePtr};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_GUEST_RIGHTS, ZX_OBJ_TYPE_GUEST, zx_rights_t, zx_vaddr_t};
+use zx_types::{ZX_DEFAULT_GUEST_RIGHTS, zx_rights_t, zx_vaddr_t};
 
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::port_dispatcher::PortDispatcher;
 use super::vm_address_region_dispatcher::VmAddressRegionDispatcher;
 use super::{Guest, KernelHandle};
@@ -37,6 +38,7 @@ pub struct GuestDispatcherState {
 
 impl GuestDispatcherState {
     /// Initializes the `GuestDispatcherState`.
+    #[inline]
     fn init(guest: Pin<UniquePtr<Guest>>) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_GUEST_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -59,22 +61,21 @@ impl PinnedDrop for GuestDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Dispatcher for hypervisor Guest objects.
-    pub struct GuestDispatcher,
-    GuestDispatcherState,
-    ZX_OBJ_TYPE_GUEST
-);
+/// Dispatcher for hypervisor Guest objects.
+pub type GuestDispatcher = TypedDispatcher<GuestDispatcherState>;
 
-impl GuestDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_GUEST_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `GuestDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_GUEST` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for GuestDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Guest;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_GUEST_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = GuestDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for GuestDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

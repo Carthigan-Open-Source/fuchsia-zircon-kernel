@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::channel_dispatcher::MessageWaiter;
-use super::dispatcher::{DispatcherOps, define_dispatcher};
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::exception_dispatcher::{ExceptionDispatcher, ExceptionResponse};
 use super::exceptionate::Exceptionate;
 use super::handle::KernelHandle;
@@ -258,7 +258,7 @@ impl PinnedDrop for ThreadDispatcherState {
         // Recover the enclosing `ThreadDispatcher` address for trace/debug logging.
         let disp_addr = core::ptr::from_ref(self.as_ref().get_ref())
             .addr()
-            .wrapping_sub(core::mem::offset_of!(ThreadDispatcher, state));
+            .wrapping_sub(ThreadDispatcher::STATE_OFFSET);
         let disp_ptr = core::ptr::with_exposed_provenance::<ThreadDispatcher>(disp_addr);
         ltracef!("entry obj {:p}\n", disp_ptr);
         let this = self.project();
@@ -298,38 +298,38 @@ impl PinnedDrop for ThreadDispatcherState {
     }
 }
 
-define_dispatcher!(
-    pub struct ThreadDispatcher,
-    ThreadDispatcherState,
-    ZX_OBJ_TYPE_THREAD
-);
+pub type ThreadDispatcher = TypedDispatcher<ThreadDispatcherState>;
 
-impl ThreadDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_THREAD_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `ThreadDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_THREAD` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for ThreadDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Thread;
+    const IS_WAITABLE: bool = (zx_types::ZX_DEFAULT_THREAD_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = ThreadDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for ThreadDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn get_related_koid(&self) -> zx_types::zx_koid_t {
-        Self::get_related_koid(self)
+    fn get_related_koid(disp: &ThreadDispatcher) -> zx_types::zx_koid_t {
+        ThreadDispatcher::get_related_koid(disp)
     }
 
     #[inline]
     fn get_name(
-        &self,
+        disp: &ThreadDispatcher,
         out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name)
+    ) -> Result<(), Status> {
+        ThreadDispatcher::get_name(disp, out_name)
     }
 
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name(self, name)
+    fn set_name(disp: &ThreadDispatcher, name: &[u8]) -> Result<(), Status> {
+        ThreadDispatcher::set_name(disp, name)
     }
 }
 

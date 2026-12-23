@@ -4,6 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::handle::HandleOwner;
 use super::thread_dispatcher::ThreadDispatcher;
 use crate::arch_rs::{ArchExceptionContext, arch_fill_in_exception_context};
@@ -21,7 +22,7 @@ use zx_status::Status;
 use zx_types::{
     ZX_DEFAULT_EXCEPTION_RIGHTS, ZX_ERR_INTERNAL_INTR_KILLED, ZX_EXCEPTION_STATE_HANDLED,
     ZX_EXCEPTION_STATE_THREAD_EXIT, ZX_EXCEPTION_STATE_TRY_NEXT, ZX_EXCP_THREAD_EXITING,
-    ZX_OBJ_TYPE_EXCEPTION, zx_exception_report_t, zx_excp_type_t, zx_rights_t,
+    zx_exception_report_t, zx_excp_type_t, zx_rights_t,
 };
 
 define_kcounter!(DISPATCHER_EXCEPTION_CREATE_COUNT, "dispatcher.exception.create", Sum);
@@ -129,31 +130,32 @@ impl PinnedDrop for ExceptionDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Zircon channel-based exception handling uses two primary classes, `ExceptionDispatcher`
-    /// and `Exceptionate`.
-    ///
-    /// An `ExceptionDispatcher` represents a single currently-active exception. This will be
-    /// transmitted to registered exception handlers in userspace and provides them with exception
-    /// state and control functionality.
-    pub struct ExceptionDispatcher,
-    ExceptionDispatcherState,
-    ZX_OBJ_TYPE_EXCEPTION
-);
+/// Zircon channel-based exception handling uses two primary classes, `ExceptionDispatcher`
+/// and `Exceptionate`.
+///
+/// An `ExceptionDispatcher` represents a single currently-active exception. This will be
+/// transmitted to registered exception handlers in userspace and provides them with exception
+/// state and control functionality.
+pub type ExceptionDispatcher = TypedDispatcher<ExceptionDispatcherState>;
 
-impl ExceptionDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
+// SAFETY: `ExceptionDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_EXCEPTION` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)`
+// consistently returns `&self.lock`, the single mutex exclusively guarding signal/observer state,
+// without acquiring locks or blocking.
+unsafe impl DispatcherState for ExceptionDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Exception;
+    const IS_WAITABLE: bool =
         (zx_types::ZX_DEFAULT_EXCEPTION_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+    type LockClass = ExceptionDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for ExceptionDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &ExceptionDispatcher) {
+        ExceptionDispatcher::on_zero_handles(disp);
     }
 }
 
