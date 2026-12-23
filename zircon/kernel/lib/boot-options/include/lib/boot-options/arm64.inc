@@ -26,6 +26,8 @@ DEFINE_OPTION("kernel.arm64.enable-amu", bool, arm64_enable_amu, {false})
 
 DEFINE_OPTION("kernel.arm64.enable-asid", bool, arm64_enable_asid, {true})
 
+DEFINE_OPTION("kernel.arm64.enable-hw-af", bool, arm64_enable_hw_af, {true})
+
 DEFINE_OPTION("kernel.arm64.event-stream.enable", bool, arm64_event_stream_enabled, {true})
 
 DEFINE_OPTION("kernel.arm64.event-stream.freq-hz", uint32_t, arm64_event_stream_freq_hz, {10000})

@@ -936,6 +936,13 @@ pub(super) unsafe fn arm64_feature_init() {
         // SAFETY: Nothing else accesses the feature globals now; see above.
         unsafe { ARM64_MMU_FEATURES = mmu_features };
     } else {
+        // SAFETY: CPU 0's `arm64_feature_init` is the only writer of `ARM64_MMU_FEATURES`, and it
+        // completes before secondary CPUs are brought online.
+        if boot_options::BootOptions::get().arm64_enable_hw_af
+            && unsafe { ARM64_MMU_FEATURES.accessed_bit }
+        {
+            assert!(ID_AA64MMFR1_EL1.read().hafdbs() != 0);
+        }
         let pfr0 = ID_AA64PFR0_EL1.read();
         let has_sve = !matches!(pfr0.try_sve(), Ok(IdAa64Pfr0Sve::None));
         assert!(has_sve == arm64_feature_test(ZX_ARM64_FEATURE_ISA_SVE));

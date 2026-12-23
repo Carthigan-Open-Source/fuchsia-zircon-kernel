@@ -89,7 +89,8 @@ pub unsafe fn context_switch(oldspace: Option<&VmAspace>, newaspace: Option<&VmA
     // space loaded on this CPU, distinct `VmAspace`s embed distinct `ArchVmAspace`s so the old and
     // new `ArchVmAspace`s do not match, and `newaspace`'s `ArchVmAspace` is an initialized user
     // `ArchVmAspace` (`flags == 0` for `Type::User` and `Type::LowKernel`) that is not destroyed
-    // while loaded on this CPU.
+    // while loaded on this CPU (for a unified `VmAspace`, its live reference also keeps its
+    // `shared` and `restricted` constituents live across the switch and while loaded on this CPU).
     unsafe {
         ArchVmAspace::context_switch(
             oldspace.map(VmAspace::arch_aspace),
