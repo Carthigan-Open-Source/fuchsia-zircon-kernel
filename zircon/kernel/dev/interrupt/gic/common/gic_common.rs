@@ -167,6 +167,9 @@ static GIC_OPS: LazyInit<&'static dyn ArmGicHwInterfaceOps> = LazyInit::uninit()
 /// The caller must ensure this is called at most once across all GIC drivers during single-threaded
 /// post-VM boot initialization, with no concurrent `GIC_OPS` initialization or `gic_*` hardware
 /// interface calls, before secondary CPUs are brought up.
+///
+/// When `ops.get_gicv` returns `Ok(paddr)`, `[paddr, paddr + 0x2000)` must be the GICv2 virtual CPU
+/// interface registers, and the kernel must map them only as uncached device memory.
 pub unsafe fn arm_gic_hw_interface_register(ops: &'static dyn ArmGicHwInterfaceOps) {
     // SAFETY: Caller guarantees single-threaded post-VM boot initialization before secondary CPUs
     // are brought up and before any readers run, so no concurrent access to `GIC_OPS` can occur;
@@ -177,6 +180,11 @@ pub unsafe fn arm_gic_hw_interface_register(ops: &'static dyn ArmGicHwInterfaceO
 }
 
 /// Gets the GICV physical address.
+///
+/// # Safety-usable invariant
+///
+/// When `Ok(paddr)` is returned, `[paddr, paddr + 0x2000)` is the GICv2 virtual CPU interface
+/// registers, which the kernel maps only as uncached device memory.
 ///
 /// # Panics
 ///

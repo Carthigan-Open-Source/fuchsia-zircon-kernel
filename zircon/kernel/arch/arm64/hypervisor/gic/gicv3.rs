@@ -153,7 +153,8 @@ static GICV3_HW_INTERFACE: Gicv3HwInterface = Gicv3HwInterface;
 pub unsafe fn gicv3_hw_interface_register() {
     // SAFETY: Caller guarantees this is called at most once across all GIC drivers (neither GICv2
     // nor GICv3 has previously registered) during single-threaded post-VM boot before secondary
-    // CPUs are brought up and before any `gic_*` hardware interface calls run.
+    // CPUs are brought up and before any `gic_*` hardware interface calls run. `get_gicv` never
+    // returns `Ok`.
     unsafe {
         arm_gic_hw_interface_register(&GICV3_HW_INTERFACE);
     }

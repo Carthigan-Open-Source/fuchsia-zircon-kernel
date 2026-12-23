@@ -8,7 +8,7 @@
 
 #[cfg(console_enabled)]
 use crate::console::{CMD_AVAIL_ALWAYS, CmdArgs, static_command};
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::vm_aspace::{Commit, VmAspace};
 use core::ptr::NonNull;
 use fbl::NameArray;
@@ -47,7 +47,7 @@ const MAX_EP_SIZE: usize = 31;
 /// # Safety
 ///
 /// `[paddr, paddr + len)` expanded to page boundaries is a physical range for which
-/// `ARCH_MMU_FLAG_CACHED` is appropriate for all mappings, and creating a read-only kernel mapping
+/// `CachePolicy::Cached` is appropriate for all mappings, and creating a read-only kernel mapping
 /// of it is sound.
 unsafe fn map_range(paddr: u64, len: usize) -> Result<(NonNull<u8>, usize), Status> {
     if paddr == 0 || len == 0 {
@@ -69,7 +69,7 @@ unsafe fn map_range(paddr: u64, len: usize) -> Result<(NonNull<u8>, usize), Stat
             page::SHIFT as u8,
             crate::kernel::types::PAddr(paddr_base),
             Commit::No,
-            ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ,
+            ArchMmuFlags { read: true, ..Default::default() },
         )
     }?;
 

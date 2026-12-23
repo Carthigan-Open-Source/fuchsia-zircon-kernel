@@ -5,10 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_INVALID,
-    ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_RWX_MASK,
-    ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-    ARCH_MMU_FLAG_WRITE_COMBINING, ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags,
+    ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, CachePolicy,
 };
 use super::attribution::AttributionCounts;
 use super::pmm;
@@ -51,10 +48,7 @@ use kprint::kprint;
 use ksync::{KCell, KMutexGuard, LockToken};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{
-    ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING,
-    ZX_MAX_NAME_LEN,
-};
+use zx_types::ZX_MAX_NAME_LEN;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -350,13 +344,13 @@ impl RegionOrMappingCommon {
     pub(super) fn is_valid_mapping_flags(&self, arch_mmu_flags: ArchMmuFlags) -> bool {
         // Work out what flags we must support for these arch_mmu_flags
         let mut needed = 0;
-        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0 {
+        if arch_mmu_flags.read {
             needed |= flag::CAN_MAP_READ;
         }
-        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+        if arch_mmu_flags.write {
             needed |= flag::CAN_MAP_WRITE;
         }
-        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+        if arch_mmu_flags.execute {
             needed |= flag::CAN_MAP_EXECUTE;
         }
         // Mask out the actual relevant mappings flags we have.
@@ -1269,16 +1263,15 @@ impl VmAddressRegion {
                     region_token,
                     size,
                     align_pow2,
-                    arch_mmu_flags,
+                    vmo.is_some().then_some(arch_mmu_flags),
                     upper_bound,
                 )?
             };
 
             // Notice if this is an executable mapping from the vDSO VMO
             // before we lose the VMO reference by moving `vmo`.
-            let is_vdso_code = vmo.as_ref().is_some_and(|vmo| {
-                (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 && VDso::vmo_is_vdso(vmo)
-            });
+            let is_vdso_code =
+                vmo.as_ref().is_some_and(|vmo| arch_mmu_flags.execute && VDso::vmo_is_vdso(vmo));
 
             let created = if let Some(vmo) = vmo {
                 // Check that VMOs that back kernel mappings start off with their pages pinned,
@@ -1422,7 +1415,7 @@ impl VmAddressRegion {
                 vmar_flags,
                 None,
                 0,
-                ARCH_MMU_FLAG_INVALID,
+                ArchMmuFlags::default(),
                 name,
             )
         }?;
@@ -1540,13 +1533,13 @@ impl VmAddressRegion {
 
         // If we're mapping it with a specific permission, we should allow
         // future protect() calls on the mapping to keep that permission.
-        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0 {
+        if arch_mmu_flags.read {
             vmar_flags |= flag::CAN_MAP_READ;
         }
-        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+        if arch_mmu_flags.write {
             vmar_flags |= flag::CAN_MAP_WRITE;
         }
-        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+        if arch_mmu_flags.execute {
             vmar_flags |= flag::CAN_MAP_EXECUTE;
         }
 
@@ -1929,7 +1922,7 @@ impl VmAddressRegion {
         align: usize,
         region_size: usize,
         min_gap: usize,
-        arch_mmu_flags: ArchMmuFlags,
+        arch_mmu_flags: Option<ArchMmuFlags>,
     ) -> Option<VAddr> {
         let search_base = search_base.0;
 
@@ -2011,11 +2004,11 @@ impl VmAddressRegion {
         region_token: &LockToken<'_, VmAspaceRegionLockClass>,
         size: usize,
         mut align_pow2: u8,
-        arch_mmu_flags: ArchMmuFlags,
+        arch_mmu_flags: Option<ArchMmuFlags>,
         upper_limit: VAddr,
     ) -> Result<VAddr, Status> {
         ltracef!(
-            "size={} align_pow2={} arch_mmu_flags={:x} upper_limit={:x}\n",
+            "size={} align_pow2={} arch_mmu_flags={:?} upper_limit={:x}\n",
             size,
             align_pow2,
             arch_mmu_flags,
@@ -2483,7 +2476,7 @@ impl VmAddressRegion {
         }
 
         // Do not allow changing caching.
-        if (new_arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) != 0 {
+        if new_arch_mmu_flags.cache != CachePolicy::Cached {
             hint::cold_path();
             return Err(Status::INVALID_ARGS);
         }
@@ -2537,7 +2530,7 @@ impl VmAddressRegion {
                         expected,
                         len,
                         move |_, _, flags| {
-                            if (flags & new_arch_mmu_flags) != new_arch_mmu_flags {
+                            if !flags.has_permissions(new_arch_mmu_flags) {
                                 hint::cold_path();
                                 return Err(Status::ACCESS_DENIED);
                             }
@@ -2578,9 +2571,9 @@ impl VmAddressRegion {
             // SAFETY: `mapping` is `Alive`, as is every child the enumerator yields.
             // `protect_size` is not zero, `protect_base` and `protect_size` are page aligned,
             // `[protect_base, protect_base + protect_size)` is within `mapping` and may have its
-            // permissions changed, and `new_arch_mmu_flags` has no cache flags and is valid for
-            // `mapping`. Nothing relies on that range, or on the rest of any large page it partly
-            // covers, staying mapped, and no Rust reference into that memory is live.
+            // permissions changed, and `new_arch_mmu_flags` has the `Cached` policy and is valid
+            // for `mapping`. Nothing relies on that range, or on the rest of any large page it
+            // partly covers, staying mapped, and no Rust reference into that memory is live.
             if let Err(status) = unsafe {
                 mapping.protect_locked(token, protect_base, protect_size, new_arch_mmu_flags)
             } {
@@ -2699,7 +2692,7 @@ impl VmAddressRegion {
                     expected,
                     size,
                     |_, _, flags| {
-                        if (flags & ARCH_MMU_FLAG_PERM_WRITE) == 0 {
+                        if !flags.write {
                             hint::cold_path();
                             return Err(Status::ACCESS_DENIED);
                         }
@@ -2767,7 +2760,9 @@ impl VmAddressRegion {
         }
         match op {
             RangeOpType::Commit => {
-                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                if !mapping
+                    .is_valid_mapping_flags(ArchMmuFlags { write: true, ..Default::default() })
+                {
                     hint::cold_path();
                     Err(Status::ACCESS_DENIED)
                 } else {
@@ -2784,7 +2779,9 @@ impl VmAddressRegion {
                 // Decommit zeroes pages of the VMO, equivalent to writing to it.
                 // Check that the mapping is currently writable, or could be made
                 // writable.
-                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                if !mapping
+                    .is_valid_mapping_flags(ArchMmuFlags { write: true, ..Default::default() })
+                {
                     hint::cold_path();
                     Err(Status::ACCESS_DENIED)
                 } else {
@@ -2798,7 +2795,9 @@ impl VmAddressRegion {
                 /*ignore_existing=*/ true,
             ),
             RangeOpType::Zero => {
-                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                if !mapping
+                    .is_valid_mapping_flags(ArchMmuFlags { write: true, ..Default::default() })
+                {
                     hint::cold_path();
                     Err(Status::ACCESS_DENIED)
                 } else {
@@ -2818,7 +2817,9 @@ impl VmAddressRegion {
                 vmo.hint_range(vmo_offset, size as u64, EvictionHint::DontNeed)
             }
             RangeOpType::Prefetch => {
-                if !mapping.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_READ) {
+                if !mapping
+                    .is_valid_mapping_flags(ArchMmuFlags { read: true, ..Default::default() })
+                {
                     hint::cold_path();
                     Err(Status::ACCESS_DENIED)
                 } else {
@@ -2872,17 +2873,11 @@ impl VmAddressRegion {
 
         // Set the cache policy on the VMO to match arch_mmu_flags to squelch a warning elsewhere
         // when the mapping is created.
-        let cache_policy = match arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK {
-            ARCH_MMU_FLAG_UNCACHED => Some(ZX_CACHE_POLICY_UNCACHED),
-            ARCH_MMU_FLAG_UNCACHED_DEVICE => Some(ZX_CACHE_POLICY_UNCACHED_DEVICE),
-            ARCH_MMU_FLAG_WRITE_COMBINING => Some(ZX_CACHE_POLICY_WRITE_COMBINING),
-            ARCH_MMU_FLAG_CACHED => None, // nop
-            _ => panic!("unhandled arch_mmu_flags {:#x}", arch_mmu_flags),
-        };
-        if let Some(cache_policy) = cache_policy {
+        let cache_policy = arch_mmu_flags.cache;
+        if cache_policy != CachePolicy::Cached {
             // SAFETY: `vmo` is a newly created zero-length, non-resizable `VmObjectPaged` that
             // never owns physical pages, and any mapping of `vmo` enforces `cache_policy`.
-            let _ = unsafe { vmo.set_mapping_cache_policy(cache_policy as ArchMmuFlags) };
+            let _ = unsafe { vmo.set_mapping_cache_policy(cache_policy) };
         }
 
         // allocate a region and put it in the aspace list.
@@ -2903,7 +2898,7 @@ impl VmAddressRegion {
         // instead of protect since a mapping with no permissions is not valid on most
         // architectures.
         let arch_aspace = self.aspace().arch_aspace();
-        if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) == 0 {
+        if !arch_mmu_flags.has_access() {
             // SAFETY: The kernel aspace is initialized and not unified, `[base, base + size)` is
             // within it, nothing relies on the range staying mapped, and no Rust reference into it
             // is live. If splitting a partly covered large page performs break-before-make, nothing
@@ -3729,7 +3724,7 @@ impl VmAddressRegion {
 #[unittest::suite(name = "vm_address_region_tests")]
 mod tests {
     use crate::kernel::types::VAddr;
-    use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_READ;
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::vm_address_region::{self as vmar, RegionOwner, VmAddressRegion};
     use crate::vm::vm_aspace::{Type, VmAspace, VmAspaceLockClass, VmAspaceRegionLockClass};
     use core::mem::DropGuard;
@@ -3972,7 +3967,7 @@ mod tests {
                 token,
                 2 * PAGE_SIZE_USIZE,
                 align_pow2,
-                ARCH_MMU_FLAG_PERM_READ,
+                Some(ArchMmuFlags { read: true, ..Default::default() }),
                 VAddr(usize::MAX),
             ));
             expect_eq!(base.0 + 2 * PAGE_SIZE_USIZE, spot.0);
@@ -3981,7 +3976,7 @@ mod tests {
                 token,
                 3 * PAGE_SIZE_USIZE,
                 align_pow2,
-                ARCH_MMU_FLAG_PERM_READ,
+                Some(ArchMmuFlags { read: true, ..Default::default() }),
                 VAddr(usize::MAX),
             );
             expect_err!(no_res, Status::NO_RESOURCES);
@@ -4001,7 +3996,7 @@ mod tests {
                     PAGE_SIZE_USIZE,
                     PAGE_SIZE_USIZE,
                     0,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    Some(ArchMmuFlags { read: true, ..Default::default() }),
                 ) == Some(base)
             );
             expect_true!(
@@ -4014,7 +4009,7 @@ mod tests {
                         PAGE_SIZE_USIZE,
                         2 * PAGE_SIZE_USIZE,
                         0,
-                        ARCH_MMU_FLAG_PERM_READ,
+                        Some(ArchMmuFlags { read: true, ..Default::default() }),
                     )
                     .is_none()
             );
@@ -4032,7 +4027,7 @@ mod tests {
                     PAGE_SIZE_USIZE,
                     2 * PAGE_SIZE_USIZE,
                     0,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    Some(ArchMmuFlags { read: true, ..Default::default() }),
                 ) == Some(VAddr(base.0 + 2 * PAGE_SIZE_USIZE))
             );
         }

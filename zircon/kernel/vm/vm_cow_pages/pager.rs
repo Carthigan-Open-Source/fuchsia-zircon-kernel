@@ -1224,7 +1224,7 @@ impl VmCowPages {
                 // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock,
                 // which `token` witnesses.
                 && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
-                    != ARCH_MMU_FLAG_CACHED
+                    != CachePolicy::Cached
             {
                 core::hint::cold_path();
                 return Err(Status::BAD_STATE);
@@ -1253,7 +1253,7 @@ impl VmCowPages {
                 // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock,
                 // which `token` witnesses.
                 let cache_policy = unsafe { paged.vmo().get_mapping_cache_policy_locked(token) };
-                cache_policy == ARCH_MMU_FLAG_CACHED
+                cache_policy == CachePolicy::Cached
             }));
         }
 

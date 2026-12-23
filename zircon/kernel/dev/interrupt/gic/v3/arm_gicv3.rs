@@ -29,9 +29,7 @@ use crate::pdev_interrupt::{
     InterruptVector, MsiBlock, pdev_invoke_int_if_present, register_interrupt_controller,
 };
 use crate::root_resource_filter::RootResourceFilter;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE, ArchMmuFlags,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::page::VmPageDoublyLinkedList;
 use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::pmm;
@@ -820,7 +818,7 @@ unsafe fn map_region_with_flags(
 /// Preconditions:
 ///
 /// - `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
-///   `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
+///   `CachePolicy::UncachedDevice` is appropriate for all mappings, and creating a read-write
 ///   kernel mapping of it is sound.
 ///
 /// Postconditions:
@@ -833,7 +831,7 @@ unsafe fn map_region(
     size: usize,
     name: &NameArray<ZX_MAX_NAME_LEN>,
 ) -> Result<*mut c_void, Status> {
-    // SAFETY: The caller guarantees `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all
+    // SAFETY: The caller guarantees `CachePolicy::UncachedDevice` is appropriate for all
     // mappings of the page-rounded physical range and creating a read-write kernel mapping is
     // sound.
     let base = unsafe {
@@ -841,7 +839,12 @@ unsafe fn map_region(
             phys_base,
             size,
             name,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+            ArchMmuFlags {
+                cache: CachePolicy::UncachedDevice,
+                read: true,
+                write: true,
+                ..Default::default()
+            },
         )?
     };
     Ok(core::ptr::with_exposed_provenance_mut(base))
@@ -855,14 +858,14 @@ unsafe fn map_region(
 /// Preconditions:
 ///
 /// - `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
-///   `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-only
+///   `CachePolicy::UncachedDevice` is appropriate for all mappings, and creating a read-only
 ///   kernel mapping of it is sound.
 ///
 /// Postconditions:
 ///
 /// - When `size > 0`, `Ok(va)` is a non-zero, page-aligned virtual address of a root-VMAR mapping
 ///   in `VmAspace::kernel_aspace()` covering `page::round_up(size)` bytes mapped read-only
-///   (`ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_UNCACHED_DEVICE`), backed by a `VmObjectPhysical`
+///   (read permission and `CachePolicy::UncachedDevice`), backed by a `VmObjectPhysical`
 ///   whose whole VMO range is pinned by a caller-owned pin until
 ///   `VmAspace::kernel_aspace().free_region(va)` is called.
 unsafe fn map_region_ro(
@@ -870,7 +873,7 @@ unsafe fn map_region_ro(
     size: usize,
     name: &NameArray<ZX_MAX_NAME_LEN>,
 ) -> Result<usize, Status> {
-    // SAFETY: The caller guarantees `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all
+    // SAFETY: The caller guarantees `CachePolicy::UncachedDevice` is appropriate for all
     // mappings of the page-rounded physical range and creating a read-only kernel mapping is
     // sound.
     unsafe {
@@ -878,7 +881,7 @@ unsafe fn map_region_ro(
             phys_base,
             size,
             name,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+            ArchMmuFlags { cache: CachePolicy::UncachedDevice, read: true, ..Default::default() },
         )
     }
 }
@@ -1271,7 +1274,7 @@ const fn gicr_pidr2_is_valid(pidr2: u32) -> bool {
 ///
 /// - `frame_phys` must be a 64 KiB-aligned physical address covering
 ///   `[frame_phys, frame_phys + regs::GICR_RD_BASE_SIZE)` for which
-///   `ARCH_MMU_FLAG_UNCACHED_DEVICE` is an appropriate cache policy for all mappings of that
+///   `CachePolicy::UncachedDevice` is an appropriate cache policy for all mappings of that
 ///   range and creating a temporary read-only kernel mapping is sound.
 /// - A 32-bit volatile read at `frame_phys + regs::gicr_pidr2().value` (`+0xffe8`), and (when
 ///   `GICR_PIDR2.ArchRev` identifies GICv3 or GICv4) a 64-bit volatile read at
@@ -1280,7 +1283,7 @@ const fn gicr_pidr2_is_valid(pidr2: u32) -> bool {
 #[inline(never)]
 unsafe fn probe_gicr_typer(frame_phys: u64) -> Option<u64> {
     // SAFETY: Caller guarantees `[frame_phys, frame_phys + GICR_RD_BASE_SIZE)` is 64 KiB-aligned,
-    // `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings of that range, and creating
+    // `CachePolicy::UncachedDevice` is appropriate for all mappings of that range, and creating
     // a temporary read-only kernel mapping is sound.
     let probe_base = match unsafe {
         map_region_ro(
@@ -1306,9 +1309,8 @@ unsafe fn probe_gicr_typer(frame_phys: u64) -> Option<u64> {
         // bytes. Neither `bank32` nor any derived `Mmio` handle (or copy) escapes this inner
         // block, so the mapping stays valid until `free_region` below.
         let bank32 = unsafe { MmioBank::<u32>::new(probe_base, regs::GICR_RD_BASE_SIZE) };
-        // SAFETY: `map_region_ro` mapped the frame with `ARCH_MMU_FLAG_PERM_READ`,
-        // `regs::gicr_pidr2()` is `Ro` (no writes), and the caller guarantees a 32-bit volatile
-        // read at `+0xffe8` never traps.
+        // SAFETY: `map_region_ro` mapped the frame read-only, `regs::gicr_pidr2()` is `Ro` (no
+        // writes), and the caller guarantees a 32-bit volatile read at `+0xffe8` never traps.
         let pidr2 = unsafe { bank32.at(regs::gicr_pidr2()) }.read();
         if !gicr_pidr2_is_valid(pidr2) {
             dprintf!(
@@ -1324,10 +1326,9 @@ unsafe fn probe_gicr_typer(frame_phys: u64) -> Option<u64> {
             // `bank64` nor any derived `Mmio` handle (or copy) escapes this inner block before
             // `free_region` below.
             let bank64 = unsafe { MmioBank::<u64>::new(probe_base, regs::GICR_RD_BASE_SIZE) };
-            // SAFETY: `map_region_ro` mapped the frame with `ARCH_MMU_FLAG_PERM_READ`,
-            // `regs::gicr_typer()` is `Ro` (no writes), and after confirming GICv3/GICv4
-            // `GICR_PIDR2.ArchRev` above, the caller guarantees a 64-bit volatile read at `+0x0008`
-            // never traps.
+            // SAFETY: `map_region_ro` mapped the frame read-only, `regs::gicr_typer()` is `Ro`
+            // (no writes), and after confirming GICv3/GICv4 `GICR_PIDR2.ArchRev` above, the caller
+            // guarantees a 64-bit volatile read at `+0x0008` never traps.
             Some(unsafe { bank64.at(regs::gicr_typer()) }.read())
         }
     };
@@ -1467,7 +1468,7 @@ unsafe fn gic_init() -> Result<(), Status> {
             // (`0x20000` or `0x40000`) are 64 KiB-aligned. Per Arm GICv3 (`IHI 0069H`),
             // `GICR_TYPER.Last == 0` indicates another contiguous redistributor `RD_base` aperture
             // follows, so `[frame_phys, frame_phys + GICR_RD_BASE_SIZE)` is device MMIO compatible
-            // with `ARCH_MMU_FLAG_UNCACHED_DEVICE` across all mappings where read-only volatile
+            // with `CachePolicy::UncachedDevice` across all mappings where read-only volatile
             // reads of `GICR_PIDR2` and `GICR_TYPER` never trap.
             unsafe { probe_gicr_typer(frame_phys) }
         }
@@ -3491,7 +3492,7 @@ mod tests {
                         // GICR_RD_BASE_SIZE)` is device MMIO where read-only volatile reads of
                         // `GICR_PIDR2` and `GICR_TYPER` never trap. For frames already mapped in
                         // `GICR_BASE`, creating a temporary read-only
-                        // `ARCH_MMU_FLAG_UNCACHED_DEVICE` alias matches the existing cache policy,
+                        // `CachePolicy::UncachedDevice` alias matches the existing cache policy,
                         // and `GICR_PIDR2` and `GICR_TYPER` are side-effect-free read-only
                         // registers safe to read concurrently with online CPUs.
                         let typer = unsafe { probe_gicr_typer(frame_phys) }?;

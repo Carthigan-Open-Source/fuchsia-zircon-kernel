@@ -5,9 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::anonymous_page_request::AnonymousPageRequest;
-use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ArchVmICacheConsistencyManager,
-};
+use super::arch_vm_aspace::{ARCH_UNMAP_OPTION_NONE, ArchVmICacheConsistencyManager, CachePolicy};
 use super::attribution::AttributionCounts;
 use super::page::{VmPageDoublyLinkedList, VmPagePtr};
 use super::page_source::{MultiPageRequest, PageSource};
@@ -56,7 +54,7 @@ use pin_init::{
     PinInit, pin_data, pin_init, pin_init_from_closure, stack_pin_init, stack_try_pin_init,
 };
 use zx_status::Status;
-use zx_types::{ZX_CACHE_POLICY_MASK, zx_koid_t};
+use zx_types::zx_koid_t;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -405,10 +403,6 @@ pub struct VmObjectPaged {
 }
 
 zr::static_assert!(VmObject::MAX_SIZE <= VmPageList::MAX_SIZE);
-zr::static_assert!(
-    (ARCH_MMU_FLAG_CACHED | ZX_CACHE_POLICY_MASK as ArchMmuFlags)
-        == ZX_CACHE_POLICY_MASK as ArchMmuFlags
-);
 zr::static_assert!(offset_of!(VmObjectPaged, vmo) == 0);
 // The option bits of `VmObjectPaged` do not overlap `VmObject::PAGED`, the one bit that `VmObject`
 // defines.
@@ -549,8 +543,8 @@ impl UninitVmObjectPaged {
     ///   - `options` has [`VmObjectPaged::REFERENCE`], and before the returned object is published
     ///     or dropped it is in the reference list of `cow_pages`'s paged backlink.
     /// - `cow_range` upholds [`VmObjectPaged::cow_range`]'s safety invariant.
-    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK` and upholds
-    ///   `VmObject::cache_policy`'s safety invariant for `cow_pages`'s backing memory.
+    /// - `cache_policy` upholds `VmObject::cache_policy`'s safety invariant for `cow_pages`'s
+    ///   backing memory.
     // Kept out of line so that the creation paths share one copy.
     #[inline(never)]
     unsafe fn init(
@@ -558,7 +552,7 @@ impl UninitVmObjectPaged {
         options: u32,
         cow_pages: RefPtr<VmCowPages>,
         cow_range: VmCowRange,
-        cache_policy: ArchMmuFlags,
+        cache_policy: CachePolicy,
     ) -> RefPtr<VmObjectPaged> {
         let slot = self.0.cast::<VmObjectPaged>();
         let init = pin_init!(VmObjectPaged {
@@ -566,12 +560,12 @@ impl UninitVmObjectPaged {
             // storage from `allocate_exposed` (exposing full allocation provenance) that
             // `VmObjectPaged::destroy_deferred` frees. `options | VmObject::PAGED` has `PAGED`
             // set, as the enclosing object is a `VmObjectPaged`. `RefPtr::adopt_raw` below adopts
-            // `ref_count` before any `RefPtr` exists. Per `# Safety`, `cache_policy` is within
-            // `ZX_CACHE_POLICY_MASK` and upholds `VmObject::cache_policy`'s safety invariant. The
-            // object is only dropped by `VmObjectPaged::destroy_deferred`, after its `delete_node`
-            // was unqueued and after it was removed from the global VMO list and from its parent's
-            // child list and its children were re-homed, and it has no mappings then, as each
-            // holds a reference to it.
+            // `ref_count` before any `RefPtr` exists. Per `# Safety`, `cache_policy` upholds
+            // `VmObject::cache_policy`'s safety invariant. The object is only dropped by
+            // `VmObjectPaged::destroy_deferred`, after its `delete_node` was unqueued and after it
+            // was removed from the global VMO list and from its parent's child list and its
+            // children were re-homed, and it has no mappings then, as each holds a reference to
+            // it.
             vmo <- unsafe { VmObject::init(options | VmObject::PAGED, cache_policy) },
             reference_list_node_state: DoublyLinkedListNode::new(),
             reference_list <- KCell::pin_init(DoublyLinkedList::new()),
@@ -838,10 +832,9 @@ impl VmObjectPaged {
         // `VmObjectPaged` refers to it, and `(options & Self::REFERENCE) == 0`. Below, before
         // `vmo` is published or dropped, `vmo` is installed as `cow_pages`'s paged backlink and
         // `cow_pages` is transitioned to `Alive`. `VmCowRange::new(0, u64::MAX)` is the range of a
-        // non-slice VMO, and `ARCH_MMU_FLAG_CACHED` is statically asserted within
-        // `ZX_CACHE_POLICY_MASK` and is the default cache policy of a paged VMO.
+        // non-slice VMO, and `CachePolicy::Cached` is the default cache policy of a paged VMO.
         let vmo = unsafe {
-            vmo_mem.init(options, cow_pages, VmCowRange::new(0, u64::MAX), ARCH_MMU_FLAG_CACHED)
+            vmo_mem.init(options, cow_pages, VmCowRange::new(0, u64::MAX), CachePolicy::Cached)
         };
 
         // This creation has succeeded. Must wire up the cow pages and *then* place in the globals
@@ -1495,7 +1488,7 @@ impl VmObjectPaged {
                 // child, or reference exists. Non-slice references stay restricted to cached VMOs
                 // to avoid unnecessarily widening the syscall contract until a use case requires
                 // it.
-                if cache_policy != ARCH_MMU_FLAG_CACHED && !is_slice {
+                if cache_policy != CachePolicy::Cached && !is_slice {
                     break 'locked Err(Status::BAD_STATE);
                 }
 
@@ -1515,8 +1508,8 @@ impl VmObjectPaged {
                 // or dropped, its parent and child-list links are set and it is pushed onto the
                 // reference list of `self.cow_pages`'s paged backlink. `range` upholds
                 // `cow_range`'s safety invariant, as asserted above. `cache_policy` came from
-                // `get_mapping_cache_policy_locked`, so it is within `ZX_CACHE_POLICY_MASK` and is
-                // `self`'s policy, which the shared `VmCowPages` memory allows.
+                // `get_mapping_cache_policy_locked`, so it is `self`'s policy, which the shared
+                // `VmCowPages` memory allows.
                 let vmo =
                     unsafe { vmo_mem.init(options, self.cow_pages.clone(), range, cache_policy) };
 
@@ -2004,7 +1997,7 @@ impl VmObjectPaged {
         token: &LockToken<'_, VmObjectLockClass>,
     ) -> Result<(), Status> {
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own VMO lock.
-        if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED {
+        if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != CachePolicy::Cached {
             core::hint::cold_path();
             return Err(Status::BAD_STATE);
         }
@@ -4332,13 +4325,7 @@ impl VmObjectInterface for VmObjectPaged {
         self.cow_pages.lookup_readable_locked(guard.token(), cow_range, lookup_fn)
     }
 
-    unsafe fn set_mapping_cache_policy(&self, cache_policy: ArchMmuFlags) -> Result<(), Status> {
-        // Is it a valid cache flag?
-        if (cache_policy as u32) & !ZX_CACHE_POLICY_MASK != 0 {
-            core::hint::cold_path();
-            return Err(Status::INVALID_ARGS);
-        }
-
+    unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status> {
         'locked: {
             ksync::lock!(let mut guard = self.lock());
             let token = guard.as_mut().token_mut();
@@ -4413,9 +4400,9 @@ impl VmObjectInterface for VmObjectPaged {
                 // SAFETY: `token` witnesses `self`'s own VMO lock.
                 debug_assert!(
                     unsafe { self.vmo.get_mapping_cache_policy_locked(token) }
-                        == ARCH_MMU_FLAG_CACHED
+                        == CachePolicy::Cached
                 );
-                if cache_policy == ARCH_MMU_FLAG_CACHED {
+                if cache_policy == CachePolicy::Cached {
                     break 'locked Ok(());
                 }
                 core::hint::cold_path();
@@ -4425,7 +4412,6 @@ impl VmObjectInterface for VmObjectPaged {
             // Set the cache policy before informing the `VmCowPages`, as it may make decisions
             // based on the final cache policy.
             // SAFETY: `token` witnesses exclusive ownership of `self`'s own VMO lock,
-            // `cache_policy` was verified above to contain only bits within `ZX_CACHE_POLICY_MASK`,
             // `self` was verified above to have no active mappings, children, or parent, and
             // cache-policy soundness for future mappings is forwarded from
             // `VmObjectInterface::set_mapping_cache_policy`'s `# Safety` contract.
@@ -4508,7 +4494,7 @@ impl VmObjectInterface for VmObjectPaged {
             let token = guard.as_mut().token_mut();
             // check that we're not uncached in some way
             // SAFETY: `token` witnesses `self`'s own VMO lock.
-            if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED {
+            if unsafe { self.vmo.get_mapping_cache_policy_locked(token) } != CachePolicy::Cached {
                 core::hint::cold_path();
                 Err(Status::BAD_STATE)
             } else {
@@ -4534,14 +4520,13 @@ impl VmObjectInterface for VmObjectPaged {
                         // `REFERENCE`. Below, before `vmo` is published or dropped, `vmo` is
                         // installed as `child`'s backlink and `child` is transitioned to `Alive`.
                         // `VmCowRange::new(0, u64::MAX)` is the range of a non-slice VMO, and
-                        // `ARCH_MMU_FLAG_CACHED` is statically asserted within
-                        // `ZX_CACHE_POLICY_MASK` and is the default cache policy of a paged VMO.
+                        // `CachePolicy::Cached` is the default cache policy of a paged VMO.
                         let vmo = unsafe {
                             vmo_mem.init(
                                 options,
                                 child,
                                 VmCowRange::new(0, u64::MAX),
-                                ARCH_MMU_FLAG_CACHED,
+                                CachePolicy::Cached,
                             )
                         };
 
@@ -4935,7 +4920,7 @@ mod tests {
         ChildType, PageSource, Resizability, SnapshotType, StreamSizeManager, VmCowRange, VmObject,
         VmObjectInterface, VmObjectInterfaceExt, VmObjectPaged,
     };
-    use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_UNCACHED_DEVICE;
+    use crate::vm::arch_vm_aspace::CachePolicy;
     use crate::vm::pmm::ALLOC_FLAG_ANY;
     use crate::vm::scanner::AutoVmScannerDisable;
     use core::mem::{DropGuard, MaybeUninit};
@@ -5483,7 +5468,7 @@ mod tests {
         let uncached = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
         expect_ok!({
             // SAFETY: `uncached` has no mappings, pins, or children (and drops before mapping).
-            unsafe { uncached.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE) }
+            unsafe { uncached.set_mapping_cache_policy(CachePolicy::UncachedDevice) }
         });
         expect_err!(
             uncached.create_clone(

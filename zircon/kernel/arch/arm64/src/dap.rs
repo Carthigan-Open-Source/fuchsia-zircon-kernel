@@ -48,9 +48,7 @@ use crate::kernel::thread::AutoPreemptDisabler;
 use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority};
 use crate::kernel::types::{CPU_MASK_ALL, PAddr, cpu_mask_t, cpu_num_t, cpu_num_to_mask};
 use crate::platform_rs::timer::{DurationMono, current_mono_time};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm_aspace::{Commit, VmAspace};
 
 const LOCAL_TRACE: u32 = 0;
@@ -263,7 +261,12 @@ fn arm_dap_init(_level: LkInitLevel) {
                 da.base,           // physical address
                 Commit::No,        // commit
                 // arch mmu flags
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+                ArchMmuFlags {
+                    cache: CachePolicy::UncachedDevice,
+                    read: true,
+                    write: true,
+                    ..Default::default()
+                },
             )
         };
         let Ok(vaddr) = result else {

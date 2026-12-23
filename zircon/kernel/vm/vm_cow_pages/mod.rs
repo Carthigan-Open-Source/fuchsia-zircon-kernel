@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::anonymous_page_request::AnonymousPageRequest;
-use super::arch_vm_aspace::ARCH_MMU_FLAG_CACHED;
+use super::arch_vm_aspace::CachePolicy;
 use super::attribution::{AttributionCounts, FractionalBytes};
 use super::continuous_attribution_tracker::AttributionTracker;
 use super::page::object::MAX_PIN_COUNT;
@@ -67,8 +67,8 @@ use pin_init::{
 use zr::Opaque;
 use zx_status::Status;
 use zx_types::{
-    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_MAX_NAME_LEN, ZX_PAGER_VMO_STATS_MODIFIED,
-    zx_koid_t, zx_paddr_t, zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
+    ZX_MAX_NAME_LEN, ZX_PAGER_VMO_STATS_MODIFIED, zx_koid_t, zx_paddr_t, zx_pager_vmo_stats_t,
+    zx_vmo_lock_state_t,
 };
 
 // The rest of this module lives in the files below. They were split out of this file
@@ -3035,7 +3035,7 @@ impl VmCowPages {
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
         {
             core::hint::cold_path();
             // SAFETY: `dst` is the physmap address of `dst_page`, so `[dst, dst + ::page::SIZE)`
@@ -3587,9 +3587,7 @@ impl VmCowPages {
             // Skip uncached VMOs as we cannot efficiently scan them.
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            if (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
-                & ZX_CACHE_POLICY_MASK)
-                != ZX_CACHE_POLICY_CACHED
+            if unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
             {
                 return false;
             }
@@ -5905,9 +5903,8 @@ impl VmCowPages {
                         // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
                         // lock, which `token` witnesses.
                         cannot_reclaim =
-                            (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
-                                & ZX_CACHE_POLICY_MASK)
-                                != ZX_CACHE_POLICY_CACHED;
+                            unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
+                                != CachePolicy::Cached;
                     }
                     // SAFETY: `page` is owned by `self` and already in a page queue.
                     unsafe {
@@ -6014,9 +6011,8 @@ impl VmCowPages {
                         // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
                         // lock, which `token` witnesses.
                         cannot_reclaim =
-                            (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
-                                & ZX_CACHE_POLICY_MASK)
-                                != ZX_CACHE_POLICY_CACHED;
+                            unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
+                                != CachePolicy::Cached;
                     }
                     // SAFETY: `page` is owned by `self` and not yet in any page queue.
                     unsafe {
@@ -7736,7 +7732,7 @@ impl VmCowPages {
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
         {
             core::hint::cold_path();
             // SAFETY: Two operations. `page.paddr()`: `page` is in `self`'s page list while `token`

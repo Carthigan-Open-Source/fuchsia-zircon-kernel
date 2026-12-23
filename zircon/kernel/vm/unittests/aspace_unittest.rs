@@ -28,9 +28,8 @@ mod aspace_rs {
     use crate::user_copy::internal::validate_user_accessible_range;
     use crate::user_memory::UserMemory;
     use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER,
-        ARCH_MMU_FLAG_PERM_WRITE, ARCH_UNMAP_OPTION_ENLARGE, ArchMmuFlags, ArchVmAspace,
-        ExistingEntryAction, NonTerminalAction, TerminalAction,
+        ARCH_UNMAP_OPTION_ENLARGE, ArchMmuFlags, ArchVmAspace, CachePolicy, ExistingEntryAction,
+        NonTerminalAction, TerminalAction,
     };
     use crate::vm::attribution::{AttributionCounts, FractionalBytes};
     use crate::vm::fault::flag as pf_flag;
@@ -63,18 +62,19 @@ mod aspace_rs {
         verify_continuous_attribution_bytes, verify_mapped_page_range,
     };
     use core::ffi::c_void;
+    use core::fmt::Write;
     use core::mem::{DropGuard, MaybeUninit, size_of, size_of_val};
     use core::ptr::from_ref;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use debug::dprintf::KernelConsoleWriter;
     use fbl::{NameArray, RefPtr};
     use kprint::kprintln;
     use ksync::lock;
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_eq, assert_err, assert_ne, assert_nonnull, assert_ok, assert_true, expect_eq,
-        expect_err, expect_false, expect_ne, expect_ok, expect_true, test_helper, unwrap_ok,
-        unwrap_some,
+        assert_eq, assert_err, assert_nonnull, assert_ok, assert_true, expect_eq, expect_err,
+        expect_false, expect_ne, expect_ok, expect_true, test_helper, unwrap_ok, unwrap_some,
     };
     use zx_status::Status;
     use zx_types::{ZX_MAX_PAGE_SHIFT, ZX_PAGER_VMO_STATS_MODIFIED};
@@ -102,27 +102,54 @@ mod aspace_rs {
                 name: "kernel_code",
                 base: code_start,
                 size: page::round_up(code_end - code_start),
-                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
+                arch_mmu_flags: ArchMmuFlags { read: true, execute: true, ..Default::default() },
             },
             KernelRegion {
                 name: "kernel_rodata",
                 base: rodata_start,
                 size: page::round_up(rodata_end - rodata_start),
-                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ,
+                arch_mmu_flags: ArchMmuFlags { read: true, ..Default::default() },
             },
             KernelRegion {
                 name: "kernel_relro",
                 base: relro_start,
                 size: page::round_up(relro_end - relro_start),
-                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ,
+                arch_mmu_flags: ArchMmuFlags { read: true, ..Default::default() },
             },
             KernelRegion {
                 name: "kernel_data_bss",
                 base: data_start,
                 size: page::round_up(end - data_start),
-                arch_mmu_flags: ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                arch_mmu_flags: ARCH_RW_FLAGS,
             },
         ]
+    }
+
+    /// Tests parsing `ArchMmuFlags` from text.
+    #[test]
+    fn arch_mmu_flags_parse_test() {
+        let rw = ArchMmuFlags { read: true, write: true, ..Default::default() };
+        expect_true!("-rw-".parse() == Ok(rw));
+        expect_true!("wr".parse() == Ok(rw));
+
+        let all = ArchMmuFlags {
+            cache: CachePolicy::Uncached,
+            user: true,
+            read: true,
+            write: true,
+            execute: true,
+            non_secure: true,
+        };
+        expect_true!("urwxNU".parse() == Ok(all));
+        let dev = ArchMmuFlags { cache: CachePolicy::UncachedDevice, ..rw };
+        expect_true!("-rw-D".parse() == Ok(dev));
+        let wc = ArchMmuFlags { cache: CachePolicy::WriteCombining, ..rw };
+        expect_true!("-rw-W".parse() == Ok(wc));
+
+        expect_true!("24".parse::<ArchMmuFlags>() == Err(Status::INVALID_ARGS));
+        expect_true!("rwz".parse::<ArchMmuFlags>() == Err(Status::INVALID_ARGS));
+        expect_true!("rUD".parse::<ArchMmuFlags>() == Err(Status::INVALID_ARGS));
+        expect_true!("rUU".parse::<ArchMmuFlags>() == Err(Status::INVALID_ARGS));
     }
 
     /// Allocates a contiguous region in kernel space, reads/writes it, then destroys it.
@@ -1287,12 +1314,11 @@ mod aspace_rs {
                     ];
                     for i in 0..3 {
                         if let Some(ref vmo) = test.mappings[i].vmo {
-                            let mmu_flags = ARCH_MMU_FLAG_PERM_READ
-                                | if test.mappings[i].flags == MmuFlags::FlagType1 {
-                                    ARCH_MMU_FLAG_PERM_WRITE
-                                } else {
-                                    0
-                                };
+                            let mmu_flags = ArchMmuFlags {
+                                read: true,
+                                write: test.mappings[i].flags == MmuFlags::FlagType1,
+                                ..Default::default()
+                            };
                             let vmar_flags = vmar::flag::SPECIFIC
                                 | if test.mappings[i].beyond_stream_size == BeyondStreamSize::Fault
                                 {
@@ -1995,8 +2021,17 @@ mod aspace_rs {
     /// Returns the read, write and execute permissions of the page at `va` in `mapping`.
     fn page_perms(mapping: &VmMapping, va: usize) -> ArchMmuFlags {
         lock!(let guard = mapping.lock().lock());
-        mapping.arch_mmu_flags_locked(guard.token(), VAddr(va))
-            & (ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE)
+        perms_only(mapping.arch_mmu_flags_locked(guard.token(), VAddr(va)))
+    }
+
+    /// Returns `flags` with only its read, write and execute permissions.
+    fn perms_only(flags: ArchMmuFlags) -> ArchMmuFlags {
+        ArchMmuFlags {
+            read: flags.read,
+            write: flags.write,
+            execute: flags.execute,
+            ..Default::default()
+        }
     }
 
     /// Expects `mapping` to start at `base` and to have one page per element of `perms`, with
@@ -2008,9 +2043,10 @@ mod aspace_rs {
         for (i, &expected) in perms.iter().enumerate() {
             let actual = page_perms(mapping, base + i * PAGE_SIZE_USIZE);
             if actual != expected {
-                kprintln!("page {i}: expected {expected:#x}, got {actual:#x}");
+                let _ =
+                    writeln!(KernelConsoleWriter, "page {i}: expected {expected}, got {actual}");
             }
-            assert_eq!(expected, actual);
+            assert_true!(expected == actual);
         }
     }
 
@@ -2029,12 +2065,10 @@ mod aspace_rs {
         ro: ArchMmuFlags,
         other: ArchMmuFlags,
     ) -> bool {
-        const R: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-        const RW: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
-        const PERMS: ArchMmuFlags =
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
+        const R: ArchMmuFlags = ArchMmuFlags { read: true, ..ArchMmuFlags::new() };
+        const RW: ArchMmuFlags = ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
         // The permissions of the pages that `other` sets.
-        let o = other & PERMS;
+        let o = perms_only(other);
         let page = |i: usize| base + i * PAGE_SIZE_USIZE;
         // The mapping that contains `va`, if there is one.
         let mapping_at =
@@ -2042,9 +2076,9 @@ mod aspace_rs {
         assert_true!(expect_page_perms(mapping, base, &[RW; 8]));
 
         // SAFETY: Every range has non-zero page-aligned size, page-aligned base (as
-        // `mapping.base()` is page-aligned), and lies within `mapping`. `ro` and `other` have no
-        // cache flags and are valid for `mapping`, which has no pages mapped in the aspace, nothing
-        // else accesses the range, and no Rust reference into that memory is live.
+        // `mapping.base()` is page-aligned), and lies within `mapping`. `ro` and `other` have the
+        // `Cached` policy and are valid for `mapping`, which has no pages mapped in the aspace,
+        // nothing else accesses the range, and no Rust reference into that memory is live.
         unsafe {
             // A range inside the mapping adds two transitions.
             assert_ok!(mapping.debug_protect(page(2), PAGE_SIZE_USIZE, ro));
@@ -2123,7 +2157,7 @@ mod aspace_rs {
             &root_vmar,
             &result.mapping,
             result.base,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { read: true, user: true, ..Default::default() },
             ARCH_RW_USER_FLAGS,
         ));
 
@@ -2163,8 +2197,8 @@ mod aspace_rs {
             &sub_vmar,
             &mapping,
             base,
-            ARCH_MMU_FLAG_PERM_READ,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ArchMmuFlags { read: true, ..Default::default() },
+            ArchMmuFlags { read: true, execute: true, ..Default::default() },
         ));
 
         expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
@@ -2177,9 +2211,9 @@ mod aspace_rs {
         // `usize`.
         let _scanner_disable = AutoVmScannerDisable::new();
 
-        const R: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-        const RW: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
-        const RX: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE;
+        const R: ArchMmuFlags = ArchMmuFlags { read: true, ..ArchMmuFlags::new() };
+        const RW: ArchMmuFlags = ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
+        const RX: ArchMmuFlags = ArchMmuFlags { read: true, execute: true, ..ArchMmuFlags::new() };
         let size = 8 * PAGE_SIZE_USIZE;
         // The last 8 pages are reserved in a private sub-VMAR, so nothing else allocates there.
         let (sub_vmar, base) = unwrap_some!(reserve_kernel_aspace_top(size));
@@ -2739,7 +2773,9 @@ mod aspace_rs {
         {
             expect_ok!(vmo.decommit_range(0, ALLOC_SIZE as u64));
             // Remove write permissions from half the mapping.
-            expect_ok!(mapping.protect(ARCH_MMU_FLAG_PERM_READ, ALLOC_SIZE / 2));
+            expect_ok!(
+                mapping.protect(ArchMmuFlags { read: true, ..Default::default() }, ALLOC_SIZE / 2)
+            );
 
             // Attempt to write fault the entire mapping.
             // SAFETY: Unit tests run on an initialized `THREAD_RUNNING` kernel thread with an
@@ -2762,7 +2798,7 @@ mod aspace_rs {
             );
 
             // Reset protections.
-            expect_ok!(mapping.protect(ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE, 0));
+            expect_ok!(mapping.protect(ARCH_RW_FLAGS, 0));
         }
 
         // Will mark modified if even one writable page is mapped even if mapping aborts early due
@@ -2954,7 +2990,12 @@ mod aspace_rs {
             // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
             // from the PMM.
             status = unsafe {
-                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Error)
+                aspace.map(
+                    BASE,
+                    &phys,
+                    ArchMmuFlags { read: true, ..Default::default() },
+                    ExistingEntryAction::Error,
+                )
             };
             assert_ok!(status, "failed first map");
 
@@ -2964,7 +3005,10 @@ mod aspace_rs {
                 expect_ok!(query_res.map(|_| ()), "bad first map");
                 if let Ok((paddr, mmu_flags)) = query_res {
                     expect_eq!(expected_phys.0, paddr.0, "bad first map");
-                    expect_eq!(ARCH_MMU_FLAG_PERM_READ, mmu_flags, "bad first map");
+                    expect_true!(
+                        ArchMmuFlags { read: true, ..Default::default() } == mmu_flags,
+                        "bad first map"
+                    );
                 }
             }
 
@@ -2973,7 +3017,12 @@ mod aspace_rs {
             // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
             // from the PMM.
             status = unsafe {
-                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Error)
+                aspace.map(
+                    BASE,
+                    &phys,
+                    ArchMmuFlags { read: true, ..Default::default() },
+                    ExistingEntryAction::Error,
+                )
             };
             expect_err!(status, Status::ALREADY_EXISTS, "double map");
 
@@ -2985,7 +3034,7 @@ mod aspace_rs {
                 aspace.map(
                     BASE + 2 * PAGE_SIZE_USIZE,
                     &phys,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    ArchMmuFlags { read: true, ..Default::default() },
                     ExistingEntryAction::Error,
                 )
             };
@@ -2997,7 +3046,7 @@ mod aspace_rs {
                 aspace.map(
                     BASE - 2 * PAGE_SIZE_USIZE,
                     &phys,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    ArchMmuFlags { read: true, ..Default::default() },
                     ExistingEntryAction::Error,
                 )
             };
@@ -3092,7 +3141,12 @@ mod aspace_rs {
             // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
             // from the PMM.
             status = unsafe {
-                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Error)
+                aspace.map(
+                    BASE,
+                    &phys,
+                    ArchMmuFlags { read: true, ..Default::default() },
+                    ExistingEntryAction::Error,
+                )
             };
             assert_ok!(status, "failed first map");
 
@@ -3100,14 +3154,8 @@ mod aspace_rs {
             // SAFETY: `aspace` is an initialized, inactive, non-unified user `ArchVmAspace`, the
             // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
             // from the PMM.
-            status = unsafe {
-                aspace.map(
-                    BASE,
-                    &phys,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                    ExistingEntryAction::Upgrade,
-                )
-            };
+            status =
+                unsafe { aspace.map(BASE, &phys, ARCH_RW_FLAGS, ExistingEntryAction::Upgrade) };
             expect_ok!(status, "map upgrade failed");
 
             // Attempt to map with upgrades allowed, should succeed but not remap anything
@@ -3116,24 +3164,26 @@ mod aspace_rs {
             // `phys.len()` pages at `BASE` lie within its range, and `phys` holds pages allocated
             // from the PMM.
             status = unsafe {
-                aspace.map(BASE, &phys, ARCH_MMU_FLAG_PERM_READ, ExistingEntryAction::Upgrade)
+                aspace.map(
+                    BASE,
+                    &phys,
+                    ArchMmuFlags { read: true, ..Default::default() },
+                    ExistingEntryAction::Upgrade,
+                )
             };
             expect_ok!(status, "map upgrade failed");
 
             // Expect that the upgrade maps succeeded
             for i in 0..phys.len() {
                 const MAP_WINDOW_PADDR_INDEX: [usize; 3] = [0, 1, 2];
-                const MAP_WINDOW_MMU_FLAGS: [ArchMmuFlags; 3] = [
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                ];
+                const MAP_WINDOW_MMU_FLAGS: [ArchMmuFlags; 3] =
+                    [ARCH_RW_FLAGS, ARCH_RW_FLAGS, ARCH_RW_FLAGS];
 
                 let query_res = aspace.query(BASE + i * PAGE_SIZE_USIZE);
                 expect_ok!(query_res.map(|_| ()), "bad map upgrade");
                 if let Ok((paddr, mmu_flags)) = query_res {
                     expect_eq!(phys[MAP_WINDOW_PADDR_INDEX[i]].0, paddr.0, "bad map upgrade");
-                    expect_eq!(MAP_WINDOW_MMU_FLAGS[i], mmu_flags, "bad map upgrade");
+                    expect_true!(MAP_WINDOW_MMU_FLAGS[i] == mmu_flags, "bad map upgrade");
                 }
             }
 
@@ -3145,7 +3195,7 @@ mod aspace_rs {
                 aspace.map(
                     BASE + 2 * PAGE_SIZE_USIZE,
                     &phys,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ARCH_RW_FLAGS,
                     ExistingEntryAction::Upgrade,
                 )
             };
@@ -3157,7 +3207,7 @@ mod aspace_rs {
                 aspace.map(
                     BASE - 2 * PAGE_SIZE_USIZE,
                     &phys,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    ArchMmuFlags { read: true, ..Default::default() },
                     ExistingEntryAction::Upgrade,
                 )
             };
@@ -3168,21 +3218,15 @@ mod aspace_rs {
             const MAP_WINDOW_SIZE: usize = 7;
             for i in 0..MAP_WINDOW_SIZE {
                 const MAP_WINDOW_PADDR_INDEX: [usize; MAP_WINDOW_SIZE] = [0, 1, 2, 1, 0, 1, 2];
-                const MAP_WINDOW_MMU_FLAGS: [ArchMmuFlags; MAP_WINDOW_SIZE] = [
-                    ARCH_MMU_FLAG_PERM_READ,
-                    ARCH_MMU_FLAG_PERM_READ,
-                    ARCH_MMU_FLAG_PERM_READ,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-                ];
+                const RO: ArchMmuFlags = ArchMmuFlags { read: true, ..ArchMmuFlags::new() };
+                const MAP_WINDOW_MMU_FLAGS: [ArchMmuFlags; MAP_WINDOW_SIZE] =
+                    [RO, RO, RO, ARCH_RW_FLAGS, ARCH_RW_FLAGS, ARCH_RW_FLAGS, ARCH_RW_FLAGS];
 
                 let query_res = aspace.query(WINDOW_BASE + i * PAGE_SIZE_USIZE);
                 expect_ok!(query_res.map(|_| ()), "bad map upgrade");
                 if let Ok((paddr, mmu_flags)) = query_res {
                     expect_eq!(phys[MAP_WINDOW_PADDR_INDEX[i]].0, paddr.0, "bad map upgrade");
-                    expect_eq!(MAP_WINDOW_MMU_FLAGS[i], mmu_flags, "bad map upgrade");
+                    expect_true!(MAP_WINDOW_MMU_FLAGS[i] == mmu_flags, "bad map upgrade");
                 }
             }
 
@@ -3205,24 +3249,23 @@ mod aspace_rs {
 
     /// Get the `mmu_flags` of the given `vaddr` of the given `aspace`.
     ///
-    /// Return 0 if the page is unmapped or on error.
+    /// Return `ArchMmuFlags::default()` if the page is unmapped or on error.
     fn get_vaddr_flags(aspace: &ArchVmAspace, vaddr: usize) -> ArchMmuFlags {
         let Ok((_unused_paddr, mmu_flags)) = aspace.query(vaddr) else {
-            return 0;
+            return ArchMmuFlags::default();
         };
         mmu_flags
     }
 
     /// Determine if the given page is mapped in.
     fn is_vaddr_mapped(aspace: &ArchVmAspace, vaddr: usize) -> bool {
-        get_vaddr_flags(aspace, vaddr) != 0
+        get_vaddr_flags(aspace, vaddr) != ArchMmuFlags::default()
     }
 
     /// Tests splitting large pages in `ArchVmAspace::protect`.
     #[test]
     fn arch_vm_aspace_protect_split_pages() {
-        const READ_ONLY: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-        const READ_WRITE: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        const READ_ONLY: ArchMmuFlags = ArchMmuFlags { read: true, ..ArchMmuFlags::new() };
 
         // Create a basic address space, starting from vaddr 0.
         // SAFETY: `[0, USER_ASPACE_SIZE)` is a valid user address space configuration, and
@@ -3269,28 +3312,27 @@ mod aspace_rs {
             aspace.protect(
                 PROTECTED_RANGE,
                 /*count=*/ PROTECTED_PAGES,
-                READ_WRITE,
+                ARCH_RW_FLAGS,
                 ARCH_UNMAP_OPTION_ENLARGE,
             )
         });
 
         // Ensure the pages inside the range changed.
-        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE), READ_WRITE);
-        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE + PAGE_SIZE_USIZE), READ_WRITE);
+        expect_true!(get_vaddr_flags(&aspace, PROTECTED_RANGE) == ARCH_RW_FLAGS);
+        expect_true!(get_vaddr_flags(&aspace, PROTECTED_RANGE + PAGE_SIZE_USIZE) == ARCH_RW_FLAGS);
 
         // Ensure the pages surrounding the range did not change.
-        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE - PAGE_SIZE_USIZE), READ_ONLY);
-        expect_eq!(
-            get_vaddr_flags(&aspace, PROTECTED_RANGE + PROTECTED_PAGES * PAGE_SIZE_USIZE),
-            READ_ONLY
+        expect_true!(get_vaddr_flags(&aspace, PROTECTED_RANGE - PAGE_SIZE_USIZE) == READ_ONLY);
+        expect_true!(
+            get_vaddr_flags(&aspace, PROTECTED_RANGE + PROTECTED_PAGES * PAGE_SIZE_USIZE)
+                == READ_ONLY
         );
     }
 
     /// Tests out-of-memory handling when splitting large pages in `ArchVmAspace::protect`.
     #[test]
     fn arch_vm_aspace_protect_split_pages_out_of_memory() {
-        const READ_ONLY: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-        const READ_WRITE: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        const READ_ONLY: ArchMmuFlags = ArchMmuFlags { read: true, ..ArchMmuFlags::new() };
 
         // Create a custom allocator that we can cause to stop returning allocations.
         //
@@ -3372,15 +3414,15 @@ mod aspace_rs {
             aspace.protect(
                 PROTECTED_RANGE,
                 /*count=*/ 2,
-                READ_WRITE,
+                ARCH_RW_FLAGS,
                 ARCH_UNMAP_OPTION_ENLARGE,
             )
         };
         expect_err!(status, Status::NO_MEMORY);
 
         // The pages surrounding our protect range should still be mapped.
-        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE - PAGE_SIZE_USIZE), READ_ONLY);
-        expect_eq!(get_vaddr_flags(&aspace, PROTECTED_RANGE + PROTECTED_SIZE), READ_ONLY);
+        expect_true!(get_vaddr_flags(&aspace, PROTECTED_RANGE - PAGE_SIZE_USIZE) == READ_ONLY);
+        expect_true!(get_vaddr_flags(&aspace, PROTECTED_RANGE + PROTECTED_SIZE) == READ_ONLY);
 
         // The pages we tried to protect should still be mapped, albeit permissions might
         // be changed.
@@ -3416,9 +3458,9 @@ mod aspace_rs {
                     expect_true!(region.is_mapping());
                     let mapping = unwrap_some!(region.into_vm_mapping());
                     ksync::lock!(let guard = mapping.lock().lock());
-                    expect_eq!(
-                        kernel_region.arch_mmu_flags,
-                        mapping.arch_mmu_flags_locked(guard.token(), VAddr(base)),
+                    expect_true!(
+                        kernel_region.arch_mmu_flags
+                            == mapping.arch_mmu_flags_locked(guard.token(), VAddr(base)),
                         kernel_region.name
                     );
                     break;
@@ -3915,9 +3957,9 @@ mod aspace_rs {
 
         let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE * 4));
 
-        // Create a read-only user mapping. Since there is no ARCH_MMU_FLAG_PERM_WRITE,
+        // Create a read-only user mapping. Since there is no write permission,
         // force_writable won't trivially succeed.
-        let arch_read_user_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER;
+        let arch_read_user_flags = ArchMmuFlags { user: true, read: true, ..Default::default() };
         let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
             0,
             PAGE_SIZE_USIZE * 4,
@@ -4136,7 +4178,7 @@ mod aspace_rs {
                 );
                 assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ true, false));
                 let (_, flags) = unwrap_ok!(kernel_aspace.arch_aspace().query(result.base));
-                assert_ne!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
+                assert_true!(flags.write);
             }
 
             // 2. Mixed-protection non-dynamic kernel mapping (RO page 0 + RW page 1):
@@ -4164,7 +4206,7 @@ mod aspace_rs {
                     kernel_vmar.protect(
                         VAddr(result.base),
                         PAGE_SIZE_USIZE,
-                        ARCH_MMU_FLAG_PERM_READ,
+                        ArchMmuFlags { read: true, ..Default::default() },
                         VmAddressRegionOpChildren::No,
                     )
                 });
@@ -4183,8 +4225,8 @@ mod aspace_rs {
                 // RW suffix with `commit = true` installs a writable PTE.
                 assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
                 let (_, flags) = unwrap_ok!(kernel_aspace.arch_aspace().query(result.base));
-                expect_eq!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
-                expect_ne!(0, flags & ARCH_MMU_FLAG_PERM_READ);
+                expect_false!(flags.write);
+                expect_true!(flags.read);
 
                 assert_ok!(mapping.map_range(
                     PAGE_SIZE_USIZE,
@@ -4194,7 +4236,7 @@ mod aspace_rs {
                 ));
                 let (_, flags) =
                     unwrap_ok!(kernel_aspace.arch_aspace().query(result.base + PAGE_SIZE_USIZE));
-                assert_ne!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
+                assert_true!(flags.write);
             }
 
             // 3. Dynamic kernel mapping (`DEBUG_DYNAMIC_KERNEL_MAPPING`) must still strip write
@@ -4215,8 +4257,8 @@ mod aspace_rs {
 
                 assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
                 let (_, flags) = unwrap_ok!(kernel_aspace.arch_aspace().query(result.base));
-                expect_eq!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
-                expect_ne!(0, flags & ARCH_MMU_FLAG_PERM_READ);
+                expect_false!(flags.write);
+                expect_true!(flags.read);
             }
 
             // 4. User address space mapping must still strip write permission for dirty tracking.
@@ -4244,8 +4286,8 @@ mod aspace_rs {
 
                 assert_ok!(mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
                 let (_, flags) = unwrap_ok!(user_aspace.arch_aspace().query(result.base));
-                expect_eq!(0, flags & ARCH_MMU_FLAG_PERM_WRITE);
-                expect_ne!(0, flags & ARCH_MMU_FLAG_PERM_READ);
+                expect_false!(flags.write);
+                expect_true!(flags.read);
             }
         }
     }

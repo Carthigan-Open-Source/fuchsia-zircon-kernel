@@ -279,18 +279,18 @@ const fn mmu_non_leaf_pte(pa: u64, global: bool) -> Pte {
 }
 
 /// Converts high-level architectural MMU flags to low-level leaf descriptor attributes.
-fn mmu_flags_to_pte_attr(flags: u32, global: bool) -> Pte {
+fn mmu_flags_to_pte_attr(flags: ArchMmuFlags, global: bool) -> Pte {
     let mut attr = RISCV64_PTE_V | RISCV64_PTE_A | RISCV64_PTE_D;
-    if (flags & (ARCH_MMU_FLAG_PERM_USER as u32)) != 0 {
+    if flags.user {
         attr |= RISCV64_PTE_U;
     }
-    if (flags & (ARCH_MMU_FLAG_PERM_READ as u32)) != 0 {
+    if flags.read {
         attr |= RISCV64_PTE_R;
     }
-    if (flags & (ARCH_MMU_FLAG_PERM_WRITE as u32)) != 0 {
+    if flags.write {
         attr |= RISCV64_PTE_W;
     }
-    if (flags & (ARCH_MMU_FLAG_PERM_EXECUTE as u32)) != 0 {
+    if flags.execute {
         attr |= RISCV64_PTE_X;
     }
     if global {
@@ -298,11 +298,10 @@ fn mmu_flags_to_pte_attr(flags: u32, global: bool) -> Pte {
     }
 
     if super::feature::has_svpbmt() {
-        match (flags & (ARCH_MMU_FLAG_CACHE_MASK as u32)) as u8 {
-            ARCH_MMU_FLAG_CACHED => attr |= RISCV64_PTE_PBMT_PMA,
-            ARCH_MMU_FLAG_UNCACHED | ARCH_MMU_FLAG_WRITE_COMBINING => attr |= RISCV64_PTE_PBMT_NC,
-            ARCH_MMU_FLAG_UNCACHED_DEVICE => attr |= RISCV64_PTE_PBMT_IO,
-            _ => {}
+        match flags.cache {
+            CachePolicy::Cached => attr |= RISCV64_PTE_PBMT_PMA,
+            CachePolicy::Uncached | CachePolicy::WriteCombining => attr |= RISCV64_PTE_PBMT_NC,
+            CachePolicy::UncachedDevice => attr |= RISCV64_PTE_PBMT_IO,
         }
     }
 
@@ -310,34 +309,28 @@ fn mmu_flags_to_pte_attr(flags: u32, global: bool) -> Pte {
 }
 
 /// Converts low-level leaf descriptor attributes to high-level architectural MMU flags.
-fn mmu_flags_from_pte(pte: Pte) -> u8 {
-    let mut flags = 0u8;
-    if (pte & RISCV64_PTE_U) != 0 {
-        flags |= ARCH_MMU_FLAG_PERM_USER;
-    }
-    if (pte & RISCV64_PTE_R) != 0 {
-        flags |= ARCH_MMU_FLAG_PERM_READ;
-    }
-    if (pte & RISCV64_PTE_W) != 0 {
-        flags |= ARCH_MMU_FLAG_PERM_WRITE;
-    }
-    if (pte & RISCV64_PTE_X) != 0 {
-        flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-    }
-
-    if super::feature::has_svpbmt() {
+fn mmu_flags_from_pte(pte: Pte) -> ArchMmuFlags {
+    let cache = if super::feature::has_svpbmt() {
         match pte & RISCV64_PTE_PBMT_MASK {
-            // PMA state basically means default cache parameters, as determined by
-            // physical address.  Don't actually report it as CACHED here since we
-            // can't know here what the actual underlying physical range's type is.
-            RISCV64_PTE_PBMT_PMA => {}
-            RISCV64_PTE_PBMT_NC => flags |= ARCH_MMU_FLAG_UNCACHED,
-            RISCV64_PTE_PBMT_IO => flags |= ARCH_MMU_FLAG_UNCACHED_DEVICE,
+            // PMA means the default cache parameters of the physical address.
+            // The range's type isn't known here, so report `Cached`, the default.
+            RISCV64_PTE_PBMT_PMA => CachePolicy::Cached,
+            RISCV64_PTE_PBMT_NC => CachePolicy::Uncached,
+            RISCV64_PTE_PBMT_IO => CachePolicy::UncachedDevice,
             _ => panic!("unexpected pte value {pte:#x}"),
         }
-    }
+    } else {
+        CachePolicy::Cached
+    };
 
-    flags
+    ArchMmuFlags {
+        cache,
+        user: (pte & RISCV64_PTE_U) != 0,
+        read: (pte & RISCV64_PTE_R) != 0,
+        write: (pte & RISCV64_PTE_W) != 0,
+        execute: (pte & RISCV64_PTE_X) != 0,
+        ..Default::default()
+    }
 }
 
 /// Validates that a user address space base and size are page-aligned and entirely within the user half of Sv39.
@@ -1759,13 +1752,13 @@ unsafe fn map_pages(
     vaddr: usize,
     paddrs: &[PAddr],
     page_size: usize,
-    mmu_flags: u32,
+    mmu_flags: ArchMmuFlags,
     existing_action: ExistingEntryAction,
     page_table: *mut Pte,
     aspace: &LockedAspace<'_, '_>,
 ) -> Result<(), Status> {
     let attrs = mmu_flags_to_pte_attr(mmu_flags, aspace.is_kernel());
-    let ro = (mmu_flags & (ARCH_MMU_FLAG_PERM_RWX_MASK as u32)) == (ARCH_MMU_FLAG_PERM_READ as u32);
+    let ro = mmu_flags.is_read_only();
     stack_pin_init!(let cm = ConsistencyManager::new(aspace));
     let mut cursor = MappingCursor::new(paddrs, page_size, VAddr(vaddr));
     // SAFETY: the table passed here is page-aligned with NUM_PAGE_TABLE_ENTRIES
@@ -1849,7 +1842,7 @@ unsafe fn protect_pages(
     vaddr: usize,
     vaddr_rel: usize,
     size: usize,
-    mmu_flags: u32,
+    mmu_flags: ArchMmuFlags,
     level: usize,
     page_table: *mut Pte,
     aspace: &LockedAspace<'_, '_>,
@@ -2256,7 +2249,7 @@ unsafe fn aspace_map_contiguous(
     vaddr: usize,
     paddr: PAddr,
     count: usize,
-    mmu_flags: u8,
+    mmu_flags: ArchMmuFlags,
 ) -> Result<(), Status> {
     let top_table = aspace.top_table();
     debug_assert!(!top_table.is_null());
@@ -2269,7 +2262,7 @@ unsafe fn aspace_map_contiguous(
     if !aspace.is_valid_vaddr(vaddr) {
         return Err(Status::OUT_OF_RANGE);
     }
-    if (mmu_flags & ARCH_MMU_FLAG_PERM_READ) == 0 {
+    if !mmu_flags.read {
         return Err(Status::INVALID_ARGS);
     }
     if (vaddr & PAGE_MASK) != 0 || (paddr.0 & PAGE_MASK) != 0 {
@@ -2282,7 +2275,7 @@ unsafe fn aspace_map_contiguous(
         return Err(Status::OUT_OF_RANGE);
     }
 
-    if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+    if mmu_flags.execute {
         let mut cache_cm = Riscv64VmICacheConsistencyManager::new();
         for idx in 0..count {
             let page_paddr = (paddr.0 as u64).wrapping_add(idx.wrapping_mul(page::SIZE) as u64);
@@ -2304,7 +2297,7 @@ unsafe fn aspace_map_contiguous(
             vaddr,
             &[paddr],
             count * page::SIZE,
-            mmu_flags as u32,
+            mmu_flags,
             ExistingEntryAction::Error,
             top_table,
             aspace,
@@ -2320,7 +2313,7 @@ unsafe fn aspace_map(
     aspace: &LockedAspace<'_, '_>,
     vaddr: usize,
     phys: &[PAddr],
-    mmu_flags: u8,
+    mmu_flags: ArchMmuFlags,
     existing_action: ExistingEntryAction,
 ) -> Result<(), Status> {
     let top_table = aspace.top_table();
@@ -2338,7 +2331,7 @@ unsafe fn aspace_map(
     if (vaddr & PAGE_MASK) != 0 {
         return Err(Status::INVALID_ARGS);
     }
-    if (mmu_flags & ARCH_MMU_FLAG_PERM_READ) == 0 {
+    if !mmu_flags.read {
         return Err(Status::INVALID_ARGS);
     }
     for &pa in phys {
@@ -2354,7 +2347,7 @@ unsafe fn aspace_map(
         return Err(Status::OUT_OF_RANGE);
     }
 
-    if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+    if mmu_flags.execute {
         let mut cache_cm = Riscv64VmICacheConsistencyManager::new();
         for &pa in phys {
             // Ignore non-physmap pages, such as device MMIO or reserved firmware
@@ -2369,9 +2362,7 @@ unsafe fn aspace_map(
 
     // SAFETY: `top_table` was null-checked above and is the root translation table
     // this aspace owns.
-    unsafe {
-        map_pages(vaddr, phys, page::SIZE, mmu_flags as u32, existing_action, top_table, aspace)
-    }
+    unsafe { map_pages(vaddr, phys, page::SIZE, mmu_flags, existing_action, top_table, aspace) }
 }
 
 /// Unmaps a range of virtual addresses.
@@ -2429,7 +2420,7 @@ unsafe fn aspace_protect(
     aspace: &LockedAspace<'_, '_>,
     vaddr: usize,
     count: usize,
-    mmu_flags: u8,
+    mmu_flags: ArchMmuFlags,
     _enlarge: u8,
 ) -> Result<(), Status> {
     let top_table = aspace.top_table();
@@ -2442,7 +2433,7 @@ unsafe fn aspace_protect(
     if (vaddr & PAGE_MASK) != 0 {
         return Err(Status::INVALID_ARGS);
     }
-    if (mmu_flags & ARCH_MMU_FLAG_PERM_READ) == 0 {
+    if !mmu_flags.read {
         return Err(Status::INVALID_ARGS);
     }
     if count == 0 {
@@ -2452,7 +2443,7 @@ unsafe fn aspace_protect(
         return Err(Status::INVALID_ARGS);
     }
 
-    if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+    if mmu_flags.execute {
         // Pages becoming executable need their caches synced first.  The sync has
         // to run on kernel virtual addresses to avoid translation faults, so each
         // page is queried for its physical address and synced through the physmap.
@@ -2467,7 +2458,7 @@ unsafe fn aspace_protect(
             let page_va = vaddr + idx * page::SIZE;
             if let Ok((pa, flags)) =
                 query_page_table(top_table, aspace.base(), aspace.size(), page_va)
-                && (flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0
+                && !flags.execute
                 && is_physmap_page_mapped(pa.0 as u64)
             {
                 // SAFETY: Early feature init has completed, and `pa` is mapped in the physmap so
@@ -2486,7 +2477,7 @@ unsafe fn aspace_protect(
             vaddr,
             vaddr,
             count * page::SIZE,
-            mmu_flags as u32,
+            mmu_flags,
             NUM_PAGE_TABLE_LEVELS - 1,
             top_table,
             aspace,
@@ -3133,7 +3124,7 @@ impl Riscv64ArchVmAspace {
         existing_action: ExistingEntryAction,
     ) -> Result<(), Status> {
         self.canary.assert();
-        ltracef!("vaddr {vaddr:#x} count {} flags {mmu_flags:#x}\n", phys.len());
+        ltracef!("vaddr {vaddr:#x} count {} flags {mmu_flags}\n", phys.len());
         lock!(let guard = self.lock_mutex());
         let locked = LockedAspace::new(self, &guard);
         // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
@@ -3155,7 +3146,7 @@ impl Riscv64ArchVmAspace {
         mmu_flags: ArchMmuFlags,
     ) -> Result<(), Status> {
         self.canary.assert();
-        ltracef!("vaddr {vaddr:#x} paddr {:#x} count {count} flags {mmu_flags:#x}\n", paddr.0);
+        ltracef!("vaddr {vaddr:#x} paddr {:#x} count {count} flags {mmu_flags}\n", paddr.0);
         lock!(let guard = self.lock_mutex());
         let locked = LockedAspace::new(self, &guard);
         // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
@@ -3198,7 +3189,7 @@ impl Riscv64ArchVmAspace {
         enlarge: ArchUnmapOptions,
     ) -> Result<(), Status> {
         self.canary.assert();
-        ltracef!("vaddr {vaddr:#x} count {count} flags {mmu_flags:#x}\n");
+        ltracef!("vaddr {vaddr:#x} count {count} flags {mmu_flags}\n");
         lock!(let guard = self.lock_mutex());
         let locked = LockedAspace::new(self, &guard);
         // SAFETY: `locked` proves the lock is held for the whole walk, and caller upholds
@@ -3284,7 +3275,7 @@ impl Riscv64ArchVmAspace {
         _end: usize,
         _align: usize,
         _size: usize,
-        _mmu_flags: ArchMmuFlags,
+        _mmu_flags: Option<ArchMmuFlags>,
     ) -> usize {
         self.canary.assert();
         // riscv64 places no architectural constraint on where a mapping may go, so the bottom of
@@ -3501,7 +3492,7 @@ mod tests {
     use fbl::NameArray;
     use unittest::{
         assert_eq, assert_err, assert_false, assert_ne, assert_ok, assert_true, expect_eq,
-        expect_err, expect_ok, unwrap_ok, unwrap_some,
+        expect_err, expect_ok, expect_true, unwrap_ok, unwrap_some,
     };
 
     /// Test virtual address to page table index calculation across levels.
@@ -3533,8 +3524,8 @@ mod tests {
     /// Test conversion between MMU flags and PTE attributes.
     #[test]
     fn test_mmu_flags_conversion() {
-        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_USER;
-        let pte = mmu_flags_to_pte_attr(flags as u32, false);
+        let flags = ArchMmuFlags { read: true, write: true, user: true, ..Default::default() };
+        let pte = mmu_flags_to_pte_attr(flags, false);
         assert_true!(pte_is_valid(pte));
         assert_true!(pte_is_leaf(pte));
         assert_eq!(pte & RISCV64_PTE_R, RISCV64_PTE_R);
@@ -3544,11 +3535,11 @@ mod tests {
         assert_eq!(pte & RISCV64_PTE_G, 0);
 
         let roundtrip_flags = mmu_flags_from_pte(pte);
-        assert_eq!(
-            roundtrip_flags & ARCH_MMU_FLAG_PERM_RWX_MASK,
-            flags & ARCH_MMU_FLAG_PERM_RWX_MASK
+        assert_true!(
+            (roundtrip_flags.read, roundtrip_flags.write, roundtrip_flags.execute)
+                == (flags.read, flags.write, flags.execute)
         );
-        assert_eq!(roundtrip_flags & ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_USER);
+        assert_true!(roundtrip_flags.user);
     }
 
     /// Test validation of user address space base and size.
@@ -3672,9 +3663,8 @@ mod tests {
     #[test]
     fn test_upgrade_ro_output_addr_bbm() {
         const VA: usize = 1usize << 30;
-        const RW_FLAGS: u8 =
-            ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
-        const RO_FLAGS: u8 = ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ;
+        let rw_flags = ArchMmuFlags { user: true, read: true, write: true, ..Default::default() };
+        let ro_flags = ArchMmuFlags { user: true, read: true, ..Default::default() };
 
         let (page0, pa0) = unwrap_ok!(crate::vm::pmm::alloc_page(0));
         let mut free_page0 = zr::defer(|| {
@@ -3709,7 +3699,7 @@ mod tests {
         let init_paddrs = [pa0, pa1];
         // SAFETY: `aspace` is initialized and `init_paddrs` holds two valid page-aligned
         // addresses.
-        assert_ok!(unsafe { aspace.map(VA, &init_paddrs, RW_FLAGS, ExistingEntryAction::Error) });
+        assert_ok!(unsafe { aspace.map(VA, &init_paddrs, rw_flags, ExistingEntryAction::Error) });
         let mut unmap_pages = zr::defer(|| {
             // SAFETY: `aspace` is local, initialized, and inactive.
             let _ = unsafe { aspace.unmap(VA, 2, ARCH_UNMAP_OPTION_NONE) };
@@ -3719,7 +3709,7 @@ mod tests {
             lock!(let guard = aspace.lock_mutex());
             let locked = LockedAspace::new(&aspace, &guard);
             let top_table = locked.top_table();
-            let ro_attrs = mmu_flags_to_pte_attr(RO_FLAGS as u32, false);
+            let ro_attrs = mmu_flags_to_pte_attr(ro_flags, false);
 
             // Same output address with `ro = true` must neither downgrade permissions nor flush.
             {
@@ -3744,7 +3734,7 @@ mod tests {
                 });
                 expect_eq!(cm.tracker.num_pending_tlb_runs, 1);
                 let mut query_pa = PAddr(0);
-                let mut query_flags = 0;
+                let mut query_flags = ArchMmuFlags::new();
                 expect_ok!(query_page_table(top_table, aspace.base, aspace.size, VA).map(
                     |(pa_out, flags_out)| {
                         query_pa = pa_out;
@@ -3752,7 +3742,7 @@ mod tests {
                     },
                 ));
                 expect_eq!(pa0.0, query_pa.0);
-                expect_eq!(RW_FLAGS, query_flags);
+                expect_true!(rw_flags == query_flags);
             }
 
             // Different output address with `ro = true` must perform synchronous break-before-make
@@ -3779,7 +3769,7 @@ mod tests {
                 });
                 expect_eq!(cm.tracker.num_pending_tlb_runs, 0);
                 let mut query_pa = PAddr(0);
-                let mut query_flags = 0;
+                let mut query_flags = ArchMmuFlags::new();
                 expect_ok!(query_page_table(top_table, aspace.base, aspace.size, VA).map(
                     |(pa_out, flags_out)| {
                         query_pa = pa_out;
@@ -3787,7 +3777,7 @@ mod tests {
                     },
                 ));
                 expect_eq!(pa1.0, query_pa.0);
-                expect_eq!(RO_FLAGS, query_flags);
+                expect_true!(ro_flags == query_flags);
             }
         }
 
@@ -3815,8 +3805,8 @@ mod tests {
         // Device MMIO, reserved firmware regions and anything past the end of RAM have no
         // physmap alias, so mapping them executable must not clean the cache through one.
         const VA: usize = 1usize << 30;
-        const RX_FLAGS: u8 = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE;
-        const RO_FLAGS: u8 = ARCH_MMU_FLAG_PERM_READ;
+        let rx_flags = ArchMmuFlags { read: true, execute: true, ..Default::default() };
+        let ro_flags = ArchMmuFlags { read: true, ..Default::default() };
 
         // RAM is in the physmap; the first page past the end of RAM is not.
         let (ram_page, ram_pa) = unwrap_ok!(crate::vm::pmm::alloc_page(0));
@@ -3853,28 +3843,28 @@ mod tests {
             let paddrs = [pa];
             // SAFETY: `aspace` is initialized and never switched onto a hart, so nothing
             // dereferences `pa`; `paddrs` holds one page-aligned address.
-            expect_ok!(unsafe { aspace.map(VA, &paddrs, RX_FLAGS, ExistingEntryAction::Error) });
+            expect_ok!(unsafe { aspace.map(VA, &paddrs, rx_flags, ExistingEntryAction::Error) });
             let mut query_pa = PAddr(0);
-            let mut query_flags = 0u8;
+            let mut query_flags = ArchMmuFlags::new();
             expect_ok!(aspace.query(VA).map(|(pa_out, flags_out)| {
                 query_pa = pa_out;
                 query_flags = flags_out;
             }));
             expect_eq!(pa.0, query_pa.0);
-            expect_eq!(RX_FLAGS, query_flags & ARCH_MMU_FLAG_PERM_RWX_MASK);
+            expect_true!(query_flags.read && query_flags.execute && !query_flags.write);
             // SAFETY: `aspace` is local and inactive.
             expect_ok!(unsafe { aspace.unmap(VA, 1, ARCH_UNMAP_OPTION_NONE) });
 
             // SAFETY: as above; `pa` is page aligned and nothing dereferences it.
-            expect_ok!(unsafe { aspace.map_contiguous(VA, pa, 1, RX_FLAGS) });
+            expect_ok!(unsafe { aspace.map_contiguous(VA, pa, 1, rx_flags) });
             // SAFETY: `aspace` is local and inactive.
             expect_ok!(unsafe { aspace.unmap(VA, 1, ARCH_UNMAP_OPTION_NONE) });
 
             // Read-only first, then upgrade, so protect finds populated non-executable PTEs.
             // SAFETY: as above.
-            expect_ok!(unsafe { aspace.map(VA, &paddrs, RO_FLAGS, ExistingEntryAction::Error) });
+            expect_ok!(unsafe { aspace.map(VA, &paddrs, ro_flags, ExistingEntryAction::Error) });
             // SAFETY: `aspace` is local and inactive.
-            expect_ok!(unsafe { aspace.protect(VA, 1, RX_FLAGS, ARCH_UNMAP_OPTION_NONE) });
+            expect_ok!(unsafe { aspace.protect(VA, 1, rx_flags, ARCH_UNMAP_OPTION_NONE) });
             // SAFETY: `aspace` is local and inactive.
             expect_ok!(unsafe { aspace.unmap(VA, 1, ARCH_UNMAP_OPTION_NONE) });
         }
@@ -3887,8 +3877,9 @@ mod tests {
     /// Test the page table walks on the last two pages of the kernel aspace (ends at 2^64).
     #[test]
     fn test_kernel_aspace_top_pages() {
-        const RW_FLAGS: u8 = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
-        const RO_FLAGS: u8 = ARCH_MMU_FLAG_PERM_READ;
+        const RW_FLAGS: ArchMmuFlags =
+            ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
+        const RO_FLAGS: ArchMmuFlags = ArchMmuFlags { read: true, ..ArchMmuFlags::new() };
         // The kernel aspace ends at 2^64, so this is the address of its second to last page.
         const VA0: usize = (usize::MAX - page::SIZE + 1) - page::SIZE;
         const VA1: usize = VA0 + page::SIZE;
@@ -3967,10 +3958,12 @@ mod tests {
                 keep_reservation.set(true);
             }
         });
-        let check = |va: usize, pa: PAddr, flags: u8| -> bool {
+        let check = |va: usize, pa: PAddr, flags: ArchMmuFlags| -> bool {
             match arch.query(va) {
                 Ok((pa_out, flags_out)) => {
-                    pa_out.0 == pa.0 && (flags_out & ARCH_MMU_FLAG_PERM_RWX_MASK) == flags
+                    pa_out.0 == pa.0
+                        && (flags_out.read, flags_out.write, flags_out.execute)
+                            == (flags.read, flags.write, flags.execute)
                 }
                 Err(_) => false,
             }

@@ -8,9 +8,7 @@ use crate::arch_rs::{KERNEL_ASPACE_BASE, KERNEL_ASPACE_SIZE};
 use crate::kernel::event::Event;
 use crate::ksync_kernel::CriticalMutexOrderedPolicy;
 use crate::user_copy::UserInOutPtr;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::page::VmPagePtr;
 use crate::vm::page_source::{PageProvider, PageSource, PageSourceProperties, ProviderRequest};
@@ -34,10 +32,11 @@ use zx_status::Status;
 use zx_types::ZX_MAX_NAME_LEN;
 
 /// Read-write MMU permission flags for kernel mappings.
-pub const ARCH_RW_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+pub const ARCH_RW_FLAGS: ArchMmuFlags =
+    ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
 
 /// Read-write MMU permission flags for user mappings.
-pub const ARCH_RW_USER_FLAGS: ArchMmuFlags = ARCH_RW_FLAGS | ARCH_MMU_FLAG_PERM_USER;
+pub const ARCH_RW_USER_FLAGS: ArchMmuFlags = ArchMmuFlags { user: true, ..ARCH_RW_FLAGS };
 
 /// Stubbed page provider that is intended to be allowed to create a vmo that believes it is backed
 /// by a user pager, but is incapable of actually providing pages.
@@ -256,7 +255,7 @@ pub unsafe fn verify_mapped_page_range(
     while offset < expected_mapped_page_count * page::SIZE {
         let (_paddr_writable, mmu_flags) =
             unittest::unwrap_ok!(active_aspace.arch_aspace().query(base + offset));
-        unittest::expect_true!((mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0);
+        unittest::expect_true!(mmu_flags.read);
         offset += page::SIZE;
     }
 

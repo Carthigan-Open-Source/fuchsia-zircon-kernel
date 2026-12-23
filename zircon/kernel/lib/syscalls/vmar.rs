@@ -477,7 +477,6 @@ mod tests {
     };
     use crate::object::InitialMutability;
     use crate::user_memory::UserMemory;
-    use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_USER;
     use crate::vm::pmm;
     use crate::vm::vm_aspace::{Type, VmAspace};
     use crate::vm::vm_object_paged::VmObjectPaged;
@@ -511,8 +510,7 @@ mod tests {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
         let root_vmar = unwrap_some!(aspace.root_vmar());
-        let (vmar_handle, vmar_rights) =
-            unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar, ARCH_MMU_FLAG_PERM_USER));
+        let (vmar_handle, vmar_rights) = unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar));
         let vmar = vmar_handle.dispatcher();
 
         // Bounded paged VMO (`stream_size == vmo_size`) defers creating a `StreamSizeManager`.
@@ -607,8 +605,7 @@ mod tests {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
         let root_vmar = unwrap_some!(aspace.root_vmar());
-        let (vmar_handle, vmar_rights) =
-            unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar, ARCH_MMU_FLAG_PERM_USER));
+        let (vmar_handle, vmar_rights) = unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar));
         let vmar = vmar_handle.dispatcher();
 
         let paged = unwrap_ok!(VmObjectPaged::create(0, 0, page::SIZE as u64));
@@ -684,8 +681,7 @@ mod tests {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
         let root_vmar = unwrap_some!(aspace.root_vmar());
-        let (vmar_handle, vmar_rights) =
-            unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar, ARCH_MMU_FLAG_PERM_USER));
+        let (vmar_handle, vmar_rights) = unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar));
         let vmar = vmar_handle.dispatcher();
 
         let contig_vmo = unwrap_ok!(VmObjectPaged::create_contiguous(0, page::SIZE as u64, 0));
@@ -741,8 +737,7 @@ mod tests {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
         let root_vmar = unwrap_some!(aspace.root_vmar());
-        let (vmar_handle, vmar_rights) =
-            unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar, ARCH_MMU_FLAG_PERM_USER));
+        let (vmar_handle, vmar_rights) = unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar));
         let vmar = vmar_handle.dispatcher();
 
         let phys_vmo = unwrap_ok!(VmObjectPhysical::create(pa, page::SIZE));
@@ -798,8 +793,7 @@ mod tests {
             aspace.destroy().expect("failed to destroy test VmAspace");
         });
         let root_vmar = unwrap_some!(aspace.root_vmar());
-        let (vmar_handle, vmar_rights) =
-            unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar, ARCH_MMU_FLAG_PERM_USER));
+        let (vmar_handle, vmar_rights) = unwrap_ok!(VmAddressRegionDispatcher::create(root_vmar));
         let vmar = vmar_handle.dispatcher();
 
         let paged_no_ssm = unwrap_ok!(VmObjectPaged::create(0, 0, page::SIZE as u64));

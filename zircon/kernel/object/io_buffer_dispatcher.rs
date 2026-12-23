@@ -16,7 +16,7 @@ use crate::kernel::koid;
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserInPtr;
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pinned_vm_object::PinnedVmObject;
 use crate::vm::pmm;
 use crate::vm::vm_aspace::VmAspace;
@@ -231,7 +231,7 @@ impl IobRegionIdAllocator {
                 0,
                 vmo,
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags { read: true, write: true, ..Default::default() },
             )?;
             let kernel_mapping =
                 KernelMapping { mapping: map_result.mapping, base: VAddr(map_result.base) };

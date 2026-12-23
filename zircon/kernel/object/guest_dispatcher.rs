@@ -102,7 +102,7 @@ impl GuestDispatcher {
         let new_guest_handle =
             KernelHandle::new(Self::alloc_with_state(0, |_, _| GuestDispatcherState::init(guest))?);
 
-        let (vmar_handle, vmar_rights) = VmAddressRegionDispatcher::create(vmar, 0)?;
+        let (vmar_handle, vmar_rights) = VmAddressRegionDispatcher::create(vmar)?;
 
         Ok((new_guest_handle, Self::default_rights(), vmar_handle, vmar_rights))
     }

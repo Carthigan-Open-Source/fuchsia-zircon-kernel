@@ -16,7 +16,7 @@ use entry::Key;
 use crate::kernel::semaphore::Semaphore;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::object_cache::{ObjectCache, UniquePtr};
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::page::object::MAX_PIN_COUNT;
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_object::VmObjectInterface;
@@ -289,7 +289,7 @@ impl PageMap {
             0,
             VmObjectPaged::into_vm_object(vmo.clone()),
             page_offset_in_vmo as u64,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )?;
         let unmap = DropGuard::new(mapping_result.mapping.clone(), |mapping| {
             let _ = mapping.destroy();

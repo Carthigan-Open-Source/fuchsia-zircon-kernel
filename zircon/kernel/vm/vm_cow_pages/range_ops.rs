@@ -1991,7 +1991,7 @@ impl VmCowPages {
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
         {
             core::hint::cold_path();
             pages.finalize();

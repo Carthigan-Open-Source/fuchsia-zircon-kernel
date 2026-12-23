@@ -296,7 +296,10 @@ pub unsafe fn gicv2_hw_interface_register() {
     }
     // SAFETY: Caller guarantees this is called at most once across all GIC drivers (neither GICv2
     // nor GICv3 has previously registered) during single-threaded post-VM boot before secondary
-    // CPUs are brought up and before any `gic_*` hardware interface calls run.
+    // CPUs are brought up and before any `gic_*` hardware interface calls run. `get_gicv` returns
+    // only the physical address of `gicv_address()`, which by its safety-usable invariant is in the
+    // driver's uncached device mapping of the GICV registers. The physmap covers only RAM, so the
+    // kernel maps them no other way.
     unsafe {
         arm_gic_hw_interface_register(&GICV2_HW_INTERFACE);
     }

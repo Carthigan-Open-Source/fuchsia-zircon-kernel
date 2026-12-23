@@ -7,10 +7,7 @@
 use crate::arch_rs::{InterruptDisableGuard, curr_cpu_num};
 use crate::kernel::types::PAddr;
 use crate::kernel::{scheduler, thread};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_EXECUTE,
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE, ArchMmuFlags,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::{Type, VmAspace};
 use crate::vm::vm_object::VmObjectInterface;
@@ -82,12 +79,15 @@ init::lk_init_hook!(efi_init, efi_init_hook, init::LkInitLevel(init::LK_INIT_LEV
 /// # Safety
 ///
 /// The caller must ensure that:
+///
 /// - Nothing accesses `[aspace.base() + base.0, aspace.base() + base.0 + size)` in `aspace`, or
 ///   the rest of any page (including any large page) it partly covers, in a way that relies on it
 ///   staying mapped, and no Rust reference into that memory is live.
 /// - `post_handoff_bootstrap` has initialized `gPhysHandoff` from `physboot`, `end_handoff` has
 ///   not yet begun, and the hand-off memory referenced by `gPhysHandoff` remains mapped and
 ///   unmodified during the call.
+/// - Mapping `[base, base + size)`, rounded out to page boundaries, with `arch_mmu_flags.cache`
+///   does not introduce conflicting memory attributes for that physical memory.
 unsafe fn map_unaligned_region(
     aspace: &VmAspace,
     base: PAddr,
@@ -147,18 +147,19 @@ unsafe fn map_unaligned_region(
     let vmar = aspace.root_vmar().expect("uefi aspace has no root VMAR");
     let vmo = VmObjectPhysical::create(aligned_base, aligned_size)?;
 
-    // SAFETY: `vmo` was just created and has no mappings or children yet.
-    unsafe { vmo.set_mapping_cache_policy(arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK)? };
-    arch_mmu_flags &= !ARCH_MMU_FLAG_CACHE_MASK;
+    // SAFETY: The caller guarantees that mapping `[aligned_base, aligned_end)` with
+    // `arch_mmu_flags.cache` does not introduce conflicting memory attributes.
+    unsafe { vmo.set_mapping_cache_policy(arch_mmu_flags.cache)? };
+    arch_mmu_flags.cache = CachePolicy::Cached;
 
     let mut vmar_flags: u32 = vmar_flag::SPECIFIC_OVERWRITE;
-    if arch_mmu_flags & ARCH_MMU_FLAG_PERM_READ != 0 {
+    if arch_mmu_flags.read {
         vmar_flags |= vmar_flag::CAN_MAP_READ;
     }
-    if arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE != 0 {
+    if arch_mmu_flags.write {
         vmar_flags |= vmar_flag::CAN_MAP_WRITE;
     }
-    if arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE != 0 {
+    if arch_mmu_flags.execute {
         vmar_flags |= vmar_flag::CAN_MAP_EXECUTE;
     }
 
@@ -273,18 +274,18 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
         //
         // We assume double-negatives apply sensibly: "not read-only" implies writable and "not
         // execute-protected" implies executable (except for MMIO, which is never executable).
-        let mut arch_mmu_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-        if (desc.Attribute & EFI_MEMORY_RO) == 0 {
-            arch_mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE;
-        }
-        if desc.Type == EFI_MEMORY_MAPPED_IO {
-            arch_mmu_flags |= ARCH_MMU_FLAG_UNCACHED_DEVICE;
+        let (cache, execute) = if desc.Type == EFI_MEMORY_MAPPED_IO {
+            (CachePolicy::UncachedDevice, false)
         } else {
-            arch_mmu_flags |= ARCH_MMU_FLAG_CACHED;
-            if (desc.Attribute & EFI_MEMORY_XP) == 0 {
-                arch_mmu_flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-            }
-        }
+            (CachePolicy::Cached, (desc.Attribute & EFI_MEMORY_XP) == 0)
+        };
+        let arch_mmu_flags = ArchMmuFlags {
+            cache,
+            read: true,
+            write: (desc.Attribute & EFI_MEMORY_RO) == 0,
+            execute,
+            ..Default::default()
+        };
 
         let Some(region_size) = desc.NumberOfPages.checked_mul(page::SIZE as u64) else {
             dprintf!(
@@ -297,7 +298,9 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
         };
         // SAFETY: `efi_aspace` is still being set up and has not been published or activated, so
         // nothing relies on its mappings and no Rust reference into it is live; the caller
-        // guarantees `gPhysHandoff` and its hand-off memory are valid and unmodified.
+        // guarantees `gPhysHandoff` and its hand-off memory are valid and unmodified. MMIO is
+        // mapped as uncached device memory and all other regions as cached, and
+        // `map_unaligned_region` rejects regions that overlap RAM.
         let result = unsafe {
             map_unaligned_region(
                 &efi_aspace,

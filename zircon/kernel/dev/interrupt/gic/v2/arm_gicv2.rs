@@ -27,9 +27,7 @@ use crate::pdev_interrupt::{
     register_interrupt_controller,
 };
 use crate::root_resource_filter::root_resource_filter_add_deny_region;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm_aspace::{Commit, VmAspace};
 use core::ffi::c_void;
 use core::ptr::NonNull;
@@ -667,7 +665,7 @@ extern "C" fn sgi_halt_handler(_: *mut c_void) {
 /// # Safety
 ///
 /// `[phys_base, phys_base + size)` rounded up to page boundaries is a physical range for which
-/// `ARCH_MMU_FLAG_UNCACHED_DEVICE` is appropriate for all mappings, and creating a read-write
+/// `CachePolicy::UncachedDevice` is appropriate for all mappings, and creating a read-write
 /// kernel mapping of it is sound.
 unsafe fn map_region(
     phys_base: u64,
@@ -685,7 +683,12 @@ unsafe fn map_region(
             page::SHIFT as u8,
             PAddr(phys_base as usize),
             Commit::No,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+            ArchMmuFlags {
+                cache: CachePolicy::UncachedDevice,
+                read: true,
+                write: true,
+                ..Default::default()
+            },
         )?
     };
     Ok(core::ptr::with_exposed_provenance_mut(base))

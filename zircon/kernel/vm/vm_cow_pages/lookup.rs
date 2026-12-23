@@ -1727,7 +1727,7 @@ impl<'a> LookupCursor<'a> {
             // SAFETY: `paged` is `target`'s paged backlink so it shares `target`'s object lock,
             // which `self.token` witnesses.
             && unsafe { paged.vmo().get_mapping_cache_policy_locked(&self.token) }
-                != ARCH_MMU_FLAG_CACHED
+                != CachePolicy::Cached
         {
             core::hint::cold_path();
             // SAFETY: Two operations. `out_page.paddr()`: `out_page` was just added to `target`,

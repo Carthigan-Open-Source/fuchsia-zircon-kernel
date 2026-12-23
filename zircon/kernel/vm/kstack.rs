@@ -7,7 +7,7 @@
 //! Kernel stacks: the machine stack of a kernel thread and, when enabled, its unsafe stack and
 //! shadow call stack.
 
-use super::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use super::arch_vm_aspace::ArchMmuFlags;
 use super::pmm;
 use super::vm_address_region::{VmAddressRegion, flag};
 use super::vm_aspace::VmAspace;
@@ -176,7 +176,7 @@ fn map(
         flag::SPECIFIC,
         VmObjectPaged::into_vm_object(vmo.clone()),
         *offset,
-        ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+        ArchMmuFlags { read: true, write: true, ..Default::default() },
     )?;
 
     ltracef!("{} mapping at {:#x}\n", stack.name, mapping_result.base);

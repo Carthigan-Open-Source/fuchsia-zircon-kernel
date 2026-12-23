@@ -1601,7 +1601,7 @@ pub(crate) mod tests {
     };
     use crate::user_memory::UserMemory;
     use crate::vm::anonymous_page_request::AnonymousPageRequest;
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER};
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::fault::{self, flag as pf_flag};
     use crate::vm::page::VmPagePtr;
     use crate::vm::page_source::{
@@ -2446,7 +2446,7 @@ pub(crate) mod tests {
             0,
             VmObjectPaged::into_vm_object(root_paged.clone()),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { read: true, user: true, ..Default::default() },
         ));
         let contig_mapping =
             unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
@@ -2456,7 +2456,7 @@ pub(crate) mod tests {
                 0,
                 VmObjectPaged::into_vm_object(contig.clone()),
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                ArchMmuFlags { read: true, user: true, ..Default::default() },
             ));
 
         {

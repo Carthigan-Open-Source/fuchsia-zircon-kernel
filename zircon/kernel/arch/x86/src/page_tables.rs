@@ -26,9 +26,8 @@ use crate::kernel::mutex::Mutex;
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedMutex;
 use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_RWX_MASK, ARCH_UNMAP_OPTION_ENLARGE,
-    ARCH_UNMAP_OPTION_HARVEST, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ArchUnmapOptions,
-    ExistingEntryAction, NonTerminalAction, PageAllocFn, TerminalAction,
+    ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_HARVEST, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags,
+    ArchUnmapOptions, ExistingEntryAction, NonTerminalAction, PageAllocFn, TerminalAction,
 };
 use crate::vm::mapping_cursor::{MappingCursor, VirtualAddressCursor};
 use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
@@ -241,7 +240,7 @@ pub(super) unsafe trait PageTablePolicy: Sized {
     /// Returns the highest level of the page tables.
     fn top_level(&self) -> PageTableLevel;
 
-    /// Returns true if the given `ARCH_MMU_FLAG_*` flag combination is valid.
+    /// Returns true if the given `ArchMmuFlags` are valid.
     fn allowed_flags(&self, flags: ArchMmuFlags) -> bool;
 
     /// Returns true if the given `paddr` is valid.
@@ -1962,7 +1961,7 @@ impl<T: PageTablePolicy> X86PageTable<T> {
     ) -> (Result<(), Status>, u32) {
         debug_assert!(page::is_page_rounded(cursor.size()));
 
-        let ro = (mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) == ARCH_MMU_FLAG_PERM_READ;
+        let ro = mmu_flags.is_read_only();
         let term_flags = self.policy.terminal_flags(PageTableLevel::PtL, mmu_flags);
         let mut mapped: u32 = 0;
 
@@ -3273,7 +3272,6 @@ mod tests {
     use unittest::{assert_ok, expect_eq, expect_false, expect_ok, expect_true, unwrap_ok};
 
     use super::super::mmu::{X86_MMU_PG_D, X86_MMU_PG_G, X86_MMU_PG_RW, X86ArchVmAspace};
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_WRITE};
 
     /// Test tracker recording terminal, non-terminal, and full-shootdown invalidations.
     #[derive(Default)]
@@ -3352,7 +3350,7 @@ mod tests {
         }
 
         fn allowed_flags(&self, flags: ArchMmuFlags) -> bool {
-            (flags & ARCH_MMU_FLAG_PERM_READ) != 0
+            flags.read
         }
 
         fn check_paddr(&self, paddr: PAddr) -> bool {
@@ -3372,7 +3370,7 @@ mod tests {
         }
 
         fn terminal_flags(&self, _level: PageTableLevel, flags: ArchMmuFlags) -> PtFlags {
-            if (flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 { X86_MMU_PG_RW } else { 0 }
+            if flags.write { X86_MMU_PG_RW } else { 0 }
         }
 
         fn split_flags(&self, _level: PageTableLevel, flags: PtFlags) -> PtFlags {
@@ -3396,11 +3394,7 @@ mod tests {
         }
 
         fn pt_flags_to_mmu_flags(&self, flags: PtFlags, _level: PageTableLevel) -> ArchMmuFlags {
-            let mut mmu_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_CACHED;
-            if (flags & X86_MMU_PG_RW) != 0 {
-                mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE;
-            }
-            mmu_flags
+            ArchMmuFlags { read: true, write: (flags & X86_MMU_PG_RW) != 0, ..Default::default() }
         }
     }
 
@@ -3460,7 +3454,7 @@ mod tests {
             }
         });
 
-        let ro_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_CACHED;
+        let ro_flags = ArchMmuFlags { read: true, ..Default::default() };
         // SAFETY: `pt` is initialized, non-unified, never loaded into CR3, and `[VADDR_BASE,
         // VADDR_BASE + 2 MiB)` lies within the lower half.
         assert_ok!(unsafe {
@@ -3473,7 +3467,7 @@ mod tests {
 
         // Protect just the first 4 KiB page to split the 2 MiB large page into a freshly allocated
         // unzeroed PT page pre-filled with present+global sentinel entries.
-        let rw_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        let rw_flags = ArchMmuFlags { read: true, write: true, ..Default::default() };
         // SAFETY: `pt` is initialized, non-unified, and never loaded into CR3.
         assert_ok!(unsafe { pt.protect_pages(VADDR_BASE, 1, rw_flags) });
 
@@ -3492,7 +3486,7 @@ mod tests {
             // SAFETY: `pt` is initialized, non-unified, and `va` lies within the lower half.
             let (pa, flags) = unwrap_ok!(unsafe { pt.query_vaddr(va) });
             expect_eq!(expected_pa.0, pa.0);
-            expect_eq!(expected_flags, flags);
+            expect_true!(expected_flags == flags);
         }
 
         // Inspect the raw split PT entries directly to confirm no sentinel global bit remains.
@@ -3585,7 +3579,7 @@ mod tests {
             }
         });
 
-        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        let flags = ArchMmuFlags { read: true, write: true, ..Default::default() };
         // SAFETY: `pt` is initialized, non-unified, and never loaded into CR3.
         assert_ok!(unsafe {
             pt.map_pages(VADDR_PD1_PAGE0, &[PADDR_0, PADDR_1], flags, ExistingEntryAction::Error)

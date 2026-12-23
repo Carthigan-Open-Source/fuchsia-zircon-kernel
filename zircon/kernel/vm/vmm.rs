@@ -263,9 +263,7 @@ mod console {
     use crate::kernel::thread;
     use crate::kernel::types::PAddr;
     use crate::platform_rs::timer::InstantMono;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-    };
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
     use crate::vm::vm_aspace::{Commit, Type, VmAspace};
     use core::ffi::{c_int, c_void};
     use core::pin::Pin;
@@ -427,9 +425,12 @@ mod console {
                     align,
                     PAddr(args[2].arg_uint as usize),
                     Commit::No,
-                    ARCH_MMU_FLAG_UNCACHED_DEVICE
-                        | ARCH_MMU_FLAG_PERM_READ
-                        | ARCH_MMU_FLAG_PERM_WRITE,
+                    ArchMmuFlags {
+                        cache: CachePolicy::UncachedDevice,
+                        read: true,
+                        write: true,
+                        ..Default::default()
+                    },
                 )
             };
             if let Ok(base) = res
@@ -454,7 +455,7 @@ mod console {
                     None,
                     align,
                     Commit::No,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ArchMmuFlags { read: true, write: true, ..Default::default() },
                 )
             };
             if let Ok(base) = res {

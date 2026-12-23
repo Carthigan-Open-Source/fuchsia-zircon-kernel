@@ -11,7 +11,7 @@ use debug::ltracef;
 use fbl::RefPtr;
 use ksync::lock;
 use zx_status::Status;
-use zx_types::{ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_MSI_MODE_MSI_X, zx_paddr_t, zx_rights_t};
+use zx_types::{ZX_MSI_MODE_MSI_X, zx_paddr_t, zx_rights_t};
 
 use super::handle::KernelHandle;
 use super::interrupt_dispatcher::{InterruptDispatcher, InterruptKind};
@@ -20,7 +20,7 @@ use crate::counters::define_kcounter;
 use crate::dev_interrupt::{
     InterruptHandler, MsiBlock, msi_mask_unmask, msi_register_handler, msi_supports_masking,
 };
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object::{VmObject, VmObjectInterface};
@@ -178,7 +178,7 @@ impl MsiInterruptDispatcher {
     ) -> Result<(KernelHandle<InterruptDispatcher>, zx_rights_t), Status> {
         let register_int_fn = register_int_fn.unwrap_or(msi_register_handler);
         ltracef!(
-            "vmo: {}, {}, {}\nsize = {}, vmo_offset = {}, options = {:#x}, cache policy = {}\n",
+            "vmo: {}, {}, {}\nsize = {}, vmo_offset = {}, options = {:#x}, cache policy = {:?}\n",
             if vmo.is_paged() { "paged" } else { "physical" },
             if vmo.is_contiguous() { "contiguous" } else { "not contiguous" },
             if vmo.is_resizable() { "resizable" } else { "not resizable" },
@@ -198,7 +198,7 @@ impl MsiInterruptDispatcher {
         let vmo_size = phys.size();
         if vmo_offset as u64 >= vmo_size
             || options != 0
-            || u32::from(vmo.get_mapping_cache_policy()) != ZX_CACHE_POLICY_UNCACHED_DEVICE
+            || vmo.get_mapping_cache_policy() != CachePolicy::UncachedDevice
         {
             return Err(Status::INVALID_ARGS);
         }
@@ -276,7 +276,7 @@ impl MsiInterruptDispatcher {
             0,
             vmo.clone(),
             map_vmo_offset as u64,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         ) {
             Ok(res) => res,
             Err(status) => {
@@ -659,9 +659,7 @@ mod tests {
         msix_table_offset,
     };
     use crate::kernel::types::PAddr;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-    };
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
     use crate::vm::pmm;
     use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator};
     use crate::vm::vm_object_paged::VmObjectPaged;
@@ -789,7 +787,7 @@ mod tests {
         let vmo = VmObjectPhysical::into_vm_object(vmo);
         // SAFETY: `vmo` has no mappings yet.
         unsafe {
-            vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE)?;
+            vmo.set_mapping_cache_policy(CachePolicy::UncachedDevice)?;
         }
 
         let mapping_result = VmAspace::kernel_aspace()
@@ -802,7 +800,7 @@ mod tests {
                 /*vmar_flags=*/ 0,
                 vmo.clone(),
                 /*vmo_offset=*/ 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags { read: true, write: true, ..Default::default() },
             )?;
         let mapping = OwnedMapping(mapping_result.mapping);
 
@@ -1013,7 +1011,7 @@ mod tests {
             );
             // SAFETY: `vmo` has no mappings yet.
             unsafe {
-                assert_ok!(vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE));
+                assert_ok!(vmo.set_mapping_cache_policy(CachePolicy::UncachedDevice));
             }
             // Create will still fail because the VMO doesn't look like an MSI capability.
             assert_err!(

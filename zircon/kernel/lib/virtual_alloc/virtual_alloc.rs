@@ -6,10 +6,7 @@
 
 use crate::kernel::align::{is_rounded, roundup};
 use crate::kernel::types::PAddr;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-    ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ExistingEntryAction,
-};
+use crate::vm::arch_vm_aspace::{ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ExistingEntryAction};
 use crate::vm::page_state::VmPageState;
 use crate::vm::pmm;
 use crate::vm::vm_aspace::VmAspace;
@@ -645,7 +642,7 @@ impl VirtualAlloc {
 
     fn alloc_map_pages(&self, vaddr: usize, num_pages: usize) -> Result<(), Status> {
         const MMU_FLAGS: ArchMmuFlags =
-            ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
         assert!(num_pages > 0);
         stack_pin_init!(let alloc_pages = PageList::new());
         // Unmaps the pages mapped so far unless dismissed.
@@ -848,10 +845,7 @@ impl VirtualAlloc {
 mod tests {
     use super::VirtualAlloc;
     use super::page_list::{OwnedPage, PageList};
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-        ARCH_UNMAP_OPTION_NONE, ExistingEntryAction,
-    };
+    use crate::vm::arch_vm_aspace::{ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ExistingEntryAction};
     use crate::vm::page_state::VmPageState;
     use crate::vm::pmm_node::PmmOptDelayReuse;
     use crate::vm::scanner::AutoVmScannerDisable;
@@ -1239,7 +1233,7 @@ mod tests {
             VmAspace::kernel_aspace().arch_aspace().map(
                 vaddr + 240 * page::SIZE,
                 slice::from_ref(&page_paddr),
-                ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags { read: true, write: true, ..Default::default() },
                 ExistingEntryAction::Error,
             )
         });

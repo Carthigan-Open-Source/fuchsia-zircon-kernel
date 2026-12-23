@@ -13,9 +13,7 @@ use crate::arch_rs::x86::interrupts::{X86_INT_PLATFORM_BASE, X86_INT_PLATFORM_MA
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 use crate::dev_interrupt::{InterruptPolarity, InterruptTriggerMode};
 use crate::ksync_kernel::TrackedSpinlock;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm_aspace::{Commit, VmAspace};
 #[allow(unused_imports)]
 use core::ffi::c_int;
@@ -592,9 +590,12 @@ pub unsafe fn apic_io_init(io_apic_descs: &[IoApicDescriptor], overrides: &[IoAp
                         page::SHIFT as u8,
                         crate::kernel::types::PAddr(paddr_page_base),
                         Commit::No,
-                        ARCH_MMU_FLAG_PERM_READ
-                            | ARCH_MMU_FLAG_PERM_WRITE
-                            | ARCH_MMU_FLAG_UNCACHED_DEVICE,
+                        ArchMmuFlags {
+                            cache: CachePolicy::UncachedDevice,
+                            read: true,
+                            write: true,
+                            ..Default::default()
+                        },
                     )
                     .expect("Failed to allocate physical memory for ioapic")
             };

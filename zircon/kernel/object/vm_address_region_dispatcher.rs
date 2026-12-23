@@ -10,9 +10,7 @@ use crate::counters::define_kcounter;
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::UserInOutPtr;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 pub use crate::vm::vm_address_region::MemoryPriority;
 use crate::vm::vm_address_region::{
     MapResult, RangeOpType, VmAddressRegion, VmAddressRegionOpChildren, flag as vmar_flag,
@@ -51,13 +49,12 @@ fn extract_flag<T: Default>(flags: &mut u32, from_flag: u32, to_flag: T) -> T {
 // that use is_valid_mapping_protection()
 fn split_syscall_flags(
     mut flags: u32,
-    base_arch_mmu_flags: ArchMmuFlags,
+    mut mmu_flags: ArchMmuFlags,
 ) -> Result<(u32, ArchMmuFlags, u8), Status> {
     // Figure out arch_mmu_flags
-    let mut mmu_flags: ArchMmuFlags = 0;
-    mmu_flags |= extract_flag(&mut flags, ZX_VM_PERM_READ, ARCH_MMU_FLAG_PERM_READ);
-    mmu_flags |= extract_flag(&mut flags, ZX_VM_PERM_WRITE, ARCH_MMU_FLAG_PERM_WRITE);
-    mmu_flags |= extract_flag(&mut flags, ZX_VM_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_EXECUTE);
+    mmu_flags.read |= extract_flag(&mut flags, ZX_VM_PERM_READ, true);
+    mmu_flags.write |= extract_flag(&mut flags, ZX_VM_PERM_WRITE, true);
+    mmu_flags.execute |= extract_flag(&mut flags, ZX_VM_PERM_EXECUTE, true);
 
     // This flag is no longer needed and should have already been acted upon.
     let _: u32 = extract_flag(&mut flags, ZX_VM_PERM_READ_IF_XOM_UNSUPPORTED, 0);
@@ -91,7 +88,7 @@ fn split_syscall_flags(
         return Err(Status::INVALID_ARGS);
     }
 
-    Ok((vmar, base_arch_mmu_flags | mmu_flags, alignment))
+    Ok((vmar, mmu_flags, alignment))
 }
 
 /// Internal state storage for `VmAddressRegionDispatcher`.
@@ -102,17 +99,13 @@ pub struct VmAddressRegionDispatcherState {
     /// Safety invariant: `vmar` belongs to a user (`is_user()`) or guest-physical
     /// (`is_guest_physical()`) `VmAspace`.
     vmar: RefPtr<VmAddressRegion>,
-    base_arch_mmu_flags: ArchMmuFlags,
     #[mutex]
     lock: KMutex<TrackedCriticalMutex>,
 }
 
 impl VmAddressRegionDispatcherState {
     /// Initializes the `VmAddressRegionDispatcherState`.
-    fn init(
-        vmar: RefPtr<VmAddressRegion>,
-        base_arch_mmu_flags: ArchMmuFlags,
-    ) -> impl PinInit<Self, core::convert::Infallible> {
+    fn init(vmar: RefPtr<VmAddressRegion>) -> impl PinInit<Self, core::convert::Infallible> {
         assert!(vmar.aspace().is_user() || vmar.aspace().is_guest_physical());
         pin_init!(Self {
             canary: {
@@ -120,9 +113,14 @@ impl VmAddressRegionDispatcherState {
                 Canary::new()
             },
             vmar,
-            base_arch_mmu_flags,
             lock <- KMutex::init(),
         })
+    }
+
+    /// Returns the MMU flags that every request through this dispatcher starts from: `user` for a
+    /// user `VmAspace`, and no access.
+    fn base_arch_mmu_flags(&self) -> ArchMmuFlags {
+        ArchMmuFlags { user: self.vmar.aspace().is_user(), ..Default::default() }
     }
 }
 
@@ -159,7 +157,6 @@ impl VmAddressRegionDispatcher {
     /// Creates a new `VmAddressRegionDispatcher` wrapping `vmar`.
     pub fn create(
         vmar: RefPtr<VmAddressRegion>,
-        base_arch_mmu_flags: ArchMmuFlags,
     ) -> Result<(KernelHandle<VmAddressRegionDispatcher>, zx_rights_t), Status> {
         // The initial rights should match the VMAR's creation permissions
         let mut vmar_rights = Self::default_rights();
@@ -174,9 +171,7 @@ impl VmAddressRegionDispatcher {
             vmar_rights |= ZX_RIGHT_EXECUTE;
         }
 
-        let disp = Self::alloc_with_state(0, |_, _| {
-            VmAddressRegionDispatcherState::init(vmar, base_arch_mmu_flags)
-        })?;
+        let disp = Self::alloc_with_state(0, |_, _| VmAddressRegionDispatcherState::init(vmar))?;
 
         Ok((KernelHandle::new(disp), vmar_rights))
     }
@@ -197,10 +192,11 @@ impl VmAddressRegionDispatcher {
         let state = self.state();
         state.canary.assert();
 
-        let (vmar_flags, arch_mmu_flags, alignment) = split_syscall_flags(flags, 0)?;
+        let (vmar_flags, arch_mmu_flags, alignment) =
+            split_syscall_flags(flags, ArchMmuFlags::default())?;
 
         // Check if any MMU-related flags were requested.
-        if arch_mmu_flags != 0 {
+        if arch_mmu_flags.has_access() {
             return Err(Status::INVALID_ARGS);
         }
 
@@ -212,7 +208,7 @@ impl VmAddressRegionDispatcher {
             &const { NameArray::from_bytes(b"useralloc") },
         )?;
 
-        Self::create(new_vmar, state.base_arch_mmu_flags)
+        Self::create(new_vmar)
     }
 
     /// Destroys the underlying `VmAddressRegion`.
@@ -264,7 +260,7 @@ impl VmAddressRegionDispatcher {
 
         // Split flags into vmar_flags and arch_mmu_flags
         let (vmar_flags, arch_mmu_flags, alignment) =
-            split_syscall_flags(flags, state.base_arch_mmu_flags)?;
+            split_syscall_flags(flags, state.base_arch_mmu_flags())?;
 
         if vmar_flags
             & !(vmar_flag::USER_MAPPING_FLAGS
@@ -368,7 +364,7 @@ impl VmAddressRegionDispatcher {
         }
 
         let (vmar_flags, arch_mmu_flags, alignment) =
-            split_syscall_flags(flags, state.base_arch_mmu_flags)?;
+            split_syscall_flags(flags, state.base_arch_mmu_flags())?;
 
         // This request does not allow any VMAR flags or alignment flags to be set.
         if vmar_flags != 0 || alignment != 0 {

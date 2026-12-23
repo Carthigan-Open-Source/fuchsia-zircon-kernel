@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::arch_vm_aspace::{ArchMmuFlags, ArchVmICacheConsistencyManager};
+use super::arch_vm_aspace::{ArchVmICacheConsistencyManager, CachePolicy};
 use super::attribution::AttributionCounts;
 use super::page::VmPagePtr;
 use super::page_source::MultiPageRequest;
@@ -40,7 +40,7 @@ use lazy_init::{LazyInit, NoCheck};
 use page;
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_CACHE_POLICY_MASK, ZX_MAX_NAME_LEN, zx_koid_t};
+use zx_types::{ZX_MAX_NAME_LEN, zx_koid_t};
 pub use zx_types::{zx_pager_vmo_stats_t, zx_vmo_lock_state_t};
 
 const LOCAL_TRACE: u32 = 0;
@@ -603,7 +603,6 @@ pub trait VmObjectInterface: sealed::Sealed {
     ///
     /// Implementations validate the request and leave the policy unchanged on failure. Callers
     /// (including unsafe code) may rely on this:
-    /// - `Err(Status::INVALID_ARGS)` if `cache_policy` has bits outside `ZX_CACHE_POLICY_MASK`.
     /// - `Err(Status::BAD_STATE)` if the VMO has mappings, children or a parent. Paged VMOs also
     ///   fail if they have pinned pages or references, are a reference, or are pager-backed or
     ///   discardable and `cache_policy` is not cached. Physical VMOs treat a request for their
@@ -617,7 +616,7 @@ pub trait VmObjectInterface: sealed::Sealed {
     /// future mappings of this VMO, i.e. that it does not introduce conflicting memory attributes
     /// for the underlying physical memory (for example, cached mappings of device memory that must
     /// not be cached).
-    unsafe fn set_mapping_cache_policy(&self, cache_policy: ArchMmuFlags) -> Result<(), Status>;
+    unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status>;
 
     /// Creates a copy-on-write clone VMO at the page-aligned offset and length.
     /// Note: it is okay to start or extend past the size of the parent.
@@ -1258,11 +1257,13 @@ pub struct VmObject {
     /// Immutable after construction. `VmObject` only defines `PAGED`; the embedding subtype
     /// extends it (see `VmObjectPaged::RESIZABLE` etc.).
     options: u32,
-    /// Cache policy (`ArchMmuFlags`) to use for mappings.
-    // Safety invariant: only ever contains bits within `ZX_CACHE_POLICY_MASK`, and any stored
-    // policy is authorized for this VMO's backing memory (either the default unmapped policy set
-    // at construction or a policy validated via `set_mapping_cache_policy`).
-    cache_policy: KCell<ArchMmuFlags, VmObjectLockClass>,
+    /// Cache policy to use for mappings.
+    ///
+    /// # Safety
+    ///
+    /// Any stored policy is authorized for this VMO's backing memory (either the default unmapped
+    /// policy set at construction or a policy validated via `set_mapping_cache_policy`).
+    cache_policy: KCell<CachePolicy, VmObjectLockClass>,
     /// `btree::BTree` of every mapping.
     mapping_list: KCell<MappingTree, VmObjectLockClass>,
     /// Intrusive list of every child.
@@ -1453,13 +1454,12 @@ impl VmObject {
     ///   publishing any `&VmObject` or `RefPtr<VmObject>`.
     /// - `ref_count` must be adopted (e.g., via `RefPtr::pin_init`) before creating or sharing any
     ///   `RefPtr`.
-    /// - `cache_policy` must contain only bits within `ZX_CACHE_POLICY_MASK` and uphold
-    ///   `VmObject::cache_policy`'s safety invariant (an authorized policy for this VMO's backing
-    ///   memory, such as the default unmapped policy for the concrete subtype).
+    /// - `cache_policy` must uphold `VmObject::cache_policy`'s safety invariant (an authorized
+    ///   policy for this VMO's backing memory, such as the default unmapped policy for the
+    ///   concrete subtype).
     /// - Before this `VmObject` is dropped, it must have no active mappings or children, and must
     ///   not be linked in `ALL_VMOS`, any parent's `children_list`, or any `DeferredDeleteScope`.
-    pub(super) unsafe fn init(options: u32, cache_policy: ArchMmuFlags) -> impl PinInit<Self> {
-        debug_assert!(cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags) == 0);
+    pub(super) unsafe fn init(options: u32, cache_policy: CachePolicy) -> impl PinInit<Self> {
         pin_init!(&this in Self {
             child_list_node: DoublyLinkedListNode::new(),
             ref_count: fbl::RefCounted::new(),
@@ -1724,7 +1724,6 @@ impl VmObject {
     /// The caller must ensure that:
     ///
     /// - `token` witnesses exclusive ownership of `self`'s own object lock (not another VMO's).
-    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK`.
     /// - Either `cache_policy` matches `self`'s existing cache policy, or `self` currently has no
     ///   active mappings, children, or parent (this helper does not re-check those conditions).
     /// - Mapping `self`'s memory with `cache_policy` satisfies
@@ -1734,9 +1733,8 @@ impl VmObject {
     pub(super) unsafe fn set_cache_policy_locked(
         &self,
         token: &mut LockToken<'_, VmObjectLockClass>,
-        cache_policy: ArchMmuFlags,
+        cache_policy: CachePolicy,
     ) {
-        debug_assert!(cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags) == 0);
         // SAFETY: Per `# Safety`, `token` belongs to `self`'s own object lock guarding
         // `self.cache_policy`.
         *unsafe { self.cache_policy.get_mut(token) } = cache_policy;
@@ -1756,12 +1754,10 @@ impl VmObject {
     ///   at least `size_of::<VmObject>()` bytes, carries write provenance covering
     ///   `(*this).cache_policy`, and points to an initialized `VmObject` that has not yet been
     ///   published to any other thread, with no active Rust borrows of `(*this).cache_policy`.
-    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK`.
     /// - `cache_policy` upholds `VmObject::cache_policy`'s invariant (either the default unmapped
     ///   policy for a newly created VMO, or a policy authorized for `this`'s backing memory).
     #[inline]
-    pub(super) unsafe fn init_cache_policy(this: *mut Self, cache_policy: ArchMmuFlags) {
-        debug_assert!(cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags) == 0);
+    pub(super) unsafe fn init_cache_policy(this: *mut Self, cache_policy: CachePolicy) {
         // SAFETY: Per `# Safety`, `this` is aligned for `VmObject`, in bounds of a single live
         // allocation, and valid for writes to `(*this).cache_policy` with exclusive unpublished
         // access and no overlapping borrows. Field projection `&mut (*this).cache_policy` only
@@ -2146,7 +2142,7 @@ impl VmObject {
     }
 
     /// Returns the mapping cache policy of the VMO.
-    pub fn get_mapping_cache_policy(&self) -> ArchMmuFlags {
+    pub fn get_mapping_cache_policy(&self) -> CachePolicy {
         ksync::lock!(let guard = self.lock());
         // SAFETY: `guard` holds `self`'s own object lock.
         unsafe { self.get_mapping_cache_policy_locked(guard.token()) }
@@ -2160,13 +2156,13 @@ impl VmObject {
     ///
     /// # Safety-usable invariant
     ///
-    /// The returned value satisfies `VmObject::cache_policy`'s safety invariant: it contains only
-    /// bits within `ZX_CACHE_POLICY_MASK` and is authorized for `self`'s backing memory.
+    /// The returned value satisfies `VmObject::cache_policy`'s safety invariant: it is authorized
+    /// for `self`'s backing memory.
     #[inline]
     pub(super) unsafe fn get_mapping_cache_policy_locked(
         &self,
         token: &LockToken<'_, VmObjectLockClass>,
-    ) -> ArchMmuFlags {
+    ) -> CachePolicy {
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
         // `self.cache_policy`.
         *unsafe { self.cache_policy.get(token) }
@@ -2917,7 +2913,7 @@ impl VmObjectInterface for VmObject {
     }
 
     #[inline]
-    unsafe fn set_mapping_cache_policy(&self, cache_policy: ArchMmuFlags) -> Result<(), Status> {
+    unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status> {
         if let Some(paged) = self.as_paged() {
             // SAFETY: Forwarded from caller.
             unsafe { paged.set_mapping_cache_policy(cache_policy) }
@@ -3289,10 +3285,7 @@ mod tests {
     use crate::ksync_kernel::CriticalMutexOrderedPolicy;
     use crate::object::{InitialMutability, VmObjectDispatcher};
     use crate::user_memory::UserMemory;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE,
-        ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE,
-    };
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
     use crate::vm::fault::flag as pf_flag;
     use crate::vm::pmm::{self, ALLOC_FLAG_ANY};
     use crate::vm::scanner::AutoVmScannerDisable;
@@ -3452,13 +3445,13 @@ mod tests {
         // Two-page physical range (never mapped, so physical addresses are never accessed).
         let base = PAddr(4 * PAGE_SIZE_USIZE);
         let parent = unwrap_ok!(VmObjectPhysical::create(base, 2 * PAGE_SIZE_USIZE));
-        expect_eq!(parent.vmo().get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED);
+        expect_eq!(parent.vmo().get_mapping_cache_policy(), CachePolicy::Uncached);
         expect_eq!(parent.child_type(), ChildType::NotChild);
         expect_eq!(parent.parent_user_id(), 0);
         parent.vmo().set_user_id(0x4242);
         expect_ok!(parent.vmo().set_name(&NameArray::from_bytes(b"phys-parent")));
         // SAFETY: Neither `parent` nor any child slice created from it is ever mapped.
-        expect_ok!(unsafe { parent.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE) });
+        expect_ok!(unsafe { parent.set_mapping_cache_policy(CachePolicy::UncachedDevice) });
 
         // `create_child_slice` argument validation and error precedence: alignment checks precede
         // `MAX_SIZE` (`OUT_OF_RANGE`), which in turn precedes `in_range` (`INVALID_ARGS`).
@@ -3492,7 +3485,7 @@ mod tests {
         expect_eq!(slice.size(), PAGE_SIZE);
         expect_eq!(slice.child_type(), ChildType::Slice);
         expect_eq!(slice.parent_user_id(), 0x4242);
-        expect_eq!(slice.get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED_DEVICE);
+        expect_eq!(slice.get_mapping_cache_policy(), CachePolicy::UncachedDevice);
         expect_eq!(parent.vmo().num_children(), 1);
         expect_true!(
             unwrap_ok!(slice.lookup_contiguous(0, PAGE_SIZE)) == PAddr(base.0 + PAGE_SIZE_USIZE)
@@ -3503,13 +3496,13 @@ mod tests {
         // SAFETY: Neither VMO is ever mapped; per `set_mapping_cache_policy`'s contract both calls
         // fail with `BAD_STATE` without modifying the cache policy.
         expect_err!(
-            unsafe { parent.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+            unsafe { parent.set_mapping_cache_policy(CachePolicy::Uncached) },
             Status::BAD_STATE
         );
         // SAFETY: Neither VMO is ever mapped; per `set_mapping_cache_policy`'s contract both calls
         // fail with `BAD_STATE` without modifying the cache policy.
         expect_err!(
-            unsafe { slice.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+            unsafe { slice.set_mapping_cache_policy(CachePolicy::Uncached) },
             Status::BAD_STATE
         );
 
@@ -3525,8 +3518,8 @@ mod tests {
         expect_eq!(parent.vmo().num_children(), 0);
         // Once all children are dropped, `parent` may change its cache policy again.
         // SAFETY: `parent` is never mapped.
-        expect_ok!(unsafe { parent.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
-        expect_eq!(parent.vmo().get_mapping_cache_policy(), ARCH_MMU_FLAG_UNCACHED);
+        expect_ok!(unsafe { parent.set_mapping_cache_policy(CachePolicy::Uncached) });
+        expect_eq!(parent.vmo().get_mapping_cache_policy(), CachePolicy::Uncached);
 
         // Top-of-address-space VMO (`base + size == 2^64`) and a zero-length slice at
         // `offset == size` exercise wrapping child-base calculation without overflow.
@@ -3568,7 +3561,7 @@ mod tests {
                     0,
                     fbl::RefPtr::from_ref(paged.vmo()),
                     0,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                    ArchMmuFlags { user: true, read: true, ..Default::default() },
                 ));
             unwrap_ok!(paged.commit_range(0, PAGE_SIZE));
             unwrap_ok!(paged.decommit_range(0, PAGE_SIZE));
@@ -4065,7 +4058,7 @@ mod tests {
                     crate::vm::vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING,
                     vmo.clone(),
                     0,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    ArchMmuFlags { read: true, ..Default::default() },
                 )
             );
             let km_guard = DropGuard::new(km.mapping, |mapping| {
@@ -4104,7 +4097,7 @@ mod tests {
             0,
             vmo.clone(),
             PAGE_SIZE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
         ));
         expect_eq!(vmo.num_mappings(), 1);
         expect_true!(vmo.is_mapped_by_user());
@@ -4122,7 +4115,7 @@ mod tests {
             0,
             vmo.clone(),
             3 * PAGE_SIZE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
         ));
         expect_eq!(vmo.num_mappings(), 2);
         expect_true!(vmo.is_mapped_by_user());
@@ -4139,7 +4132,7 @@ mod tests {
             0,
             vmo.clone(),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
         ));
         expect_eq!(vmo.num_mappings(), 3);
         expect_eq!(vmo.share_count(), 2);
@@ -4156,7 +4149,7 @@ mod tests {
             0,
             vmo.clone(),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
         ));
         expect_eq!(vmo.num_mappings(), 4);
         expect_eq!(vmo.share_count(), 2);
@@ -4475,7 +4468,7 @@ mod tests {
                         0,
                         shared_vmo.clone(),
                         0,
-                        ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                        ArchMmuFlags { user: true, read: true, ..Default::default() },
                     ));
             }
             expect_eq!(shared_vmo.num_mappings(), NUM_ASPACES as u32);
@@ -4492,7 +4485,7 @@ mod tests {
                     0,
                     shared_vmo.clone(),
                     0,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                    ArchMmuFlags { user: true, read: true, ..Default::default() },
                 ));
             expect_eq!(shared_vmo.num_mappings(), (NUM_ASPACES + 1) as u32);
             let estimate = shared_vmo.share_count();
@@ -4522,7 +4515,7 @@ mod tests {
                 let _ = aspace.destroy();
             },
         );
-        let rw_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_USER;
+        let rw_flags = ArchMmuFlags { user: true, read: true, write: true, ..Default::default() };
         let m1 = unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
             0,
             PAGE_SIZE_USIZE,
@@ -4548,15 +4541,15 @@ mod tests {
             0,
             vmo.clone(),
             2 * PAGE_SIZE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { user: true, read: true, ..Default::default() },
         ));
         expect_ok!(m1.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
         expect_ok!(m2.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
 
         let (_, m1_flags) = unwrap_ok!(user.arch_aspace().query(m1.base));
-        expect_eq!(m1_flags & ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_PERM_WRITE);
+        expect_true!(m1_flags.write);
         let (_, m2_flags) = unwrap_ok!(user.arch_aspace().query(m2.base));
-        expect_eq!(m2_flags & ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_PERM_WRITE);
+        expect_true!(m2_flags.write);
 
         // `RemoveWrite` on `[0, PAGE_SIZE)` strips write permission from `m1` only.
         {
@@ -4573,10 +4566,10 @@ mod tests {
             }
         }
         if let Ok((_, flags)) = user.arch_aspace().query(m1.base) {
-            expect_eq!(flags & ARCH_MMU_FLAG_PERM_WRITE, 0);
+            expect_false!(flags.write);
         }
         let (_, m2_flags) = unwrap_ok!(user.arch_aspace().query(m2.base));
-        expect_eq!(m2_flags & ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_PERM_WRITE);
+        expect_true!(m2_flags.write);
 
         // `Unmap` on `[0, PAGE_SIZE)` unmaps `m1` while leaving `m2` mapped.
         {

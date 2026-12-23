@@ -27,7 +27,7 @@ unsafe impl Sync for TempGdt {}
 use super::x86::{x86_lgdt, x86_ltr, x86_read_gs_offset64, x86_write_gs_offset64};
 use crate::arch_rs::curr_cpu_num;
 use crate::kernel::mp;
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm::ALLOC_FLAG_ANY;
 use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::VmAspace;
@@ -462,7 +462,7 @@ pub(super) unsafe fn gdt_setup() {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )
         .expect("create_vm_mapping failed for gdt-rw");
 
@@ -478,7 +478,7 @@ pub(super) unsafe fn gdt_setup() {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             gdt_real_map_size as u64,
-            ARCH_MMU_FLAG_PERM_READ,
+            ArchMmuFlags { read: true, ..Default::default() },
         )
         .expect("create_vm_mapping failed for gdt-ro");
 
