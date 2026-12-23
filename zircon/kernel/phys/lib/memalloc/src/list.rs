@@ -73,7 +73,6 @@ impl<T> List<NonNull<T>> {
     ///
     /// `ptr` must point to a valid, unlinked, pinned element that outlives the list and is not
     /// accessed elsewhere while mutably borrowed through the list.
-    #[expect(dead_code, reason = "not yet wired into Pool::init")]
     pub(crate) unsafe fn push_back_raw(self: Pin<&mut Self>, ptr: NonNull<T>) {
         unsafe { cpp_list_push_back(self.0.get(), ptr.as_ptr().cast()) };
     }

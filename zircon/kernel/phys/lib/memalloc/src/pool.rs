@@ -16,6 +16,7 @@ use core::ptr::NonNull;
 use pin_init::{PinInit, pin_data, pin_init_from_closure, pinned_drop};
 use zr::{Opaque, static_assert};
 
+use crate::algorithm::NormalizedInputRanges;
 use crate::list::{CursorMut, List, ListNode};
 use crate::range::*;
 
@@ -25,18 +26,12 @@ unsafe extern "C" {
     fn cpp_new_test_pool(pool: *mut bindings::memalloc_Pool);
     fn cpp_new_pool(pool: *mut bindings::memalloc_Pool);
     fn cpp_destroy_pool(pool: *mut bindings::memalloc_Pool);
-    fn cpp_new_range_iteration_context(
-        ranges: *mut Range,
-        size: usize,
-        out: *mut bindings::memalloc_internal_RangeIterationContext,
-    );
-    fn cpp_pool_init(
+    fn cpp_pool_access_callback(pool: *mut bindings::memalloc_Pool, addr: u64, size: u64);
+    fn cpp_pool_bookkeeping_pointer(
         pool: *mut bindings::memalloc_Pool,
-        state: *mut bindings::memalloc_internal_RangeIterationContext,
-        state_count: usize,
-        default_min_addr: u64,
-        default_max_addr: u64,
-    ) -> bool;
+        addr: u64,
+        size: u64,
+    ) -> *mut u8;
     fn cpp_pool_empty(pool: *const bindings::memalloc_Pool) -> bool;
     fn cpp_pool_begin(
         pool: *const bindings::memalloc_Pool,
@@ -282,6 +277,73 @@ impl Pool {
         cursor.get().is_some()
     }
 
+    /// Push a range onto the pool's `ranges` list.
+    ///
+    /// This is how the [`Pool`] adds its first set of tracked ranges during the initialization
+    /// routine.  After the pool has been initialized, all further modifications to the tracked
+    /// ranges are done through the [`PoolCursor`].
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - No unused nodes left.
+    fn push_back(self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
+        let this = self.project();
+        let mut node = this.unused.pop_back().ok_or(PoolError)?;
+        // SAFETY: `node` was popped from `unused`.
+        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        *this.num_ranges += 1;
+        // SAFETY: `node` pinned in bookkeeping memory for the lifetime of the pool.
+        unsafe { this.ranges.push_back_raw(node) };
+        Ok(())
+    }
+
+    /// Carve out pool nodes from a raw extent of memory, zero them, and add them to `unused`.
+    ///
+    /// # Safety
+    ///
+    ///  * The memory range specified by addr and size must be a valid, unused free RAM range
+    ///    disjoint from all previously populated bookkeeping regions and other live allocations.
+    ///
+    ///  * The backing memory must remain valid, unmoved, and exclusively owned by the pool for at
+    ///    least the lifetime of the pool.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `addr + size > u64::MAX`.
+    unsafe fn populate_as_bookkeeping(mut self: Pin<&mut Self>, addr: u64, size: u64) {
+        assert!(addr.checked_add(size).is_some());
+        unsafe {
+            cpp_pool_access_callback(self.as_mut().as_cpp_mut_ptr(), addr, size);
+        }
+        let ptr =
+            unsafe { cpp_pool_bookkeeping_pointer(self.as_mut().as_cpp_mut_ptr(), addr, size) };
+        assert!(!ptr.is_null());
+        assert!(ptr.cast::<PoolNode>().is_aligned());
+        let len = usize::try_from(size).expect("bookkeeping size exceeds usize");
+        debug_assert!(ptr.addr().checked_add(len).is_some());
+
+        // Zero the region so each node's intrusive list state starts unlinked.
+        //
+        // SAFETY: `ptr` points to a non-null, exclusively owned writable region of `len` bytes.
+        unsafe { ptr.write_bytes(0, len) };
+
+        let mut this = self.project();
+        let node_size = size_of::<PoolNode>();
+        let mut current = ptr;
+        let mut remaining = len;
+        while remaining >= node_size {
+            // SAFETY: `current` will be pinned in bookkeeping memory for the lifetime of the pool.
+            unsafe {
+                this.unused
+                    .as_mut()
+                    .push_back_raw(NonNull::new_unchecked(current.cast::<PoolNode>()));
+            }
+            // SAFETY: `remaining >= node_size`.
+            current = unsafe { current.add(node_size) };
+            remaining -= node_size;
+        }
+    }
+
     /// Fallibly insert a subrange to be tracked by the pool.
     ///
     /// This is used to effectively change the type of a subrange of a range tracked by the pool,
@@ -295,7 +357,6 @@ impl Pool {
     ///
     /// [`PoolError`] - There are no bookkeeping nodes left to track the new ranges created by this
     /// insertion.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn insert_subrange(mut self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
         let has_two_nodes = self.as_mut().has_two_bookkeeping_nodes();
         let mut cursor = self
@@ -375,9 +436,7 @@ impl Pool {
     ///
     /// `default_min_addr` and `default_max_addr` set the default lower and upper address bounds on
     /// memory the pool may allocate, including where `init` places the pool's initial internal
-    /// bookkeeping.  When `None`, they default to [`Self::DEFAULT_MIN_ADDR`] and
-    /// [`Self::DEFAULT_MAX_ADDR`], respectively.  Tracked free RAM outside these bounds is still
-    /// retained by the pool.
+    /// bookkeeping.  Free RAM outside these bounds is still tracked by the pool.
     ///
     /// # Errors
     ///
@@ -390,11 +449,13 @@ impl Pool {
     ///
     ///  * The lower bound, specified or implicit, is greater than the upper bound, specified or
     ///    implicit.
+    ///
     ///  * Any range in `preallocated_ranges` does not have an allocated type.
+    ///
     ///  * Any range in `preallocated_ranges` overlaps with another range in `preallocated_ranges`
     ///    of a different allocated type, or with a reserved or peripheral range in `zbi_ranges`.
     pub fn init(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         zbi_ranges: &mut [zbi::MemRange],
         preallocated_ranges: &mut [Range],
         default_min_addr: Option<u64>,
@@ -403,27 +464,61 @@ impl Pool {
         let min_addr = default_min_addr.unwrap_or(Self::DEFAULT_MIN_ADDR);
         let max_addr = default_max_addr.unwrap_or(Self::DEFAULT_MAX_ADDR);
         assert!(min_addr <= max_addr);
-        assert!(preallocated_ranges.iter().all(|r| r.ty().is_allocated()));
 
-        let ranges = [Range::slice_from_zbi_mem_ranges(zbi_ranges), preallocated_ranges];
-        let mut state = ranges.map(|slice| {
-            let mut ctx =
-                MaybeUninit::<bindings::memalloc_internal_RangeIterationContext>::uninit();
-            unsafe {
-                cpp_new_range_iteration_context(slice.as_mut_ptr(), slice.len(), ctx.as_mut_ptr());
-                ctx.assume_init()
+        let input_ranges = NormalizedInputRanges::new(zbi_ranges, preallocated_ranges);
+
+        // Count total number of tracked ranges.
+        let num_ranges = input_ranges.clone().filter(|range| range.ty() != Type::Reserved).count();
+
+        // The number of bookkeeping nodes needed to track the ranges is `num_ranges + 2`.
+        //
+        // We need the extra two nodes to account for the bookkeeping range.
+        let bookkeeping_nodes = (num_ranges as u64).checked_add(2).ok_or(PoolError)?;
+
+        // Get the page-aligned size-in-bytes the bookkeeping nodes require.
+        let bookkeeping_bytes =
+            bookkeeping_nodes.checked_mul(size_of::<PoolNode>() as u64).ok_or(PoolError)?;
+        let bookkeeping_size = bookkeeping_bytes
+            .checked_next_multiple_of(Self::BOOKKEEPING_CHUNK_SIZE)
+            .ok_or(PoolError)?;
+
+        // Find a place for the bookkeeping.
+        let bookkeeping_addr = input_ranges
+            .clone()
+            .filter(|range| range.ty() == Type::FreeRam)
+            .find_map(|range| {
+                let start = range.addr().max(min_addr);
+                let end = range.end().min(max_addr);
+                let aligned_start = start.checked_next_multiple_of(Self::BOOKKEEPING_CHUNK_SIZE)?;
+                (aligned_start < end && end - aligned_start >= bookkeeping_size)
+                    .then_some(aligned_start)
+            })
+            .ok_or(PoolError)?;
+
+        // Prepare the bookkeeping space.
+        //
+        // SAFETY: The range specified by `bookkeeping_addr` and `bookkeeping_size` is a valid free
+        // RAM range.  We track the memory as bookkeeping later on, so it is guaranteed to not be
+        // moved or otherwise interfered with.
+        unsafe { self.as_mut().populate_as_bookkeeping(bookkeeping_addr, bookkeeping_size) };
+
+        // Add a pool node in the `ranges` list for each tracked range.
+        for range in input_ranges {
+            if range.ty() == Type::Reserved {
+                continue;
             }
-        });
-        let ok = unsafe {
-            cpp_pool_init(
-                self.as_cpp_mut_ptr(),
-                state.as_mut_ptr(),
-                state.len(),
-                min_addr,
-                max_addr,
-            )
-        };
-        if ok { Ok(()) } else { Err(PoolError) }
+            self.as_mut().push_back(range)?;
+        }
+
+        // Track the bookkeeping pages as bookkeeping.
+        let bookkeeping = Range::new(bookkeeping_addr, bookkeeping_size, Type::PoolBookkeeping);
+        self.as_mut().insert_subrange(bookkeeping)?;
+
+        // Set default min and max addr.
+        let this = self.project();
+        *this.default_min_addr = min_addr;
+        *this.default_max_addr = max_addr;
+        Ok(())
     }
 
     /// Yields true if there are no ranges tracked by the pool.
@@ -1032,6 +1127,35 @@ mod tests {
                 "PREFIX: | [0x0000000000002000, 0x0000000000003000) |      4K | bookkeeping\n",
             );
             assert_pool_print_out(pool.as_ref(), PRINT_OUT_PREFIX, expected_print_out);
+        }
+
+        // Bookkeeping space is anticipated properly on init.
+        //
+        // An input that fits in one bookkeeping page can spill into a second page once placing the
+        // bookkeeping range splits a free RAM range into three.
+        {
+            const PAGE: u64 = Pool::BOOKKEEPING_CHUNK_SIZE;
+            const GAP: u64 = PAGE;
+            const NODES_PER_PAGE: usize = (PAGE as usize) / size_of::<PoolNode>();
+
+            let mut zbi_ranges = Vec::new();
+            let mut addr = PAGE / 2;
+
+            // This is the range which will be occupied (and split) by bookkeeping.
+            zbi_ranges.push(new_zbi_range(addr, 3 * PAGE, zbi::MemType::RAM));
+            addr += 3 * PAGE + GAP;
+
+            // Fill with just enough ranges such that the entire page of bookkeeping will be used.
+            while zbi_ranges.len() < NODES_PER_PAGE - 1 {
+                zbi_ranges.push(new_zbi_range(addr, PAGE, zbi::MemType::RAM));
+                addr += PAGE + GAP;
+            }
+
+            stack_pin_init!(let pool = uninit_test_pool());
+            assert!(
+                pool.as_mut().init(&mut zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok()
+            );
+            assert_eq!(pool.as_ref().len(), NODES_PER_PAGE + 1);
         }
     }
 

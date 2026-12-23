@@ -283,6 +283,7 @@ class Pool {
     PrintRanges(*this, prefix, f);
   }
 
+  // Internal helpers exposed for Rust FFI during the incremental migration.
   // Custom node struct defined so that List's iterators dereference instead as
   // const Range&.
   struct Node : public Range {
@@ -290,6 +291,12 @@ class Pool {
 
     State node_;
   };
+
+  void AccessCallbackInternal(uint64_t addr, uint64_t size) { access_callback_(addr, size); }
+
+  std::byte* BookkeepingPointerInternal(uint64_t addr, uint64_t size) {
+    return bookkeeping_pointer_(addr, size);
+  }
 
  private:
   using mutable_iterator = typename List::iterator;

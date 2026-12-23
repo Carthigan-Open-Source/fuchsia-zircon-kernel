@@ -41,10 +41,6 @@ macro_rules! define_type_enum {
                 )*
             }
 
-            #[cfg_attr(
-                not(test),
-                expect(dead_code, reason = "only used by algorithm, not yet wired into Pool::init")
-            )]
             impl $name {
                 /// All variants in declaration order.
                 pub(crate) const ALL: &[Self] = &[$(Self::$variant),*];

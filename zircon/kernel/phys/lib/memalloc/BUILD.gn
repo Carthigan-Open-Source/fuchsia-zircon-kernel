@@ -52,7 +52,6 @@ kernel_bindgen_crate("bindings") {
     "memalloc::PoolIteratorState",
     "memalloc::Range",
     "memalloc::Type",
-    "memalloc::internal::RangeIterationContext",
   ]
   opaque_types = [
     "fbl::.*",
@@ -63,7 +62,6 @@ kernel_bindgen_crate("bindings") {
     "memalloc::Pool::Node::State",
     "memalloc::Pool::mutable_iterator",
     "memalloc::PoolIteratorState",
-    "memalloc::internal::RangeIterationContext",
   ]
   var_allowlist = [
     "memalloc::Pool_kBookkeepingChunkSize",

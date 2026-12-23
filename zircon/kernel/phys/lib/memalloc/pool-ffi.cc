@@ -48,17 +48,12 @@ Pool::Node* cpp_list_pop_back(Pool::List* list) {
 
 void cpp_list_push_back(Pool::List* list, Pool::Node* node) { list->push_back(node); }
 
-void cpp_new_range_iteration_context(Range* ranges, size_t size,
-                                     internal::RangeIterationContext* out) {
-  new (out) internal::RangeIterationContext(std::span<Range>(ranges, size));
+void cpp_pool_access_callback(Pool* pool, uint64_t addr, uint64_t size) {
+  pool->AccessCallbackInternal(addr, size);
 }
 
-bool cpp_pool_init(Pool* pool, internal::RangeIterationContext* state, size_t state_count,
-                   uint64_t default_min_addr, uint64_t default_max_addr) {
-  return pool
-      ->InitInternal(std::span<internal::RangeIterationContext>(state, state_count),
-                     default_min_addr, default_max_addr)
-      .is_ok();
+uint8_t* cpp_pool_bookkeeping_pointer(Pool* pool, uint64_t addr, uint64_t size) {
+  return reinterpret_cast<uint8_t*>(pool->BookkeepingPointerInternal(addr, size));
 }
 
 bool cpp_pool_empty(const Pool* pool) { return pool->empty(); }
