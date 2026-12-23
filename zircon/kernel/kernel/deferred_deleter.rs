@@ -2140,8 +2140,9 @@ pub(crate) mod tests {
         stack_pin_init!(let page_request = MultiPageRequest::new());
         let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 4 * PAGE_SIZE, 0));
         assert_ok!(vmo.decommit_range(0, PAGE_SIZE));
-        // SAFETY: `page_request` holds no active request, and it is waited on below (or canceled
-        // when dropped on an early return) before `vmo` is used with another request.
+        // SAFETY: The offset is 0. `page_request` holds no active request, and it is waited on
+        // below (or canceled when dropped on an early return) before `vmo` is used with another
+        // request.
         let status = unsafe { vmo.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
         assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
 

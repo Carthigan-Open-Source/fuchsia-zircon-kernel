@@ -675,8 +675,8 @@ impl ClockDispatcherState {
             // that everything goes as we expect.
             //
             // SAFETY: Per `# Safety`, `vmo` is `ALWAYS_PINNED` and at least
-            // `ClockDispatcher::MAPPED_SIZE` bytes, so page 0 is committed, and
-            // `page_request` is `None`.
+            // `ClockDispatcher::MAPPED_SIZE` bytes, so page 0 is committed. The offset is 0, and
+            // no fault flags are set, so `page_request` may be `None`.
             let (_, pa) = match unsafe { vmo.get_page(0, 0, None) } {
                 Ok(res) => res,
                 Err(res) => {

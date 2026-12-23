@@ -24,10 +24,10 @@ use super::vm_cow_pages::{
     VmCowPagesOptions, VmCowRange,
 };
 use super::vm_object::{
-    CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, SupplyOptions,
-    UnmanagedVmoPtr, VmObject, VmObjectChildListLockClass, VmObjectInterface, VmObjectInterfaceExt,
-    VmObjectLockClass, VmObjectMutex, VmObjectReadWriteOptions, sealed, zx_pager_vmo_stats_t,
-    zx_vmo_lock_state_t,
+    CacheOpType, ChildType, EvictionHint, RangeChange, RangeChangeOp, Resizability, SnapshotType,
+    SupplyOptions, UnmanagedVmoPtr, VmObject, VmObjectChildListLockClass, VmObjectInterface,
+    VmObjectInterfaceExt, VmObjectLockClass, VmObjectMutex, VmObjectReadWriteOptions, sealed,
+    zx_pager_vmo_stats_t, zx_vmo_lock_state_t,
 };
 use super::vm_page_list::{VmPageList, VmPageSpliceList};
 use super::{fault, pmm};
@@ -1347,6 +1347,7 @@ impl VmObjectPaged {
     ///
     /// * The caller must ensure `token` is for the lock of this VMO.
     /// * The cow pages of this VMO must be `LifeCycle::Alive` and must not be a hidden node.
+    /// * `offset` and `max_len` must be page aligned.
     #[inline]
     pub unsafe fn get_lookup_cursor_locked<'a>(
         &'a self,
@@ -1360,7 +1361,8 @@ impl VmObjectPaged {
             let token = token;
             // SAFETY: Per the contract of `pin_init_from_closure`, `slot` is valid, pinned,
             // uninitialized storage for a `LookupCursor`. Per `# Safety` `token` is for the lock of
-            // this VMO, and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node.
+            // this VMO, `self.cow_pages` is `LifeCycle::Alive` and not a hidden node, and `offset`
+            // and `max_len` are page aligned.
             unsafe { self.init_lookup_cursor_locked(slot, token, offset, max_len) }
         };
         // SAFETY: `init` initializes `slot` when it returns `Ok`, and leaves it uninitialized when
@@ -1374,8 +1376,8 @@ impl VmObjectPaged {
     /// # Safety
     ///
     /// `slot` must be valid, pinned, uninitialized storage for a `LookupCursor`, `token` must be
-    /// for the lock of this VMO, and `self.cow_pages` must be `LifeCycle::Alive` and not a hidden
-    /// node.
+    /// for the lock of this VMO, `self.cow_pages` must be `LifeCycle::Alive` and not a hidden
+    /// node, and `offset` and `max_len` must be page aligned.
     // Out of line so that the initializer returned by `get_lookup_cursor_locked` is a single call
     // that takes its arguments in registers. Otherwise every caller keeps the captured arguments
     // on its stack for an out-of-line copy of the initializer.
@@ -1395,7 +1397,8 @@ impl VmObjectPaged {
         };
         // SAFETY: Per `# Safety`, `slot` is valid, pinned, uninitialized storage for a
         // `LookupCursor`, `token` is for the lock of this VMO (which is the lock of its cow
-        // pages), and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node.
+        // pages), and `self.cow_pages` is `LifeCycle::Alive` and not a hidden node. Per
+        // `# Safety`, `offset` and `max_len` are page aligned, and so is `cow_range`.
         unsafe { self.cow_pages().get_lookup_cursor_locked(token, cow_range).__pinned_init(slot) }
     }
 
@@ -2864,6 +2867,7 @@ impl VmObjectPaged {
                                 max_waitable_pages,
                                 deferred.as_mut(),
                                 page_request.as_ref(),
+                                None,
                             )
                         };
 
@@ -3220,10 +3224,10 @@ impl VmObjectPaged {
     /// Does not call `RefPtr::from_ref` or `RefPtr::add_ref` on `self` (or any reference child),
     /// and does not modify `VmCowPages` page lists, remove pages from `pmm_page_queues()`, or
     /// release `self`'s lock.
-    pub unsafe fn range_change_update_locked(
+    pub(super) unsafe fn range_change_update_locked(
         &self,
         range: VmCowRange,
-        op: RangeChangeOp,
+        change: RangeChange<'_>,
         token: &LockToken<'_, VmCowPagesLockClass>,
     ) {
         self.vmo.assert_canary();
@@ -3248,7 +3252,7 @@ impl VmObjectPaged {
                     token,
                     aligned_offset,
                     aligned_len,
-                    op,
+                    change,
                 );
             }
         }
@@ -3267,7 +3271,7 @@ impl VmObjectPaged {
             // lock is held; we never call `RefPtr::from_ref` or `RefPtr::add_ref` on `ref_vmo`,
             // and `range` satisfies `range_change_update_locked`'s preconditions per `# Safety`.
             unsafe {
-                ref_vmo.range_change_update_locked(range, op, token);
+                ref_vmo.range_change_update_locked(range, change, token);
             }
         }
     }
@@ -3342,9 +3346,9 @@ impl VmObjectPaged {
     ///
     /// # Safety
     ///
-    /// `page_request` must be `Some` and satisfy `VmObjectInterface::get_page`'s `# Safety`
-    /// contract (either holding no active request or holding a request being batched by successive
-    /// `get_page` calls).
+    /// `offset` must be page aligned. `page_request` must be `Some` and satisfy
+    /// `VmObjectInterface::get_page`'s `# Safety` contract (either holding no active request or
+    /// holding a request being batched by successive `get_page` calls).
     #[inline(never)]
     unsafe fn get_page_fault(
         &self,
@@ -3359,7 +3363,8 @@ impl VmObjectPaged {
             ksync::lock!(let mut guard = self.lock_ordered());
             // SAFETY: `guard` holds `self`'s own VMO lock via `lock_ordered()`, `self.cow_pages`
             // is `LifeCycle::Alive` and not a hidden node by `self.cow_pages`'s safety invariant,
-            // and `page::SIZE` is page-aligned and non-zero.
+            // and `page::SIZE` is page-aligned and non-zero. Per `# Safety`, `offset` is page
+            // aligned.
             stack_try_pin_init!(let cursor = unsafe {
                 self.get_lookup_cursor_locked(
                     guard.as_mut().token_mut(),
@@ -3390,6 +3395,7 @@ impl VmObjectPaged {
                     /*max_request_pages=*/ 1,
                     deferred.as_mut(),
                     page_request,
+                    None,
                 )
             } {
                 Ok(result) => {
@@ -4725,8 +4731,9 @@ impl VmObjectInterface for VmObjectPaged {
         page_request: Option<Pin<&MultiPageRequest>>,
     ) -> Result<(VmPagePtr, PAddr), Status> {
         if (pf_flags & fault::flag::FAULT_MASK) != 0 {
-            // SAFETY: `pf_flags` has `FAULT_MASK` set, so the caller guarantees `page_request`
-            // satisfies `VmObjectInterface::get_page`'s `# Safety` contract.
+            // SAFETY: Per `# Safety`, `offset` is page aligned. `pf_flags` has `FAULT_MASK` set, so
+            // the caller guarantees `page_request` satisfies `VmObjectInterface::get_page`'s
+            // `# Safety` contract.
             return unsafe { self.get_page_fault(offset, pf_flags, page_request) };
         }
 
@@ -4737,7 +4744,8 @@ impl VmObjectInterface for VmObjectPaged {
             ksync::lock!(let mut guard = self.lock_ordered());
             // SAFETY: `guard` holds `self`'s own VMO lock via `lock_ordered()`, `self.cow_pages`
             // is `LifeCycle::Alive` and not a hidden node by `self.cow_pages`'s safety invariant,
-            // and `page::SIZE` is page-aligned and non-zero.
+            // and `page::SIZE` is page-aligned and non-zero. Per `# Safety`, `offset` is page
+            // aligned.
             stack_try_pin_init!(let cursor = unsafe {
                 self.get_lookup_cursor_locked(
                     guard.as_mut().token_mut(),
@@ -4772,9 +4780,11 @@ impl VmObjectInterface for VmObjectPaged {
     fn get_page_blocking(&self, offset: u64, pf_flags: u32) -> Result<(VmPagePtr, PAddr), Status> {
         // TODO(https://fxbug.dev/42175933): Enforce no locks held as this might wait whilst
         // holding a lock.
+        assert!(::page::is_aligned(offset as usize));
         stack_pin_init!(let page_request = MultiPageRequest::new());
         loop {
-            // SAFETY: `page_request` is unconditionally `Some` and points to a stack-pinned
+            // SAFETY: `offset` is page aligned, as asserted above.
+            // `page_request` is unconditionally `Some` and points to a stack-pinned
             // `MultiPageRequest` constructed with `early_wake = false` and no active request. The
             // loop only repeats after `Err(Status::SHOULD_WAIT)` and a successful `wait(true)`,
             // which completes and clears the active request when `early_wake` is false. Any other

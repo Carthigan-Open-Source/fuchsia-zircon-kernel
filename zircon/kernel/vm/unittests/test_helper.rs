@@ -219,8 +219,9 @@ pub fn supply_pager_vmo_pages<const N: usize>(
             .checked_add(i as u64)
             .and_then(|p| p.checked_mul(page::SIZE as u64))
             .ok_or(Status::OUT_OF_RANGE)?;
-        // SAFETY: `pf_flags` is `0` (no `fault::flag::FAULT_MASK` bits are set), so
-        // `VmObjectInterface::get_page` permits `page_request` to be `None`.
+        // SAFETY: `cur_offset` is a multiple of the page size. `pf_flags` is `0` (no
+        // `fault::flag::FAULT_MASK` bits are set), so `VmObjectInterface::get_page` permits
+        // `page_request` to be `None`.
         let (page, _paddr) = unsafe { vmo.get_page(cur_offset, 0, None) }?;
         slot.write(page);
     }

@@ -10,7 +10,7 @@ use super::page::VmPagePtr;
 use super::page_source::MultiPageRequest;
 use super::physmap::{is_physmap_phys_addr, paddr_to_physmap_ptr};
 use super::stream_size_manager::StreamSizeManager;
-use super::vm_mapping::{UnmapOptions, VmMapping};
+use super::vm_mapping::{CurrentlyFaulting, VmMapping};
 use super::vm_mapping_observer::MappingTree;
 use super::vm_object_paged::VmObjectPaged;
 use super::vm_object_physical::VmObjectPhysical;
@@ -69,15 +69,43 @@ pub enum SnapshotType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RangeChangeOp {
     Unmap,
-    /// Specialized case of `Unmap` where the caller is stating that it knows that any pages that
-    /// might need to be unmapped are all read instances of the shared zero page.
-    UnmapZeroPage,
     /// Unmap, harvest accessed bit & update the page queues.
     UnmapAndHarvest,
     RemoveWrite,
     /// Unpin is not a 'real' operation in that it does not cause any actions, and is simply used as
     /// a mechanism to allow the `VmCowPages` to trigger a search for any kernel mappings that are
     /// still referencing an unpinned page.
+    DebugUnpin,
+}
+
+impl RangeChangeOp {
+    /// The `RangeChange` that performs `self` and is for no page fault.
+    #[inline]
+    pub(super) fn as_change(self) -> RangeChange<'static> {
+        match self {
+            RangeChangeOp::Unmap => RangeChange::Unmap,
+            RangeChangeOp::UnmapAndHarvest => RangeChange::UnmapAndHarvest,
+            RangeChangeOp::RemoveWrite => RangeChange::RemoveWrite,
+            RangeChangeOp::DebugUnpin => RangeChange::DebugUnpin,
+        }
+    }
+}
+
+/// What a range change does to each mapping that it reaches. These are the operations of
+/// `RangeChangeOp`, and the unmap of the shared zero page for a page fault.
+#[derive(Clone, Copy)]
+pub(super) enum RangeChange<'a> {
+    /// As `RangeChangeOp::Unmap`.
+    Unmap,
+    /// The unmap of the shared zero page after a page fault, which this holds, forked it. The
+    /// mapping that is faulting skips the unmap in the range of the fault, which the fault updates
+    /// or unmaps itself before it releases the lock of the VMO.
+    UnmapZeroPage(&'a CurrentlyFaulting<'a>),
+    /// As `RangeChangeOp::UnmapAndHarvest`.
+    UnmapAndHarvest,
+    /// As `RangeChangeOp::RemoveWrite`.
+    RemoveWrite,
+    /// As `RangeChangeOp::DebugUnpin`.
     DebugUnpin,
 }
 
@@ -663,9 +691,10 @@ pub trait VmObjectInterface: sealed::Sealed {
     ///
     /// # Safety
     ///
-    /// If any flags in `fault::flag::FAULT_MASK` are set in `pf_flags` and the VMO is paged, the
-    /// caller must ensure `page_request` is `Some`, and that it either holds no active request or
-    /// holds a request that is being batched by successive `get_page` calls as described above.
+    /// * `offset` must be page aligned.
+    /// * If any flags in `fault::flag::FAULT_MASK` are set in `pf_flags` and the VMO is paged, the
+    ///   caller must ensure `page_request` is `Some`, and that it either holds no active request or
+    ///   holds a request that is being batched by successive `get_page` calls as described above.
     unsafe fn get_page(
         &self,
         offset: u64,
@@ -674,7 +703,7 @@ pub trait VmObjectInterface: sealed::Sealed {
     ) -> Result<(VmPagePtr, PAddr), Status>;
 
     /// Helper variant of `get_page` that will retry the operation after waiting on a `PageRequest`
-    /// if required.
+    /// if required. Asserts that the offset is page aligned.
     ///
     /// Must not be called with any locks held.
     fn get_page_blocking(
@@ -2382,6 +2411,8 @@ impl VmObject {
     ///   (`aspace_unmap_locked_object` for `Unmap`/`UnmapZeroPage`/`UnmapAndHarvest`, or
     ///   `aspace_remove_write_locked_object` for `RemoveWrite`) for every mapping of `self`
     ///   intersecting `[offset, offset + len)`.
+    /// - For `RangeChange::UnmapZeroPage`, any mapping of `[offset, offset + len)` of
+    ///   `self` only maps the shared zero page.
     // Kept out of line so that the mapping walk does not grow the stack frame of
     // `VmObjectPaged::range_change_update_locked`, which calls itself for each reference child.
     #[inline(never)]
@@ -2390,7 +2421,7 @@ impl VmObject {
         token: &LockToken<'_, VmObjectLockClass>,
         offset: u64,
         len: u64,
-        op: RangeChangeOp,
+        change: RangeChange<'_>,
     ) {
         self.lock_ref().raw_mutex().assert_held();
         debug_assert!(len != 0);
@@ -2398,20 +2429,6 @@ impl VmObject {
         debug_assert!(page::is_page_rounded(len as usize));
 
         let last_offset = offset + len;
-
-        /// What the leaves of the walk do to each mapping, translated from `op` once.
-        enum LeafOp {
-            Unmap(UnmapOptions),
-            RemoveWrite,
-            DebugUnpin,
-        }
-        let action = match op {
-            RangeChangeOp::Unmap => LeafOp::Unmap(UnmapOptions::empty()),
-            RangeChangeOp::UnmapZeroPage => LeafOp::Unmap(UnmapOptions::ONLY_HAS_ZERO_PAGES),
-            RangeChangeOp::UnmapAndHarvest => LeafOp::Unmap(UnmapOptions::HARVEST),
-            RangeChangeOp::RemoveWrite => LeafOp::RemoveWrite,
-            RangeChangeOp::DebugUnpin => LeafOp::DebugUnpin,
-        };
 
         // SAFETY: Per `# Safety`, `token` witnesses ownership of `self`'s own object lock guarding
         // `self.mapping_list`.
@@ -2441,21 +2458,42 @@ impl VmObject {
                 // Node might be a viable candidate, perform the range update. Each mapping will
                 // itself check for the precise intersection, if any, first and so it would be
                 // duplicate work to precisely check for overlap here.
-                match action {
-                    LeafOp::Unmap(options) => {
+                match change {
+                    RangeChange::Unmap | RangeChange::UnmapAndHarvest => {
+                        let harvest = matches!(change, RangeChange::UnmapAndHarvest);
                         for m in items {
                             // SAFETY: Forwarded from `# Safety`; `m` is in `self`'s mapping list,
                             // `offset` and `len` are page aligned, and `token` witnesses `self`'s
-                            // object lock. `options` matches `op`: for `UnmapZeroPage`, any
-                            // mappings in the range only map the shared zero page; for
-                            // `UnmapAndHarvest`, any mapped pages in the range are valid
-                            // PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`.
+                            // object lock. `harvest` is only set for `UnmapAndHarvest`, and then
+                            // any mapped pages in the range are valid PMM-managed `VmPage`s
+                            // eligible for `PageQueues::mark_accessed`.
                             unsafe {
-                                m.aspace_unmap_locked_object(token, offset, len, options);
+                                m.aspace_unmap_locked_object(token, offset, len, harvest);
                             }
                         }
                     }
-                    LeafOp::RemoveWrite => {
+                    RangeChange::UnmapZeroPage(fault) => {
+                        for m in items {
+                            // In the case of unmapping known instances of the zero page check if
+                            // this range intersects with an in progress fault. If it does we can
+                            // skip the unmap with the knowledge that the mapping will be updated
+                            // later. This is safe since the zero page is, by definition, only
+                            // mapped read only, and is never modified so delaying the update of
+                            // the mapping cannot cause either any users to see incorrect data, or
+                            // users to be able to modify an old mapping.
+                            if fault.skip_unmap(m, offset, len) {
+                                m.debug_assert_unmap_skipped_locked_object(token);
+                                continue;
+                            }
+                            // SAFETY: Forwarded from `# Safety`; `m` is in `self`'s mapping list,
+                            // `offset` and `len` are page aligned, and `token` witnesses `self`'s
+                            // object lock.
+                            unsafe {
+                                m.aspace_unmap_locked_object(token, offset, len, false);
+                            }
+                        }
+                    }
+                    RangeChange::RemoveWrite => {
                         for m in items {
                             // SAFETY: Forwarded from `# Safety`; `m` is in `self`'s mapping list,
                             // `offset` and `len` are page aligned, `token` witnesses `self`'s
@@ -2465,7 +2503,7 @@ impl VmObject {
                             }
                         }
                     }
-                    LeafOp::DebugUnpin => {
+                    RangeChange::DebugUnpin => {
                         core::hint::cold_path();
                         for m in items {
                             m.aspace_debug_unpin_locked_object(token, offset, len);
@@ -4467,7 +4505,7 @@ mod tests {
         expect_eq!(shared_vmo.num_mappings(), 0);
 
         // `range_change_update_mappings_locked` across `RemoveWrite`, `Unmap`, `UnmapAndHarvest`,
-        // `UnmapZeroPage`, and `DebugUnpin`.
+        // and `DebugUnpin`.
         let vmo = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
             ALLOC_FLAG_ANY,
             0,
@@ -4530,7 +4568,7 @@ mod tests {
                     guard.token(),
                     0,
                     PAGE_SIZE,
-                    RangeChangeOp::RemoveWrite,
+                    RangeChangeOp::RemoveWrite.as_change(),
                 );
             }
         }
@@ -4550,7 +4588,7 @@ mod tests {
                     guard.token(),
                     0,
                     PAGE_SIZE,
-                    RangeChangeOp::Unmap,
+                    RangeChangeOp::Unmap.as_change(),
                 );
             }
         }
@@ -4567,14 +4605,14 @@ mod tests {
                     guard.token(),
                     PAGE_SIZE,
                     PAGE_SIZE,
-                    RangeChangeOp::UnmapAndHarvest,
+                    RangeChangeOp::UnmapAndHarvest.as_change(),
                 );
             }
         }
         expect_err!(user.arch_aspace().query(m2.base).map(|_| ()), Status::NOT_FOUND);
 
-        // Map the shared zero page into `m3` via a read-only soft fault, then verify
-        // `UnmapZeroPage` unmaps it and `DebugUnpin` runs cleanly.
+        // Map the shared zero page into `m3` via a read-only soft fault, then verify `Unmap`
+        // unmaps it and `DebugUnpin` runs cleanly.
         // SAFETY: `user` is an unused user aspace, and this kernel unittest runs on an initialized
         // `Thread` in blockable thread context (`!blocking_disallowed()`) with interrupts enabled,
         // no locks or `ChainLockTransaction` held, and no aliasing references to any installed
@@ -4590,13 +4628,13 @@ mod tests {
                     guard.token(),
                     2 * PAGE_SIZE,
                     PAGE_SIZE,
-                    RangeChangeOp::UnmapZeroPage,
+                    RangeChangeOp::Unmap.as_change(),
                 );
                 vmo.range_change_update_mappings_locked(
                     guard.token(),
                     2 * PAGE_SIZE,
                     PAGE_SIZE,
-                    RangeChangeOp::DebugUnpin,
+                    RangeChangeOp::DebugUnpin.as_change(),
                 );
             }
         }

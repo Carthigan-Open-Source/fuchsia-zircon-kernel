@@ -3194,8 +3194,7 @@ mod vmo_rs {
             // Fault the absent page. The PhysicalPageProvider always operates asynchronously, so
             // this must return SHOULD_WAIT and leave page_request holding a reference to the
             // PageSource.
-            // SAFETY: Test owns the VMO and the page request, meeting all underlying safety
-            // obligations.
+            // SAFETY: The offset is 0, and the test owns the VMO and the page request.
             let status =
                 unsafe { vmo.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
             assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
@@ -3250,8 +3249,8 @@ mod vmo_rs {
 
         // Queue `req1` for page 0 without waiting on it yet.
         stack_pin_init!(let req1 = MultiPageRequest::new());
-        // SAFETY: `page_request` is `Some` and points to a freshly initialized `MultiPageRequest`
-        // with no active request.
+        // SAFETY: The offset is 0. `page_request` is `Some` and points to a freshly initialized
+        // `MultiPageRequest` with no active request.
         let status =
             unsafe { contiguous_vmo.get_page(0, fault::flag::SW_FAULT, Some(req1.as_ref())) };
         assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
@@ -3486,8 +3485,7 @@ mod vmo_rs {
             };
             let mut waited = false;
             loop {
-                // SAFETY: Test owns `vmo1` and `page_request`, meeting all underlying safety
-                // obligations.
+                // SAFETY: The offset is 0, and the test owns `vmo1` and `page_request`.
                 let status =
                     unsafe { vmo1.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
                 match status {
@@ -3516,8 +3514,7 @@ mod vmo_rs {
         assert_ok!(vmo2.decommit_range(0, PAGE_SIZE));
         let mut waited = false;
         loop {
-            // SAFETY: Test owns `vmo2` and `page_request`, meeting all underlying safety
-            // obligations.
+            // SAFETY: The offset is 0, and the test owns `vmo2` and `page_request`.
             let status =
                 unsafe { vmo2.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
             match status {
@@ -5212,8 +5209,8 @@ mod vmo_rs {
             // Use fault::flag::FAULT_MASK so that GetPage attempts to acquire a page if none is
             // present in the local page list.
             stack_pin_init!(let page_request = MultiPageRequest::new());
-            // SAFETY: Test owns the VMO and page request, meeting all underlying safety
-            // obligations.
+            // SAFETY: `i` is a multiple of the page size, and the test owns the VMO and the page
+            // request.
             let status =
                 unsafe { vmo.get_page(i, fault::flag::FAULT_MASK, Some(page_request.as_ref())) };
             if status == Err(Status::SHOULD_WAIT) {
@@ -7284,7 +7281,7 @@ mod vmo_rs {
 
         // Part 2: Forking or committing a zero marker from a hidden parent with a pending child
         // range update (e.g., during a concurrent `DedupZeroPage`) must perform a full unmap
-        // instead of `UnmapZeroPage`.
+        // that the faulting mapping does not skip.
         #[test_helper]
         fn test_zero_marker(write_fault: bool) -> bool {
             let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
