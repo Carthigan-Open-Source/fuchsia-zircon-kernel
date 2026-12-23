@@ -28,7 +28,8 @@ output directory:
 * `lib/syscalls/syscall_numbers.rs`: syscall number constants and the
   interned syscall name table;
 * `lib/syscalls/syscall_sigs.rs`: the kernel-side signature of each
-  syscall's `sys_<syscall>` implementation.
+  syscall's `sys_<syscall>` implementation and `args::<syscall>` register-index
+  arrays (`IN` and `OUT_HANDLES`) for its parameters and output handles.
 
 The C++ outputs are formatted by the backend's `cppFormatter` (clang-format)
 and the Rust outputs by its separate `rustFormatter` (rustfmt). (GN and Bazel

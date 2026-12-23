@@ -22,8 +22,7 @@ pub fn sys_stream_create(
     options: u32,
     vmo_handle: HandleValue,
     seek: zx_off_t,
-    out_stream: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     if (options & !ZX_STREAM_CREATE_MASK) != 0 {
         return Err(Status::INVALID_ARGS);
     }
@@ -46,8 +45,7 @@ pub fn sys_stream_create(
 
     let (kernel_handle, rights) = StreamDispatcher::create(stream_options, &vmo_disp, seek)?;
     let user_handle = kernel_handle.make_and_add_handle(rights)?;
-    *out_stream = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]

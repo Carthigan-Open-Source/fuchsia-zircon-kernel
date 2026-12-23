@@ -25,9 +25,7 @@ pub fn sys_iob_create(
     options: u64,
     regions: UserInPtr<u8>,
     num_regions: usize,
-    ep0_out: &mut HandleValue,
-    ep1_out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<(HandleValue, HandleValue), Status> {
     ltracef!("options {options:#x}, num_regions {num_regions}\n");
 
     if options != 0 {
@@ -49,9 +47,7 @@ pub fn sys_iob_create(
 
     let user_handle0 = handle0.make_and_add_handle(rights)?;
     let user_handle1 = handle1.make_and_add_handle(rights)?;
-    *ep0_out = user_handle0;
-    *ep1_out = user_handle1;
-    Ok(())
+    Ok((user_handle0, user_handle1))
 }
 
 #[syscall]
@@ -111,11 +107,7 @@ pub fn sys_iob_writev(
 }
 
 #[syscall]
-pub fn sys_iob_create_shared_region(
-    options: u64,
-    size: u64,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_iob_create_shared_region(options: u64, size: u64) -> Result<HandleValue, Status> {
     ltracef!("options {options:#x}, size {size}\n");
 
     if options != 0 || !page::is_aligned(size as usize) || size == 0 {
@@ -126,6 +118,5 @@ pub fn sys_iob_create_shared_region(
 
     let (handle, rights) = IoBufferSharedRegionDispatcher::create(size)?;
     let user_handle = handle.make_and_add_handle(rights)?;
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }

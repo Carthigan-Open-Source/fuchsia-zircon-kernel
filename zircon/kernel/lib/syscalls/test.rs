@@ -118,14 +118,12 @@ pub fn sys_syscall_test_wrapper(a: i32, b: i32, c: i32) -> Result<(), Status> {
 /// syscall wrappers should not copy the handle back to userspace and the
 /// syscall should generate a `ZX_EXCP_POLICY_CODE_HANDLE_LEAK` exception.
 #[syscall]
-pub fn sys_syscall_test_handle_create(
-    return_value: zx_status_t,
-    handle_out: &mut HandleValue,
-) -> Result<(), Status> {
-    if super::event::sys_event_create(0, handle_out).is_err() {
+pub fn sys_syscall_test_handle_create(return_value: zx_status_t) -> Result<HandleValue, Status> {
+    let Ok(handle) = super::event::sys_event_create(0) else {
         return Err(Status::INTERNAL);
-    }
-    Status::ok(return_value)
+    };
+    Status::ok(return_value)?;
+    Ok(handle)
 }
 
 /// If the compiler assumes that incoming high bits in argument registers for

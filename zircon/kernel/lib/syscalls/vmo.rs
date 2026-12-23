@@ -39,7 +39,7 @@ zr::static_assert!(ZX_CACHE_POLICY_WRITE_COMBINING == ARCH_MMU_FLAG_WRITE_COMBIN
 zr::static_assert!(ZX_CACHE_POLICY_MASK == ARCH_MMU_FLAG_CACHE_MASK as u32);
 
 #[syscall]
-pub fn sys_vmo_create(size: u64, options: u32, out: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_vmo_create(size: u64, options: u32) -> Result<HandleValue, Status> {
     ltracef!("size {:#x}\n", size);
 
     ProcessDispatcher::with_current(|up| up.enforce_basic_policy(ZX_POL_NEW_VMO))?;
@@ -54,8 +54,7 @@ pub fn sys_vmo_create(size: u64, options: u32, out: &mut HandleValue) -> Result<
         VmObjectDispatcher::create(vmo.vmo(), size, InitialMutability::Mutable)?;
 
     // create a handle and attach the dispatcher to it
-    *out = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }
 
 #[syscall]
@@ -313,8 +312,7 @@ pub fn sys_vmo_create_child(
     mut options: u32,
     offset: u64,
     size: u64,
-    out_handle: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!(
         "handle {:x} options {:#x} offset {:#x} size {:#x}\n",
         handle.raw_value(),
@@ -413,16 +411,14 @@ pub fn sys_vmo_create_child(
     debug_assert!(((default_rights | ZX_RIGHT_EXECUTE) & rights) == rights);
 
     // create a handle and attach the dispatcher to it
-    *out_handle = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }
 
 #[syscall]
 pub fn sys_vmo_replace_as_executable(
     handle: HandleValue,
     vmex: HandleValue,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("repexec {:x} {:x}\n", handle.raw_value(), vmex.raw_value());
 
     let vmex_status = if vmex.raw_value() != ZX_HANDLE_INVALID {
@@ -440,11 +436,10 @@ pub fn sys_vmo_replace_as_executable(
 
     vmex_status?;
 
-    *out = ProcessDispatcher::with_current(|up| {
+    ProcessDispatcher::with_current(|up| {
         up.make_and_add_handle_from_ref(
             orig_handle.dispatcher().clone(),
             orig_handle.rights() | ZX_RIGHT_EXECUTE,
         )
-    })?;
-    Ok(())
+    })
 }

@@ -21,8 +21,7 @@ pub fn sys_iommu_create(
     type_param: u32,
     desc: UserInPtr<u8>,
     desc_size: usize,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!(
         "resource {:#x}, type {}, desc_size {}\n",
         resource.raw_value(),
@@ -49,8 +48,7 @@ pub fn sys_iommu_create(
     // If the handle cannot be installed, the dispatcher goes away without user mode ever having
     // held it, and its destruction leaves the IOMMU as it was before the call
     // (`Iommu::on_dispatcher_destroyed`). Nothing to undo here.
-    *out = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }
 
 #[syscall]

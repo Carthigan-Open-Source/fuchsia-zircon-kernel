@@ -22,9 +22,23 @@ use zx_types::*;
 
 #[allow(non_camel_case_types)]
 pub type {{ LowerCaseWithUnderscores . }} = fn(
-{{- range .Parameters }}
+{{- range RustKernelParameters . }}
     {{ RustKernelParameterType . }},
 {{- end }}
 ) -> {{ RustKernelReturnType . }};
 {{- end }}
+
+/// For each syscall, the argument register indices of the parameters that its `sys_<syscall>`
+/// implementation takes (`IN`), and of the user pointers to which the output handles it returns
+/// are copied (`OUT_HANDLES`).
+pub mod args {
+{{- range . }}
+{{- if not .VdsoCall }}
+    pub mod {{ LowerCaseWithUnderscores . }} {
+        pub const IN: {{ RustKernelInIndices . }};
+        pub const OUT_HANDLES: {{ RustKernelOutHandleIndices . }};
+    }
+{{- end }}
+{{- end }}
+}
 {{ end }}

@@ -32,11 +32,7 @@ zr::static_assert!(core::mem::align_of::<zx_wake_source_report_entry_t>() == 8);
 pub const MEMORY_STALL_MAX_WINDOW: zx_duration_mono_t = 10 * 1_000_000_000;
 
 #[syscall]
-pub fn sys_system_get_event(
-    root_job: HandleValue,
-    kind: u32,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_system_get_event(root_job: HandleValue, kind: u32) -> Result<HandleValue, Status> {
     let rights = if kind == ZX_SYSTEM_EVENT_OUT_OF_MEMORY {
         ZX_RIGHT_MANAGE_PROCESS
     } else {
@@ -62,10 +58,9 @@ pub fn sys_system_get_event(
                 get_memory_watchdog().get_mem_pressure_event(kind).ok_or(Status::INVALID_ARGS)?;
             // Do not grant default event rights, as we don't want userspace to, for
             // example, be able to signal this event.
-            *out = ProcessDispatcher::with_current(|up| {
+            ProcessDispatcher::with_current(|up| {
                 up.make_and_add_handle_from_ref(event, ZX_DEFAULT_SYSTEM_EVENT_LOW_MEMORY_RIGHTS)
-            })?;
-            Ok(())
+            })
         }
         _ => Err(Status::INVALID_ARGS),
     }
@@ -77,9 +72,8 @@ pub fn sys_system_watch_memory_stall(
     kind: u32,
     threshold: zx_duration_mono_t,
     window: zx_duration_mono_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
-    *out = ProcessDispatcher::with_current(|up| {
+) -> Result<HandleValue, Status> {
+    ProcessDispatcher::with_current(|up| {
         up.enforce_basic_policy(ZX_POL_NEW_EVENT)?;
 
         if window > MEMORY_STALL_MAX_WINDOW || window <= 0 || threshold <= 0 || threshold > window {
@@ -89,8 +83,7 @@ pub fn sys_system_watch_memory_stall(
 
         let (handle, rights) = EventDispatcher::create_memory_stall(kind, threshold, window)?;
         up.make_and_add_handle(handle, rights)
-    })?;
-    Ok(())
+    })
 }
 
 #[syscall]

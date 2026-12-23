@@ -52,7 +52,14 @@ func NewGenerator(cppFormatter, rustFormatter fidlgen.Formatter) *Generator {
 		"Increment":                func(n int) int { return n + 1 },
 		"RustKernelParameterType":  rustKernelParameterType,
 		"RustKernelReturnType":     rustKernelReturnType,
-		"RustName":                 rust.LowerCaseWithUnderscores,
+		"RustKernelParameters":     rustKernelParameters,
+		"RustKernelInIndices": func(syscall zither.Syscall) string {
+			return rustIndexArray(kernelInIndices(syscall))
+		},
+		"RustKernelOutHandleIndices": func(syscall zither.Syscall) string {
+			return rustIndexArray(kernelOutHandleIndices(syscall))
+		},
+		"RustName": rust.LowerCaseWithUnderscores,
 		"SyscallIncDecl": func(syscall zither.Syscall) string {
 			return SyscallCDecl(syscall, cDeclMacro)
 		},

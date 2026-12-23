@@ -38,7 +38,7 @@ fn split_syscall_flags(mut flags: u32) -> (u32, u32) {
 
 // zx_status_t zx_pager_create
 #[syscall]
-pub fn sys_pager_create(options: u32, out: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_pager_create(options: u32) -> Result<HandleValue, Status> {
     let up = ProcessDispatcher::get_current();
 
     up.enforce_basic_policy(ZX_POL_NEW_PAGER)?;
@@ -55,8 +55,7 @@ pub fn sys_pager_create(options: u32, out: &mut HandleValue) -> Result<(), Statu
         handle.dispatcher().set_debug_name(&proc_name);
     }
 
-    *out = up.make_and_add_handle(handle, rights)?;
-    Ok(())
+    up.make_and_add_handle(handle, rights)
 }
 
 // zx_status_t zx_pager_create_vmo
@@ -67,8 +66,7 @@ pub fn sys_pager_create_vmo(
     port: HandleValue,
     key: u64,
     size: u64,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     let up = ProcessDispatcher::get_current();
 
     up.enforce_basic_policy(ZX_POL_NEW_VMO)?;
@@ -102,8 +100,7 @@ pub fn sys_pager_create_vmo(
     // consider it modified and so reset any modification information.
     vmo.reset_pager_vmo_stats();
 
-    *out = up.make_and_add_handle(kernel_handle, rights)?;
-    Ok(())
+    up.make_and_add_handle(kernel_handle, rights)
 }
 
 // zx_status_t zx_pager_detach_vmo

@@ -49,13 +49,12 @@ fn handle_dup_replace_process(
     is_replace: bool,
     handle_value: HandleValue,
     mut rights: zx_rights_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     let table = up.handle_table();
     // Hold any removed handle outside the locked closure so `drop(removed)` closes it only after
     // `guard` and `_preempt_disable` have been released.
     let mut removed: Option<HandleOwner> = None;
-    let res = (|| -> Result<(), Status> {
+    let res = (|| -> Result<HandleValue, Status> {
         // `_preempt_disable` MUST remain declared before `guard` so `table.write_lock()` is
         // released before clearing the timeslice extension.
         let _preempt_disable = AutoExpiringPreemptDisabler::with_default_timeslice_extension();
@@ -87,9 +86,9 @@ fn handle_dup_replace_process(
             removed = Some(source.remove());
         }
 
-        *out = table.map_handle_to_value(handle.as_ref());
+        let out = table.map_handle_to_value(handle.as_ref());
         table.add_handle_locked_guard(handle, &mut token_guard);
-        Ok(())
+        Ok(out)
     })();
     drop(removed);
     res
@@ -100,12 +99,11 @@ fn handle_dup_replace(
     is_replace: bool,
     handle_value: HandleValue,
     rights: zx_rights_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("handle {:x}\n", handle_value.raw_value());
 
     let up = ProcessDispatcher::get_current();
-    handle_dup_replace_process(&up, is_replace, handle_value, rights, out)
+    handle_dup_replace_process(&up, is_replace, handle_value, rights)
 }
 
 // zx_status_t zx_handle_duplicate
@@ -113,9 +111,8 @@ fn handle_dup_replace(
 pub fn sys_handle_duplicate(
     handle_value: HandleValue,
     rights: zx_rights_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
-    handle_dup_replace(false, handle_value, rights, out)
+) -> Result<HandleValue, Status> {
+    handle_dup_replace(false, handle_value, rights)
 }
 
 // zx_status_t zx_handle_replace
@@ -123,9 +120,8 @@ pub fn sys_handle_duplicate(
 pub fn sys_handle_replace(
     handle_value: HandleValue,
     rights: zx_rights_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
-    handle_dup_replace(true, handle_value, rights, out)
+) -> Result<HandleValue, Status> {
+    handle_dup_replace(true, handle_value, rights)
 }
 
 /// Tests for handle operations syscalls.
@@ -136,7 +132,7 @@ mod tests {
     use crate::object::{
         EventPairDispatcher, Handle, HandleValue, ProcessDispatcher, get_root_job_dispatcher,
     };
-    use unittest::{expect_eq, expect_err, expect_ok};
+    use unittest::{expect_eq, expect_err, expect_ok, unwrap_ok};
     use zx_status::Status;
     use zx_types::{ZX_HANDLE_INVALID, ZX_RIGHT_DUPLICATE, ZX_RIGHT_SAME_RIGHTS, ZX_RIGHT_SIGNAL};
 
@@ -161,14 +157,12 @@ mod tests {
         expect_eq!(process.handle_table().handle_count(), 1);
 
         // Test unknown handle value fails with BAD_HANDLE
-        let mut bad_val = HandleValue::default();
         expect_err!(
             handle_dup_replace_process(
                 process,
                 false,
                 HandleValue::new(0x1234_5678),
                 ZX_RIGHT_SAME_RIGHTS,
-                &mut bad_val,
             ),
             Status::BAD_HANDLE
         );
@@ -178,64 +172,45 @@ mod tests {
                 true,
                 HandleValue::new(0x1234_5678),
                 ZX_RIGHT_SAME_RIGHTS,
-                &mut bad_val,
             ),
             Status::BAD_HANDLE
         );
 
         // Test duplicate: same rights
-        let mut dup_val = HandleValue::default();
-        expect_ok!(handle_dup_replace_process(
+        let dup_val = unwrap_ok!(handle_dup_replace_process(
             process,
             false,
             HandleValue::new(val0),
             ZX_RIGHT_SAME_RIGHTS,
-            &mut dup_val,
         ));
         expect_eq!(process.handle_table().handle_count(), 2);
 
         // Test duplicate: reduced rights
-        let mut dup_val2 = HandleValue::default();
         let reduced_rights = rights & !ZX_RIGHT_SIGNAL;
-        expect_ok!(handle_dup_replace_process(
+        let dup_val2 = unwrap_ok!(handle_dup_replace_process(
             process,
             false,
             HandleValue::new(val0),
             reduced_rights,
-            &mut dup_val2,
         ));
         expect_eq!(process.handle_table().handle_count(), 3);
 
         // Test duplicate: expanded rights fails with INVALID_ARGS
-        let mut fail_val = HandleValue::default();
         expect_err!(
-            handle_dup_replace_process(process, false, dup_val2, rights, &mut fail_val,),
+            handle_dup_replace_process(process, false, dup_val2, rights),
             Status::INVALID_ARGS
         );
         expect_eq!(process.handle_table().handle_count(), 3);
 
         // Test replace: source is removed and replaced
-        let mut replace_val = HandleValue::default();
-        expect_ok!(handle_dup_replace_process(
-            process,
-            true,
-            dup_val2,
-            ZX_RIGHT_SAME_RIGHTS,
-            &mut replace_val,
-        ));
+        let replace_val =
+            unwrap_ok!(handle_dup_replace_process(process, true, dup_val2, ZX_RIGHT_SAME_RIGHTS,));
         // Count should remain 3 because 1 was removed and 1 was added
         expect_eq!(process.handle_table().handle_count(), 3);
 
         // Test replace with invalid rights: source is invalidated and closed
-        let mut fail_replace_val = HandleValue::default();
         expect_err!(
-            handle_dup_replace_process(
-                process,
-                true,
-                replace_val,
-                rights | 0x8000_0000,
-                &mut fail_replace_val,
-            ),
+            handle_dup_replace_process(process, true, replace_val, rights | 0x8000_0000),
             Status::INVALID_ARGS
         );
         // Source was invalidated, so count is now 2
@@ -261,7 +236,6 @@ mod tests {
         process.handle_table().add_handle(ho_no_dup);
         expect_eq!(process.handle_table().handle_count(), 1);
 
-        let mut no_dup_out = HandleValue::default();
         // Duplicate without ZX_RIGHT_DUPLICATE must return ACCESS_DENIED.
         expect_err!(
             handle_dup_replace_process(
@@ -269,31 +243,23 @@ mod tests {
                 false,
                 HandleValue::new(val_no_dup),
                 ZX_RIGHT_SAME_RIGHTS,
-                &mut no_dup_out,
             ),
             Status::ACCESS_DENIED
         );
         expect_eq!(process.handle_table().handle_count(), 1);
 
         // Replace without ZX_RIGHT_DUPLICATE must succeed on the same handle.
-        expect_ok!(handle_dup_replace_process(
+        let no_dup_out = unwrap_ok!(handle_dup_replace_process(
             process,
             true,
             HandleValue::new(val_no_dup),
             ZX_RIGHT_SAME_RIGHTS,
-            &mut no_dup_out,
         ));
         expect_eq!(process.handle_table().handle_count(), 1);
 
         // Replacing the sole handle with invalid rights closes it and signals peer-closed.
         expect_err!(
-            handle_dup_replace_process(
-                process,
-                true,
-                no_dup_out,
-                rights_no_dup | 0x8000_0000,
-                &mut fail_replace_val,
-            ),
+            handle_dup_replace_process(process, true, no_dup_out, rights_no_dup | 0x8000_0000),
             Status::INVALID_ARGS
         );
         expect_eq!(process.handle_table().handle_count(), 0);

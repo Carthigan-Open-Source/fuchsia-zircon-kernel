@@ -62,8 +62,7 @@ pub fn sys_object_get_child(
     handle: HandleValue,
     koid: u64,
     mut rights: zx_rights_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     let up = ProcessDispatcher::get_current();
 
     let (dispatcher, parent_rights) =
@@ -88,18 +87,18 @@ pub fn sys_object_get_child(
     let process = dispatcher.downcast::<ProcessDispatcher>();
     if let Some(process) = process {
         let thread = process.lookup_thread_by_id(koid).ok_or(Status::NOT_FOUND)?;
-        return up.make_and_add_handle_from_ref(thread, rights).map(|h| *out = h);
+        return up.make_and_add_handle_from_ref(thread, rights);
     }
 
     let job = dispatcher.downcast::<JobDispatcher>();
     if let Some(job) = job {
         let child = job.lookup_job_by_id(koid);
         if let Some(child) = child {
-            return up.make_and_add_handle_from_ref(child, rights).map(|h| *out = h);
+            return up.make_and_add_handle_from_ref(child, rights);
         }
         let proc = job.lookup_process_by_id(koid);
         if let Some(proc) = proc {
-            return up.make_and_add_handle_from_ref(proc, rights).map(|h| *out = h);
+            return up.make_and_add_handle_from_ref(proc, rights);
         }
         return Err(Status::NOT_FOUND);
     }

@@ -14,7 +14,7 @@ use zx_status::Status;
 use zx_types::*;
 
 #[allow(non_camel_case_types)]
-pub type channel_create = fn(u32, &mut HandleValue, &mut HandleValue) -> Result<(), Status>;
+pub type channel_create = fn(u32) -> Result<(HandleValue, HandleValue), Status>;
 
 #[allow(non_camel_case_types)]
 pub type channel_read = fn(
@@ -64,3 +64,57 @@ pub type syscall_test2 = fn() -> ();
 
 #[allow(non_camel_case_types)]
 pub type system_get_page_size = fn() -> u32;
+
+/// For each syscall, the argument register indices of the parameters that its `sys_<syscall>`
+/// implementation takes (`IN`), and of the user pointers to which the output handles it returns
+/// are copied (`OUT_HANDLES`).
+pub mod args {
+    pub mod channel_create {
+        pub const IN: [usize; 1] = [0];
+        pub const OUT_HANDLES: [usize; 2] = [1, 2];
+    }
+    pub mod channel_read {
+        pub const IN: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod channel_write {
+        pub const IN: [usize; 6] = [0, 1, 2, 3, 4, 5];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod clock_get_monotonic_via_kernel {
+        pub const IN: [usize; 0] = [];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod handle_close_many {
+        pub const IN: [usize; 2] = [0, 1];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod ktrace_control {
+        pub const IN: [usize; 4] = [0, 1, 2, 3];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod nanosleep {
+        pub const IN: [usize; 1] = [0];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod process_exit {
+        pub const IN: [usize; 1] = [0];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod syscall_next {
+        pub const IN: [usize; 0] = [];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod syscall_test0 {
+        pub const IN: [usize; 0] = [];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod syscall_test1 {
+        pub const IN: [usize; 0] = [];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+    pub mod syscall_test2 {
+        pub const IN: [usize; 0] = [];
+        pub const OUT_HANDLES: [usize; 0] = [];
+    }
+}

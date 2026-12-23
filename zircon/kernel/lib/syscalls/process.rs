@@ -30,9 +30,7 @@ pub fn sys_process_create(
     name_ptr: UserInPtr<u8>,
     name_len: usize,
     options: u32,
-    proc_handle: &mut HandleValue,
-    vmar_handle: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<(HandleValue, HandleValue), Status> {
     ltracef!("job handle {:#x}, options {:#x}\n", job_handle.raw_value(), options);
 
     // currently, the only valid option values are 0 or ZX_PROCESS_SHARED
@@ -74,9 +72,7 @@ pub fn sys_process_create(
         Ok((p, v))
     })?;
 
-    *proc_handle = p_handle;
-    *vmar_handle = v_handle;
-    Ok(())
+    Ok((p_handle, v_handle))
 }
 
 #[syscall]
@@ -85,9 +81,7 @@ pub fn sys_process_create_shared(
     options: u32,
     name_ptr: UserInPtr<u8>,
     name_len: usize,
-    proc_handle: &mut HandleValue,
-    restricted_vmar_handle: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<(HandleValue, HandleValue), Status> {
     ltracef!("shared_proc {:#x}, options {:#x}\n", shared_proc_handle.raw_value(), options);
 
     // currently, the only valid option value is 0
@@ -131,9 +125,7 @@ pub fn sys_process_create_shared(
         Ok((p, v))
     })?;
 
-    *proc_handle = p_handle;
-    *restricted_vmar_handle = v_handle;
-    Ok(())
+    Ok((p_handle, v_handle))
 }
 
 // Note: This is used to start the main thread (as opposed to using

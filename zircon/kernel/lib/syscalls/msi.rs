@@ -16,15 +16,14 @@ use zx_types::{ZX_RIGHT_MAP, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_MSI_BASE};
 const LOCAL_TRACE: u32 = 0;
 
 #[syscall]
-pub fn sys_msi_allocate(msi: HandleValue, count: u32, out: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_msi_allocate(msi: HandleValue, count: u32) -> Result<HandleValue, Status> {
     ltracef!("msi handle {:#x}, count {}\n", msi.raw_value(), count);
 
     validate_resource_kind_base(msi, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_MSI_BASE)?;
 
     let alloc = MsiAllocation::create(count)?;
     let (kernel_handle, rights) = MsiDispatcher::create(alloc)?;
-    *out = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }
 
 #[syscall]
@@ -34,8 +33,7 @@ pub fn sys_msi_create(
     msi_id: u32,
     vmo: HandleValue,
     vmo_offset: usize,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!(
         "msi_alloc handle {:#x}, options {:#x}, msi_id {}, vmo handle {:#x}, vmo_offset {:#x}\n",
         msi_alloc.raw_value(),
@@ -62,6 +60,5 @@ pub fn sys_msi_create(
         None,
     )?;
 
-    *out = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }

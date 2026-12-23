@@ -159,8 +159,7 @@ pub fn sys_bti_create(
     iommu: HandleValue,
     options: u32,
     bti_id: u64,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("options {options:#x}, bti_id {bti_id}\n");
 
     if options != 0 {
@@ -177,8 +176,7 @@ pub fn sys_bti_create(
 
     let (handle, rights) =
         BusTransactionInitiatorDispatcher::create(iommu_dispatcher.iommu(), bti_id)?;
-    *out = handle.make_and_add_handle(rights)?;
-    Ok(())
+    handle.make_and_add_handle(rights)
 }
 
 #[syscall]
@@ -206,8 +204,7 @@ pub fn sys_bti_pin(
     size: u64,
     addrs: UserOutPtr<zx_paddr_t>,
     addrs_count: usize,
-    pmt: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!(
         "handle {:#x}, options {options:#x}, vmo {:#x}, offset {offset:#x}, size {size:#x}, addrs_count {addrs_count}\n",
         handle.raw_value(),
@@ -353,8 +350,7 @@ pub fn sys_bti_pin(
         .clear_kernel_cleanup_needed();
     let handle = up.handle_table().map_handle_to_value(&handle_owner);
     up.handle_table().add_handle(handle_owner);
-    *pmt = handle;
-    Ok(())
+    Ok(handle)
 }
 
 /// Kernel unit tests for BTI syscall helpers.

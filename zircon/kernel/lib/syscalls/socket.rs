@@ -16,19 +16,13 @@ use zx_types::{
 const LOCAL_TRACE: u32 = 0;
 
 #[syscall]
-pub fn sys_socket_create(
-    options: u32,
-    out0: &mut HandleValue,
-    out1: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_socket_create(options: u32) -> Result<(HandleValue, HandleValue), Status> {
     ProcessDispatcher::with_current(|up| up.enforce_basic_policy(ZX_POL_NEW_SOCKET))?;
 
     let (handle0, handle1, rights) = SocketDispatcher::create(options)?;
     let user_handle0 = handle0.make_and_add_handle(rights)?;
     let user_handle1 = handle1.make_and_add_handle(rights)?;
-    *out0 = user_handle0;
-    *out1 = user_handle1;
-    Ok(())
+    Ok((user_handle0, user_handle1))
 }
 
 #[syscall]

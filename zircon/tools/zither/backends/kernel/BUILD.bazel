@@ -37,7 +37,10 @@ go_library(
 
 fidlgentest_go_test(
     name = "kernel_test",
-    srcs = ["declarations_test.go"],
+    srcs = [
+        "declarations_test.go",
+        "syscall_cdecl_test.go",
+    ],
     embed = [":kernel"],
     target_compatible_with = HOST_OS_CONSTRAINTS,
     deps = [
