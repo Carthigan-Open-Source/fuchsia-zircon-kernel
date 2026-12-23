@@ -2,15 +2,75 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-import("//build/assembly/bootfs_files_for_assembly.gni")
+import("//build/bazel/bazel_shared_library.gni")
 
 group("tests") {
   testonly = true
   deps = [ "tests" ]
 }
 
-bootfs_files_for_assembly("bootfs") {
-  deps = [ ":inspector" ]
+if (is_fuchsia) {
+  # LINT.IfChange(inspector)
+  config("inspector.config") {
+    visibility = [ ":inspector" ]
+    include_dirs = [ "include" ]
+  }
+
+  # Defined in BUILD.bazel too (with `@bazel2gn:skip`). Kept above the sentinel
+  # because `bazel2gn` converts `fx_cc_shared_library()` to `shared_library()`
+  # rather than `bazel_shared_library()`. In the toolchain that matches Bazel's
+  # build configuration, use the Bazel-built library. See
+  # //build/bazel/bazel_shared_library.gni.
+  bazel_shared_library("inspector") {
+    bazel_target = ":inspector.gn_outputs"
+    sources = [
+      "backtrace.cc",
+      "backtrace.h",
+      "debug-info.cc",
+      "memory.cc",
+      "registers.cc",
+    ]
+    public = [ "include/inspector/inspector.h" ]
+    public_configs = [ ":inspector.config" ]
+    configs += [
+      "//build/config:all_source",
+      "//build/config/fuchsia:static_cpp_standard_library",
+    ]
+
+    # Compile this with frame pointers so that if we crash the simplistic
+    # unwinder will work.
+    if (configs + [ "//build/config:default_frame_pointers" ] -
+        [ "//build/config:default_frame_pointers" ] != configs) {
+      configs -= [ "//build/config:default_frame_pointers" ]
+      configs += [ "//build/config:frame_pointers" ]
+    }
+    deps = [
+      ":gwp-asan",
+      "//src/lib/debug:backtrace-request-utils",
+      "//src/lib/elf-search",
+      "//src/lib/unwinder",
+      "//zircon/system/ulib/fbl",
+      "//zircon/system/ulib/pretty",
+    ]
+
+    # Runtime dependencies of the Bazel-built shared library (matching its
+    # DT_NEEDED entries, since bazel_shared_library_import() ignores `deps`).
+    if (use_bazel_shared_libraries_in_current_toolchain) {
+      data_deps = [ "//zircon/system/ulib/trace-engine" ]
+    }
+    visibility = [
+      ":*",
+      "//src/bringup/*",
+      "//src/developer/*",
+      "//src/starnix/*",
+      "//src/storage/*",
+      "//src/sys/*",
+      "//src/virtualization/*",
+      "//zircon/system/*",
+    ]
+  }
+
+  # LINT.ThenChange(BUILD.bazel:inspector)
 }
 
 ## BAZEL2GN SENTINEL - DO NOT EDIT BELOW THIS LINE ##
@@ -38,44 +98,6 @@ bootfs_files_for_assembly("bootfs") {
 
 import("//build/tools/bazel2gn/bazel_migration.gni")
 
-if (is_fuchsia) {
-  zx_library("inspector") {
-    sources = [
-      "backtrace.cc",
-      "backtrace.h",
-      "debug-info.cc",
-      "memory.cc",
-      "registers.cc",
-    ]
-    public = [ "include/inspector/inspector.h" ]
-    configs += [ "//build/config/fuchsia:static_cpp_standard_library" ]
-    deps = [
-      ":gwp-asan",
-      "//src/lib/debug:backtrace-request-utils",
-      "//src/lib/elf-search",
-      "//src/lib/unwinder",
-      "//zircon/system/ulib/fbl",
-      "//zircon/system/ulib/pretty",
-    ]
-    includes = [ "include" ]
-    visibility = [
-      ":*",
-      "//src/bringup/*",
-      "//src/developer/*",
-      "//src/starnix/*",
-      "//src/storage/*",
-      "//src/sys/*",
-      "//src/virtualization/*",
-      "//zircon/system/*",
-    ]
-    sdk = "shared"
-    if (configs + [ "//build/config:default_frame_pointers" ] -
-        [ "//build/config:default_frame_pointers" ] != configs) {
-      configs -= [ "//build/config:default_frame_pointers" ]
-      configs += [ "//build/config:frame_pointers" ]
-    }
-  }
-}
 if (is_fuchsia) {
   source_set("gwp-asan") {
     sources = [ "gwp-asan.cc" ]
