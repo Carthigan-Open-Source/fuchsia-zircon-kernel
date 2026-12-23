@@ -26,6 +26,22 @@ void cpp_new_pool(Pool* pool);
 
 void cpp_destroy_pool(Pool* pool);
 
+void cpp_list_cursor_front(Pool::List* list, Pool::List::iterator* out);
+
+Pool::Node* cpp_list_cursor_get(const Pool::List::iterator* cursor);
+
+void cpp_list_cursor_move_next(Pool::List::iterator* cursor);
+
+void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator* cursor,
+                                   Pool::Node* node);
+
+void cpp_list_cursor_insert_after(Pool::List* list, const Pool::List::iterator* cursor,
+                                  Pool::Node* node);
+
+Pool::Node* cpp_list_pop_back(Pool::List* list);
+
+void cpp_list_push_back(Pool::List* list, Pool::Node* node);
+
 void cpp_new_range_iteration_context(Range* ranges, size_t size,
                                      internal::RangeIterationContext* out);
 

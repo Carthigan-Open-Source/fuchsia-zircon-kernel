@@ -59,11 +59,11 @@ class Pool {
   // Forward-declared; defined below.
   struct NodeTraits;
 
+ public:
   // The internal doubly-linked list type whose iterators - which are public
   // API - deference as const Range&.
   using List = fbl::DoublyLinkedList<Range*, fbl::DefaultObjectTag, fbl::SizeOrder::N, NodeTraits>;
 
- public:
   // Pool decouples the memory tracked by it from the dynamic memory it
   // actually uses (i.e., bookkkeeping) by way of a function of this type. A
   // BookkeepingAddressToPointer takes a would-be bookkeeping range
@@ -283,10 +283,6 @@ class Pool {
     PrintRanges(*this, prefix, f);
   }
 
- private:
-  using mutable_iterator = typename List::iterator;
-  using TypeUpdateFunc = fit::inline_function<void(Type&)>;
-
   // Custom node struct defined so that List's iterators dereference instead as
   // const Range&.
   struct Node : public Range {
@@ -294,6 +290,10 @@ class Pool {
 
     State node_;
   };
+
+ private:
+  using mutable_iterator = typename List::iterator;
+  using TypeUpdateFunc = fit::inline_function<void(Type&)>;
 
   struct NodeTraits {
     using NodeState = typename Node::State;
