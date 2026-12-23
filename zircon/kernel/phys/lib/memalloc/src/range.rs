@@ -17,7 +17,7 @@ use core::cmp::Ordering;
 use core::fmt::{self, Display, Formatter, Write};
 use core::iter::Peekable;
 use core::mem::offset_of;
-use core::slice;
+use core::{ptr, slice};
 
 use zr::static_assert;
 
@@ -263,18 +263,18 @@ impl Range {
     /// Sanitize a mutable slice of [`zbi::MemRange`] in-place and view it as `&mut [Range]`.
     pub fn slice_from_zbi_mem_ranges(ranges: &mut [zbi::MemRange]) -> &mut [Self] {
         for range in ranges.iter_mut() {
-            range.length = range.paddr.saturating_add(range.length) - range.paddr;
-            range.reserved = 0;
+            let ty = match range.r#type {
+                zbi::MemType::RAM => Type::FreeRam,
+                zbi::MemType::PERIPHERAL => Type::Peripheral,
+                _ => Type::Reserved,
+            };
+            let converted = Range::new(range.paddr, range.length, ty);
+            // SAFETY: `Range` and `zbi::MemRange` have identical size and alignment with no
+            // padding, and `zbi::MemRange` is valid for any initialized bit pattern.
+            unsafe { ptr::from_mut(range).cast::<Range>().write(converted) };
         }
-        // Safety:
-        //
-        // `Range` and `zbi::MemRange` have identical size, alignment, and field offsets
-        //  (verified by `static_assert!` above).
-        //
-        // Every `zbi::MemType` value with `reserved == 0` in the upper 32 bits is a
-        // valid [`Type`].
-        //
-        // `paddr + length` does not overflow.
+        // SAFETY: Every element in `ranges` was overwritten with a valid `Range`, and `Range` has
+        // the same size and alignment as `zbi::MemRange`.
         unsafe { slice::from_raw_parts_mut(ranges.as_mut_ptr().cast::<Range>(), ranges.len()) }
     }
 
@@ -775,8 +775,8 @@ mod tests {
         assert_eq!(d.cmp(&c), Ordering::Greater);
     }
 
-    // [`Range::slice_from_zbi_mem_ranges`] zeroes `reserved`, saturates overflowing lengths, and
-    // casts in-place.
+    // [`Range::slice_from_zbi_mem_ranges`] zeroes `reserved`, saturates overflowing lengths,
+    // normalizes unknown types to `Type::Reserved`, and casts in-place.
     #[test]
     fn range_test_from_zbi_ranges() {
         fn check_ranges(ranges: &[Range]) {
@@ -786,6 +786,8 @@ mod tests {
                     Range::new(0, 0x1000, Type::FreeRam),
                     Range::new(0x1000, 0x1000, Type::Peripheral),
                     Range::new(u64::MAX - 1, 1, Type::Reserved),
+                    Range::new(0x2000, 0x1000, Type::Reserved),
+                    Range::new(0x3000, 0x1000, Type::Reserved),
                 ]
             );
         }
@@ -808,6 +810,18 @@ mod tests {
                 length: 0x1000,
                 r#type: zbi::MemType::RESERVED,
                 reserved: u32::MAX,
+            },
+            zbi::MemRange {
+                paddr: 0x2000,
+                length: 0x1000,
+                r#type: zbi::MemType::from_raw(0),
+                reserved: 0,
+            },
+            zbi::MemRange {
+                paddr: 0x3000,
+                length: 0x1000,
+                r#type: zbi::MemType::from_raw(4),
+                reserved: 0,
             },
         ];
 
