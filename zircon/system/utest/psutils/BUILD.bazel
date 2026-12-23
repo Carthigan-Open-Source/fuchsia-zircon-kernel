@@ -22,7 +22,6 @@ load(
 
 package(default_applicable_licenses = ["//:license"])
 
-# @bazel2gn:skip
 fx_cc_test_binary(
     name = "ps",
     srcs = ["ps_test.c"],
@@ -38,7 +37,6 @@ fx_cc_test_binary(
 fx_cc_test_binary(
     name = "handles",
     srcs = ["handles_test.cc"],
-    gn_output_name = "handles-test",
     deps = [
         "//sdk/lib/fdio",
         "//src/sys/bin/psutils:handles_internal",
@@ -51,7 +49,6 @@ fx_cc_test_binary(
 fx_cc_test_binary(
     name = "memgraph",
     srcs = ["memgraph_test.cc"],
-    gn_output_name = "memgraph-test",
     deps = [
         "//sdk/lib/fdio",
         "//src/sys/bin/psutils:memgraph_internal",
