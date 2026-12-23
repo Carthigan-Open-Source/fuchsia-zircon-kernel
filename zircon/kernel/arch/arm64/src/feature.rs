@@ -53,6 +53,7 @@ pub(super) enum arm64_microarch {
     UNKNOWN,
 
     ARM_CORTEX_A32,
+    ARM_CORTEX_A34,
     ARM_CORTEX_A35,
     ARM_CORTEX_A53,
     ARM_CORTEX_A55,
@@ -68,11 +69,14 @@ pub(super) enum arm64_microarch {
     ARM_CORTEX_A78,
     ARM_CORTEX_A78AE,
     ARM_CORTEX_A78C,
+    ARM_CORTEX_A320,
     ARM_CORTEX_A510,
     ARM_CORTEX_A520,
+    ARM_CORTEX_A520AE,
     ARM_CORTEX_A710,
     ARM_CORTEX_A715,
     ARM_CORTEX_A720,
+    ARM_CORTEX_A720AE,
     ARM_CORTEX_A725,
     ARM_CORTEX_X1,
     ARM_CORTEX_X1C,
@@ -80,10 +84,19 @@ pub(super) enum arm64_microarch {
     ARM_CORTEX_X3,
     ARM_CORTEX_X4,
     ARM_CORTEX_X925,
+    ARM_C1_NANO,
+    ARM_C1_PRO,
+    ARM_C1_PREMIUM,
+    ARM_C1_ULTRA,
+    ARM_C2_ULTRA,
     ARM_NEOVERSE_E1,
     ARM_NEOVERSE_N1,
     ARM_NEOVERSE_N2,
+    ARM_NEOVERSE_N3,
     ARM_NEOVERSE_V1,
+    ARM_NEOVERSE_V2,
+    ARM_NEOVERSE_V3,
+    ARM_NEOVERSE_V3AE,
 
     CAVIUM_CN88XX,
     CAVIUM_CN99XX,
@@ -438,6 +451,7 @@ pub(super) fn midr_to_microarch(midr: u64) -> arm64_microarch {
         // ARM cores
         match partnum {
             0xd01 => arm64_microarch::ARM_CORTEX_A32,
+            0xd02 => arm64_microarch::ARM_CORTEX_A34,
             0xd03 => arm64_microarch::ARM_CORTEX_A53,
             0xd04 => arm64_microarch::ARM_CORTEX_A35,
             0xd05 => arm64_microarch::ARM_CORTEX_A55,
@@ -464,11 +478,23 @@ pub(super) fn midr_to_microarch(midr: u64) -> arm64_microarch {
             0xd4c => arm64_microarch::ARM_CORTEX_X1C,
             0xd4d => arm64_microarch::ARM_CORTEX_A715,
             0xd4e => arm64_microarch::ARM_CORTEX_X3,
+            0xd4f => arm64_microarch::ARM_NEOVERSE_V2,
             0xd80 => arm64_microarch::ARM_CORTEX_A520,
             0xd81 => arm64_microarch::ARM_CORTEX_A720,
             0xd82 => arm64_microarch::ARM_CORTEX_X4,
+            0xd83 => arm64_microarch::ARM_NEOVERSE_V3AE,
+            0xd84 => arm64_microarch::ARM_NEOVERSE_V3,
             0xd85 => arm64_microarch::ARM_CORTEX_X925,
             0xd87 => arm64_microarch::ARM_CORTEX_A725,
+            0xd88 => arm64_microarch::ARM_CORTEX_A520AE,
+            0xd89 => arm64_microarch::ARM_CORTEX_A720AE,
+            0xd8a => arm64_microarch::ARM_C1_NANO,
+            0xd8b => arm64_microarch::ARM_C1_PRO,
+            0xd8c => arm64_microarch::ARM_C1_ULTRA,
+            0xd8e => arm64_microarch::ARM_NEOVERSE_N3,
+            0xd8f => arm64_microarch::ARM_CORTEX_A320,
+            0xd90 => arm64_microarch::ARM_C1_PREMIUM,
+            0xd96 => arm64_microarch::ARM_C2_ULTRA,
             _ => arm64_microarch::UNKNOWN,
         }
     } else if implementer == b'C' {
@@ -535,6 +561,7 @@ fn midr_to_core_string(midr: u64, out: &mut dyn Write) -> fmt::Result {
 
     let partnum_str = match microarch {
         arm64_microarch::ARM_CORTEX_A32 => "ARM Cortex-A32",
+        arm64_microarch::ARM_CORTEX_A34 => "ARM Cortex-A34",
         arm64_microarch::ARM_CORTEX_A35 => "ARM Cortex-A35",
         arm64_microarch::ARM_CORTEX_A53 => "ARM Cortex-A53",
         arm64_microarch::ARM_CORTEX_A55 => "ARM Cortex-A55",
@@ -550,11 +577,14 @@ fn midr_to_core_string(midr: u64, out: &mut dyn Write) -> fmt::Result {
         arm64_microarch::ARM_CORTEX_A78 => "ARM Cortex-A78",
         arm64_microarch::ARM_CORTEX_A78AE => "ARM Cortex-A78AE",
         arm64_microarch::ARM_CORTEX_A78C => "ARM Cortex-A78C",
+        arm64_microarch::ARM_CORTEX_A320 => "ARM Cortex-A320",
         arm64_microarch::ARM_CORTEX_A510 => "ARM Cortex-A510",
         arm64_microarch::ARM_CORTEX_A520 => "ARM Cortex-A520",
+        arm64_microarch::ARM_CORTEX_A520AE => "ARM Cortex-A520AE",
         arm64_microarch::ARM_CORTEX_A710 => "ARM Cortex-A710",
         arm64_microarch::ARM_CORTEX_A715 => "ARM Cortex-A715",
         arm64_microarch::ARM_CORTEX_A720 => "ARM Cortex-A720",
+        arm64_microarch::ARM_CORTEX_A720AE => "ARM Cortex-A720AE",
         arm64_microarch::ARM_CORTEX_A725 => "ARM Cortex-A725",
         arm64_microarch::ARM_CORTEX_X1 => "ARM Cortex-X1",
         arm64_microarch::ARM_CORTEX_X1C => "ARM Cortex-X1C",
@@ -562,10 +592,19 @@ fn midr_to_core_string(midr: u64, out: &mut dyn Write) -> fmt::Result {
         arm64_microarch::ARM_CORTEX_X3 => "ARM Cortex-X3",
         arm64_microarch::ARM_CORTEX_X4 => "ARM Cortex-X4",
         arm64_microarch::ARM_CORTEX_X925 => "ARM Cortex-X925",
+        arm64_microarch::ARM_C1_NANO => "ARM C1-Nano",
+        arm64_microarch::ARM_C1_PRO => "ARM C1-Pro",
+        arm64_microarch::ARM_C1_PREMIUM => "ARM C1-Premium",
+        arm64_microarch::ARM_C1_ULTRA => "ARM C1-Ultra",
+        arm64_microarch::ARM_C2_ULTRA => "ARM C2-Ultra",
         arm64_microarch::ARM_NEOVERSE_E1 => "ARM Neoverse E1",
         arm64_microarch::ARM_NEOVERSE_N1 => "ARM Neoverse N1",
         arm64_microarch::ARM_NEOVERSE_N2 => "ARM Neoverse N2",
+        arm64_microarch::ARM_NEOVERSE_N3 => "ARM Neoverse N3",
         arm64_microarch::ARM_NEOVERSE_V1 => "ARM Neoverse V1",
+        arm64_microarch::ARM_NEOVERSE_V2 => "ARM Neoverse V2",
+        arm64_microarch::ARM_NEOVERSE_V3 => "ARM Neoverse V3",
+        arm64_microarch::ARM_NEOVERSE_V3AE => "ARM Neoverse V3AE",
         arm64_microarch::CAVIUM_CN88XX => "Cavium CN88XX",
         arm64_microarch::CAVIUM_CN99XX => "Cavium CN99XX",
         arm64_microarch::APPLE_UNKNOWN => "Unknown Apple Silicon",
@@ -1095,4 +1134,73 @@ pub(super) unsafe fn arm64_feature_debug(full: bool) {
 pub fn arm64_print_midr_cpu_name(stream: &mut FILE) {
     let midr = MIDR_EL1.read().bits();
     let _ = midr_to_core_string(midr, stream);
+}
+
+#[cfg(ktest)]
+/// Unit tests for arm64 MIDR decoding and formatting.
+#[unittest::suite(name = "arm64_feature")]
+mod tests {
+    use core::fmt::Write;
+
+    use fbl::StringBuffer;
+    use libarch::arm64::MainIdRegister;
+    use unittest::{assert_eq, assert_true};
+
+    use super::{arm64_microarch, midr_to_core_string, midr_to_microarch};
+
+    fn make_midr(implementer: u8, variant: u8, part_num: u16, revision: u8) -> u64 {
+        let mut midr = MainIdRegister::new();
+        midr.set_implementer(implementer)
+            .set_variant(variant)
+            .set_architecture(0xf)
+            .set_part_num(part_num)
+            .set_revision(revision);
+        midr.bits()
+    }
+
+    /// Tests `midr_to_microarch` and `midr_to_core_string` for Arm A-profile cores.
+    #[test]
+    fn test_arm_midr_decoding() {
+        const CASES: &[(u16, arm64_microarch, &str)] = &[
+            (0xd02, arm64_microarch::ARM_CORTEX_A34, "ARM Cortex-A34"),
+            (0xd4f, arm64_microarch::ARM_NEOVERSE_V2, "ARM Neoverse V2"),
+            (0xd83, arm64_microarch::ARM_NEOVERSE_V3AE, "ARM Neoverse V3AE"),
+            (0xd84, arm64_microarch::ARM_NEOVERSE_V3, "ARM Neoverse V3"),
+            (0xd88, arm64_microarch::ARM_CORTEX_A520AE, "ARM Cortex-A520AE"),
+            (0xd89, arm64_microarch::ARM_CORTEX_A720AE, "ARM Cortex-A720AE"),
+            (0xd8a, arm64_microarch::ARM_C1_NANO, "ARM C1-Nano"),
+            (0xd8b, arm64_microarch::ARM_C1_PRO, "ARM C1-Pro"),
+            (0xd8c, arm64_microarch::ARM_C1_ULTRA, "ARM C1-Ultra"),
+            (0xd8e, arm64_microarch::ARM_NEOVERSE_N3, "ARM Neoverse N3"),
+            (0xd8f, arm64_microarch::ARM_CORTEX_A320, "ARM Cortex-A320"),
+            (0xd90, arm64_microarch::ARM_C1_PREMIUM, "ARM C1-Premium"),
+            (0xd96, arm64_microarch::ARM_C2_ULTRA, "ARM C2-Ultra"),
+        ];
+
+        for &(part_num, expected_uarch, expected_name) in CASES {
+            let midr = make_midr(b'A', 1, part_num, 2);
+            assert_eq!(expected_uarch, midr_to_microarch(midr), expected_name);
+
+            let mut actual = StringBuffer::<128>::new();
+            assert_true!(midr_to_core_string(midr, &mut actual).is_ok(), expected_name);
+
+            let mut expected = StringBuffer::<128>::new();
+            assert_true!(write!(expected, "{} r1p2", expected_name).is_ok(), expected_name);
+            assert_true!(actual[..] == expected[..], expected_name);
+        }
+    }
+
+    /// Tests unknown Arm part numbers and non-Arm implementers.
+    #[test]
+    fn test_unknown_midr_decoding() {
+        let unknown_arm = make_midr(b'A', 2, 0xdff, 3);
+        assert_eq!(arm64_microarch::UNKNOWN, midr_to_microarch(unknown_arm));
+
+        let mut buf = StringBuffer::<128>::new();
+        assert_true!(midr_to_core_string(unknown_arm, &mut buf).is_ok());
+        assert_true!(&buf[..] == b"Unknown implementer A partnum 0xdff r2p3");
+
+        let wrong_implementer = make_midr(b'B', 0, 0xd96, 1);
+        assert_eq!(arm64_microarch::UNKNOWN, midr_to_microarch(wrong_implementer));
+    }
 }

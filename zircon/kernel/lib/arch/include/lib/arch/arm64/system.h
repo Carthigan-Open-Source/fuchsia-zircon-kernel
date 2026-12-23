@@ -91,6 +91,7 @@ struct ArmMidrEl1 : public SysRegBase<ArmMidrEl1, uint64_t> {
   // Implementer::kArm part_num() values.
   enum class ArmPartNum : uint16_t {
     kCortexA32 = 0xd01,
+    kCortexA34 = 0xd02,
     kCortexA53 = 0xd03,
     kCortexA35 = 0xd04,
     kCortexA55 = 0xd05,
@@ -117,11 +118,23 @@ struct ArmMidrEl1 : public SysRegBase<ArmMidrEl1, uint64_t> {
     kCortexX1C = 0xd4c,
     kCortexA715 = 0xd4d,
     kCortexX3 = 0xd4e,
+    kNeoverseV2 = 0xd4f,
     kCortexA520 = 0xd80,
     kCortexA720 = 0xd81,
     kCortexX4 = 0xd82,
+    kNeoverseV3Ae = 0xd83,
+    kNeoverseV3 = 0xd84,
     kCortexX925 = 0xd85,
     kCortexA725 = 0xd87,
+    kCortexA520Ae = 0xd88,
+    kCortexA720Ae = 0xd89,
+    kC1Nano = 0xd8a,
+    kC1Pro = 0xd8b,
+    kC1Ultra = 0xd8c,
+    kNeoverseN3 = 0xd8e,
+    kCortexA320 = 0xd8f,
+    kC1Premium = 0xd90,
+    kC2Ultra = 0xd96,
   };
 
   constexpr bool IsArmCore(ArmPartNum part) const {
