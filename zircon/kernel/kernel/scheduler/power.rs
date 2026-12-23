@@ -6,14 +6,16 @@
 
 use super::bandwidth_reservation::BandwidthReservationCache;
 use super::{
-    DEEP_IDLE_ACCOUNTING, LOCAL_KTRACE_LEVEL, QueueLockGuard, QueueLockIrqSaveGuard, SchedDuration,
-    SchedProcessingRate, SchedTime, SchedUtilization, Scheduler, SchedulerQueueLockClass,
-    cpu_stats_get, opp_down_hysteresis_ns, peek_active_mask, sample_mono_time, sched_s,
-    scheduler_get, shallow_idle_energy_nj, thread_name,
+    CPU_IDLE_POWER_CACHE, CpuIdlePowerCache, DEEP_IDLE_ACCOUNTING, LOCAL_KTRACE_LEVEL,
+    QueueLockGuard, QueueLockIrqSaveGuard, SchedDuration, SchedProcessingRate, SchedTime,
+    SchedUtilization, Scheduler, SchedulerQueueLockClass, cpu_stats_get, opp_down_hysteresis_ns,
+    peek_active_mask, platform_is_idle_state_supported, platform_on_idle_states_updated,
+    sample_mono_time, sched_s, scheduler_get, shallow_idle_energy_nj, thread_name,
 };
 use crate::kernel::idle_power_thread::State as IdlePowerThreadState;
 use crate::kernel::mp;
 use crate::kernel::percpu::PerCpu;
+use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
 use crate::kernel::scheduler_state::ThreadStateKind as ThreadState;
 use crate::kernel::thread::Thread;
 use crate::kernel::types::{
@@ -21,12 +23,10 @@ use crate::kernel::types::{
     remove_cpu_from_mask,
 };
 use crate::ktrace;
-#[cfg(ktest)]
-use crate::power_management::PowerDomain;
 use crate::power_management::{
-    ControlInterface, DownscaleHysteresis, PowerDomainSet, PowerLevelUpdateRequest, PowerState,
+    ControlInterface, DownscaleHysteresis, IdlePowerState, PowerDomain, PowerDomainSet,
+    PowerLevelControllerHandle, PowerLevelUpdateRequest, PowerState,
 };
-use fbl::RefPtr;
 use ffl::{FastFixed, Fixed};
 use zx_status::Status;
 
@@ -58,12 +58,12 @@ pub enum DownHoldPreemptTimerAction {
 
 /// Outcome of updating a single scheduler's active power level.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-struct UpdateActivePowerLevelOutcome {
+pub struct UpdateActivePowerLevelOutcome {
     /// True if the scheduler's active power level changed from its previous value.
-    level_changed: bool,
+    pub level_changed: bool,
     /// True if the CPU was running a non-idle thread when the level changed and needs a
     /// reschedule IPI to latch the new processing rate and adjust any deadline preemption timer.
-    needs_reschedule: bool,
+    pub needs_reschedule: bool,
 }
 
 /// Emits a `kernel:power` per-domain `CpuMask` counter event (`Rate`, `Freq` in kHz, `OPP`) keyed
@@ -108,67 +108,34 @@ fn trace_domain_power_level(
     );
 }
 
+/// Emits a legacy per-CPU `kernel:power` `Rate` counter event at the current boot ticks timestamp.
+#[inline]
+fn trace_cpu_processing_rate_now(cpu: CpuNum, rate: SchedProcessingRate) {
+    ktrace::cpu_counter!(
+        "kernel:power",
+        "Rate",
+        cpu as u64,
+        "CPU" => Scheduler::round_1000(rate)
+    );
+}
+
 /// Emits starting `kernel:power` `CpuMask` counters (`Rate`, `Freq` in kHz, `OPP`) for every
-/// registered power domain.
-///
-/// Must be called with interrupts enabled and no scheduler `queue_lock_` held.
-pub(super) fn report_starting_power_domains() {
-    if !ktrace::category_enabled!("kernel:power") {
+/// domain in `power_domain_set`, querying each domain's `(timestamp, active_level)` via
+/// `read_active_level`.
+pub(crate) fn report_starting_power_domains_in(
+    power_domain_set: &PowerDomainSet,
+    mut read_active_level: impl FnMut(&PowerDomain) -> Option<(ktrace::InstantBootTicks, u8)>,
+) {
+    if !ktrace::category_enabled!("kernel:power") || power_domain_set.is_empty() {
         return;
     }
 
-    // Clone the system's `PowerDomainSet` from the current CPU's scheduler (disabling interrupts
-    // only across `get_current` + `power_domain_set_snapshot`) so `RefPtr<PowerDomain>`s are
-    // iterated and dropped with interrupts enabled and no `queue_lock_` held.
-    let power_domain_set = {
-        let _irqd = crate::arch_rs::InterruptDisableGuard::new();
-        PerCpu::get_current().scheduler.power_domain_set_snapshot()
-    };
-    if power_domain_set.is_empty() {
-        return;
-    }
-
-    let processor_count = PerCpu::processor_count();
     power_domain_set.visit(|domain| {
         let cpus = domain.cpus();
         if cpus == 0 {
             return;
         }
-
-        let first_cpu = cpus.trailing_zeros();
-        if (first_cpu as usize) >= processor_count {
-            return;
-        }
-
-        // Timestamp before reading the active power level (with interrupts disabled so we cannot
-        // be preempted between sampling `ts` and acquiring `queue_lock_`). Because
-        // `update_power_level` updates all CPUs' `active_power_level` before sampling its
-        // transition timestamp, a concurrent transition sorts at or after `ts` and cannot be
-        // overwritten by a stale starting value.
-        //
-        // Check `RefPtr::ptr_eq` rather than `domain_id` equality so a concurrent
-        // `set_power_domain_set` reusing the same `domain_id` cannot pair the new domain's level
-        // index with this stale `domain.model()`.
-        let (ts, active_level) = {
-            let _irqd = crate::arch_rs::InterruptDisableGuard::new();
-            let ts = ktrace::KTrace::timestamp();
-            // SAFETY: `first_cpu < processor_count` was checked above.
-            let scheduler = unsafe { &PerCpu::get(first_cpu).scheduler };
-            ksync::lock!(let guard = scheduler.queue_lock().lock_with(ksync::source_tag!()));
-            // SAFETY: `guard.token()` was obtained from `scheduler.queue_lock()`, and no mutable
-            // access to `power_state` occurs while the shared reference is live.
-            let power_state = unsafe { scheduler.power_state(guard.token()) };
-            let active_level = if let Some(installed) = power_state.domain()
-                && RefPtr::ptr_eq(installed, domain)
-            {
-                power_state.active_power_level()
-            } else {
-                None
-            };
-            (ts, active_level)
-        };
-
-        if let Some(level_idx) = active_level
+        if let Some((ts, level_idx)) = read_active_level(domain)
             && let Some(level) = domain.model().active_levels().get(level_idx as usize)
         {
             trace_domain_power_level(
@@ -182,58 +149,78 @@ pub(super) fn report_starting_power_domains() {
     });
 }
 
-/// Updates the current power level with the value reported by the power level controller for the
-/// power domain identified by `domain_id`.
-pub fn update_power_level(
+/// Emits starting `kernel:power` `CpuMask` counters (`Rate`, `Freq` in kHz, `OPP`) for every
+/// registered power domain.
+///
+/// Must be called with interrupts enabled and no scheduler `queue_lock_` held.
+pub(super) fn report_starting_power_domains() {
+    let power_domain_set = crate::power_management::power_domain_set();
+    let processor_count = PerCpu::processor_count();
+    report_starting_power_domains_in(power_domain_set, |domain| {
+        let first_cpu = domain.cpus().trailing_zeros();
+        if (first_cpu as usize) >= processor_count {
+            return None;
+        }
+
+        // Timestamp before reading the active power level (with interrupts disabled so we cannot
+        // be preempted between sampling `ts` and acquiring `queue_lock_`). Because
+        // `update_power_level` updates all CPUs' `active_power_level` before sampling its
+        // transition timestamp, a concurrent transition sorts at or after `ts` and cannot be
+        // overwritten by a stale starting value.
+        let _irqd = crate::arch_rs::InterruptDisableGuard::new();
+        let ts = ktrace::KTrace::timestamp();
+        // SAFETY: `first_cpu < processor_count` was checked above.
+        let scheduler = unsafe { &PerCpu::get(first_cpu).scheduler };
+        ksync::lock!(let guard = scheduler.queue_lock().lock_with(ksync::source_tag!()));
+        // SAFETY: `guard.token()` was obtained from `scheduler.queue_lock()`, and no mutable
+        // access to `power_state` occurs while the shared reference is live.
+        let power_state = unsafe { scheduler.power_state(guard.token()) };
+        let active_level = if let Some(installed) = power_state.domain()
+            && core::ptr::eq(installed, domain)
+        {
+            power_state.active_power_level()
+        } else {
+            None
+        };
+        active_level.map(|level| (ts, level))
+    });
+}
+
+/// Resolves `(domain_id, controller_id, interface, arg)` against `power_domain_set`, invokes
+/// `update_cpu` for each CPU in the domain, emits the per-domain `CpuMask` trace counter if any
+/// CPU changed active power level, and returns the bitmask of CPUs requiring an immediate
+/// reschedule.
+pub(crate) fn update_power_level_in_set(
+    power_domain_set: &PowerDomainSet,
     domain_id: u32,
     controller_id: u64,
     interface: ControlInterface,
     arg: u64,
+    mut update_cpu: impl FnMut(CpuNum, u8) -> Result<UpdateActivePowerLevelOutcome, Status>,
 ) -> Result<CpuMask, Status> {
-    // Resolve the power level, trace metadata, and CPU mask from the current CPU's power domain
-    // set while holding `queue_lock_`, without cloning `RefPtr<PowerDomain>` (dropping the final
-    // reference while the caller holds `PostLock` with interrupts disabled would attempt to
-    // acquire `TheHeapLock`).
-    let result: Result<(u8, u64, SchedProcessingRate, u32, u64), Status> = {
-        let scheduler = &PerCpu::get_current().scheduler;
-        ksync::lock!(let guard = scheduler.queue_lock().lock_with(ksync::source_tag!()));
-        // SAFETY: `guard.token()` was obtained from `scheduler.queue_lock()`, and no mutable
-        // access to `power_state` occurs while the shared reference is live.
-        let power_domain_set = unsafe { scheduler.power_state(guard.token()) }.power_domain_set();
-        if let Some(domain) = power_domain_set.find_by_domain_id(domain_id)
-            && domain.controller().id() == controller_id
-            && domain.controller().control_interface() == interface
-            && let Some(power_level) = domain.model().find_active_power_level(interface, arg)
-        {
-            let level = &domain.model().active_levels()[power_level as usize];
-            Ok((
-                power_level,
-                domain.cpus(),
-                level.processing_rate(),
-                level.frequency_khz(),
-                level.control_argument(),
-            ))
-        } else {
-            core::hint::cold_path();
-            Err(Status::NOT_FOUND)
-        }
+    let Some(domain) = power_domain_set.find_by_domain_id(domain_id) else {
+        core::hint::cold_path();
+        return Err(Status::NOT_FOUND);
     };
-    let (power_level, domain_cpus_u64, rate, freq_khz, opp) = result?;
+    if domain.controller().id() != controller_id
+        || domain.controller().control_interface() != interface
+    {
+        core::hint::cold_path();
+        return Err(Status::NOT_FOUND);
+    }
+    let Some(power_level) = domain.model().find_active_power_level(interface, arg) else {
+        core::hint::cold_path();
+        return Err(Status::NOT_FOUND);
+    };
+    let level = &domain.model().active_levels()[power_level as usize];
+    let domain_cpus_u64 = domain.cpus();
+
     let mut domain_cpus = domain_cpus_u64 as CpuMask;
-
-    // Release check required for soundness of `PerCpu::get(cpu_num)` below, since `PowerDomain`
-    // validates `cpus <= cpu_mask_t::MAX` rather than `< PerCpu::processor_count()`. Checking the
-    // highest set bit once before the loop avoids reloading atomic `PROCESSOR_COUNT` per CPU.
-    let processor_count = PerCpu::processor_count();
-    assert!(domain_cpus == 0 || (domain_cpus.ilog2() as usize) < processor_count);
-
     let mut cpus_to_reschedule_mask: CpuMask = 0;
     let mut level_changed = false;
     while domain_cpus != 0 {
         let cpu_num = remove_cpu_from_mask(&mut domain_cpus);
-        // SAFETY: Every set bit in `domain_cpus` is `< processor_count` per the assertion above.
-        let scheduler = unsafe { &PerCpu::get(cpu_num).scheduler };
-        if let Ok(outcome) = scheduler.update_active_power_level_inner(power_level) {
+        if let Ok(outcome) = update_cpu(cpu_num, power_level) {
             level_changed |= outcome.level_changed;
             if outcome.needs_reschedule {
                 cpus_to_reschedule_mask |= cpu_num_to_mask(cpu_num);
@@ -245,10 +232,426 @@ pub fn update_power_level(
     // its timestamp sorts after any concurrent `report_starting_power_domains()` snapshot that read
     // the previous level.
     if level_changed {
-        trace_domain_power_level_now(domain_cpus_u64, rate, freq_khz, opp);
+        trace_domain_power_level_now(
+            domain_cpus_u64,
+            level.processing_rate(),
+            level.frequency_khz(),
+            level.control_argument(),
+        );
     }
 
     Ok(cpus_to_reschedule_mask)
+}
+
+/// Updates the current power level with the value reported by the power level controller for the
+/// power domain identified by `domain_id`.
+pub fn update_power_level(
+    domain_id: u32,
+    controller_id: u64,
+    interface: ControlInterface,
+    arg: u64,
+) -> Result<CpuMask, Status> {
+    let power_domain_set = crate::power_management::power_domain_set();
+    let processor_count = PerCpu::processor_count();
+    update_power_level_in_set(
+        power_domain_set,
+        domain_id,
+        controller_id,
+        interface,
+        arg,
+        |cpu_num, power_level| {
+            // Release check required for soundness of `PerCpu::get(cpu_num)`, since `PowerDomain`
+            // validates `cpus <= cpu_mask_t::MAX` rather than `< PerCpu::processor_count()`.
+            assert!((cpu_num as usize) < processor_count);
+            // SAFETY: `cpu_num < processor_count` per the assertion above.
+            let scheduler = unsafe { &PerCpu::get(cpu_num).scheduler };
+            scheduler.update_active_power_level_inner(power_level)
+        },
+    )
+}
+
+/// Pends a transition to `power_level` on `(power_state, plc)` for `cpu`, clearing any domain
+/// down-scale hold and returning `true` if this call transitioned `has_pending_update_request`
+/// from `false` to `true` (indicating a reschedule is needed to flush the request).
+pub(crate) fn pend_power_level_request_in(
+    power_state: &mut PowerState<'_>,
+    plc: &mut PowerLevelControlState,
+    cpu: CpuNum,
+    power_level: u8,
+) -> bool {
+    let _trace = local_ktrace_begin_scope!(
+        QUEUE,
+        "sched_req_power_level",
+        "cpu" => cpu,
+        "power_level" => power_level as u32,
+    );
+    if let Some(domain) = power_state.domain() {
+        domain.clear_down_hold();
+    }
+    let had_pending_request = plc.has_pending_update_request;
+    if let Some(request) = power_state.request_transition(cpu, power_level) {
+        plc.pending_update_request = request;
+        plc.has_pending_update_request = true;
+    }
+    !had_pending_request && plc.has_pending_update_request
+}
+
+/// Pends a transition for `processing_rate` on `(power_state, plc)` if a matching active OPP
+/// exists in the associated domain.
+pub(crate) fn pend_power_level_request_for_rate_in(
+    power_state: &mut PowerState<'_>,
+    plc: &mut PowerLevelControlState,
+    cpu: CpuNum,
+    processing_rate: SchedProcessingRate,
+) -> bool {
+    let level = power_state.domain().and_then(|domain| {
+        domain.model().find_active_power_level_for_rate(processing_rate).map(|l| l.level())
+    });
+    if let Some(level) = level {
+        return pend_power_level_request_in(power_state, plc, cpu, level);
+    }
+    false
+}
+
+/// Initializes `(plc, exported_max_rate)` and `idle_power_cache` from `power_state` after
+/// boot-time power domain attachment.
+pub(crate) fn on_power_domain_set_updated_in<FOnUpdated, FSupported>(
+    cpu: CpuNum,
+    power_state: &PowerState<'_>,
+    plc: &mut PowerLevelControlState,
+    exported_rates: (&RelaxedAtomicI64, &RelaxedAtomicI64),
+    idle_power_cache: Option<&CpuIdlePowerCache>,
+    on_idle_states_updated: FOnUpdated,
+    is_supported: FSupported,
+) where
+    FOnUpdated: FnOnce(CpuNum, &[IdlePowerState]),
+    FSupported: FnMut(ControlInterface, u64) -> bool,
+{
+    let (exported_rate, exported_max_rate) = exported_rates;
+    let active_power_coefficient_nw = power_state.active_power_coefficient_nw();
+    let idle_power_nw = power_state.idle_power_nw();
+    let active_rate = power_state.active_processing_rate();
+    let domain_max_rate = power_state.max_processing_rate();
+    let has_domain = power_state.is_enabled();
+
+    plc.active_power_coefficient_nw = active_power_coefficient_nw;
+    plc.idle_power_nw = idle_power_nw;
+    plc.pending_update_request = PowerLevelUpdateRequest::default();
+    plc.has_pending_update_request = false;
+    if active_rate > SchedProcessingRate::from_raw(0) {
+        plc.updated_processing_rate = active_rate;
+    } else {
+        plc.updated_processing_rate = plc.default_processing_rate;
+    }
+    plc.has_pending_power_coefficient_update =
+        exported_rate.load() != plc.updated_processing_rate.raw_value();
+    plc.max_processing_rate =
+        if has_domain { domain_max_rate } else { plc.default_processing_rate };
+    exported_max_rate.store(plc.clamped_max_processing_rate().raw_value());
+
+    if let Some(cache) = idle_power_cache {
+        Scheduler::update_selectable_deep_idle_flags_in(
+            cpu,
+            power_state,
+            cache,
+            on_idle_states_updated,
+            is_supported,
+        );
+    }
+}
+
+/// Applies an active power level acknowledgment to `(power_state, plc, exported_rate)` and
+/// publishes `Some(power_level)` into `idle_power_cache` (when present). Returns
+/// `Ok((outcome, idle_rate_for_trace))`, where `idle_rate_for_trace` is `Some(new_rate)` when an
+/// idle CPU's `exported_rate` shadow changed and requires a legacy per-CPU `Rate` counter emission.
+pub(crate) fn apply_active_power_level_update(
+    power_state: &mut PowerState<'_>,
+    plc: &mut PowerLevelControlState,
+    exported_rate: &RelaxedAtomicI64,
+    idle_power_cache: Option<&CpuIdlePowerCache>,
+    power_level: u8,
+    is_busy: bool,
+) -> Result<(UpdateActivePowerLevelOutcome, Option<SchedProcessingRate>), Status> {
+    let previous_level = power_state.active_power_level();
+    power_state.update_active_power_level(power_level)?;
+    if let Some(cache) = idle_power_cache {
+        cache.set_active_power_level(Some(power_level));
+    }
+    let level_changed = previous_level != Some(power_level);
+    let mut idle_rate_for_trace = None;
+    if level_changed {
+        let new_rate = power_state.active_processing_rate();
+        plc.updated_processing_rate = new_rate;
+        plc.has_pending_power_coefficient_update = true;
+        if !is_busy {
+            // Publish the updated rate to the lock-free shadow immediately so placement searches
+            // (`find_target_cpu`) do not observe a stale OPP rate on idle siblings omitted from
+            // the reschedule IPI mask. `processing_rate` remains unchanged so
+            // `is_processing_rate_update_pending()` stays true until wakeup.
+            let prev_exported = exported_rate.load();
+            exported_rate.store(new_rate.raw_value());
+            if prev_exported != new_rate.raw_value() {
+                idle_rate_for_trace = Some(new_rate);
+            }
+        }
+    }
+    Ok((
+        UpdateActivePowerLevelOutcome { level_changed, needs_reschedule: level_changed && is_busy },
+        idle_rate_for_trace,
+    ))
+}
+
+/// Extracts the controller handle and clears `plc.has_pending_update_request` before releasing
+/// `queue_lock_`. Returns `None` if no request is pending or no power domain is attached.
+#[inline]
+pub(crate) fn take_pending_power_level_request_in<'a>(
+    power_state: &PowerState<'a>,
+    plc: &mut PowerLevelControlState,
+) -> Option<(&'a PowerLevelControllerHandle, PowerLevelUpdateRequest)> {
+    if !plc.has_pending_update_request {
+        return None;
+    }
+    let controller = power_state.domain()?.controller();
+    plc.has_pending_update_request = false;
+    Some((controller, plc.pending_update_request))
+}
+
+/// Dispatches an extracted pending power level request while temporarily releasing `queue_lock_`
+/// around `post`, returning the reschedule CPU mask (or `0` when `pending` is `None` or on error).
+#[inline]
+pub(crate) fn dispatch_pending_power_level_request_in<FUnlock, FRelock, FPost, FOnError>(
+    pending: Option<(&PowerLevelControllerHandle, PowerLevelUpdateRequest)>,
+    unlock: FUnlock,
+    relock: FRelock,
+    post: FPost,
+    on_error: FOnError,
+) -> CpuMask
+where
+    FUnlock: FnOnce(),
+    FRelock: FnOnce(),
+    FPost: FnOnce(&PowerLevelControllerHandle, &PowerLevelUpdateRequest) -> Result<CpuMask, Status>,
+    FOnError: FnOnce(&PowerLevelUpdateRequest, Status),
+{
+    let Some((controller, request)) = pending else {
+        return 0;
+    };
+
+    let trace = local_ktrace_begin_scope!(
+        QUEUE,
+        "sched_opp_request_fast",
+        "domain_id" => request.domain_id,
+        "control_argument" => request.control_argument,
+    );
+
+    unlock();
+    let cpus_to_reschedule_mask = match post(controller, &request) {
+        Ok(mask) => mask,
+        Err(status) => {
+            core::hint::cold_path();
+            on_error(&request, status);
+            0
+        }
+    };
+    relock();
+
+    ktrace::end_scope!(
+        trace,
+        "cpus_to_reschedule_mask" => cpus_to_reschedule_mask,
+    );
+
+    cpus_to_reschedule_mask
+}
+
+/// Prepares a down-hold flush on `cpu` under `queue_lock_`: if `cpu` owns the domain's active
+/// down-scale hold, re-evaluates bypassing hysteresis (when `should_reevaluate` is true) and
+/// clears the hold; then unconditionally extracts any pending request (including externally pended
+/// updates) so it can be dispatched without holding `power_state` or `plc` borrows across unlock.
+pub(crate) fn prepare_flush_power_level_down_hold_in<'a, FReadDemand>(
+    power_state: &mut PowerState<'a>,
+    plc: &mut PowerLevelControlState,
+    cpu: CpuNum,
+    should_reevaluate: bool,
+    read_cpu_demand: FReadDemand,
+) -> Option<(&'a PowerLevelControllerHandle, PowerLevelUpdateRequest)>
+where
+    FReadDemand: FnMut(CpuNum) -> SchedUtilization,
+{
+    if !power_state.is_enabled() {
+        return None;
+    }
+    let is_owner = power_state.domain().is_some_and(|domain| domain.is_down_hold_owner(cpu));
+    if is_owner {
+        if !plc.has_pending_update_request && should_reevaluate {
+            let _ = reevaluate_power_level_in(power_state, plc, cpu, || 0, None, read_cpu_demand);
+        }
+        if let Some(domain) = power_state.domain() {
+            domain.clear_down_hold();
+        }
+    }
+    take_pending_power_level_request_in(power_state, plc)
+}
+
+/// Converts a userspace `zx_cpu_perf_limit_t` rate value (scaled by `USER_PROCESSING_RATE_SCALE`)
+/// into a [`SchedProcessingRate`] using the 64-bit `FastFixed` division path.
+#[inline]
+pub(crate) fn convert_user_rate_limit(raw: u64) -> SchedProcessingRate {
+    let scale = FastFixed::<u64, 0>::from_raw(USER_PROCESSING_RATE_SCALE);
+    SchedProcessingRate::from(FastFixed::<u64, 0>::from_raw(raw) / scale)
+}
+
+/// Applies clamped processing rate limits `(min, max)` to `plc` and updates the exported max rate
+/// and clamped demand shadows.
+pub(crate) fn user_set_processing_rate_limits_in(
+    plc: &mut PowerLevelControlState,
+    exported_max_rate: &RelaxedAtomicI64,
+    exported_clamped_deadline: &RelaxedAtomicI64,
+    exported_clamped_fair: &RelaxedAtomicI64,
+    exported_clamped_total: &RelaxedAtomicI64,
+    limits: (SchedProcessingRate, SchedProcessingRate),
+    demands: (SchedUtilization, SchedUtilization),
+) {
+    let (min, max) = limits;
+    let (norm_deadline, fair_demand) = demands;
+    let zero = SchedProcessingRate::from_raw(0);
+    let one = SchedProcessingRate::from_raw(1 << 31);
+    plc.processing_rate_limit_min = min.clamp(zero, one);
+    plc.processing_rate_limit_max = max.clamp(zero, one);
+
+    let clamped_max = plc.clamped_max_processing_rate();
+    exported_max_rate.store(clamped_max.raw_value());
+
+    let total_demand = norm_deadline + fair_demand;
+    exported_clamped_deadline.store(plc.clamp_demand(norm_deadline).raw_value());
+    exported_clamped_fair.store(plc.clamp_demand(fair_demand).raw_value());
+    exported_clamped_total.store(plc.clamp_demand(total_demand).raw_value());
+}
+
+/// Records `cpu` for post-limit OPP re-evaluation if `cpu` is active, governed by a power domain,
+/// and no sibling in its power domain has already been scheduled for re-evaluation.
+#[inline]
+pub(crate) fn record_domain_for_limit_update(
+    cpu: CpuNum,
+    is_active: bool,
+    power_state: &PowerState<'_>,
+    cpus_for_handled_domains: &mut CpuMask,
+    cpus_to_evaluate_updates: &mut CpuMask,
+) {
+    let cpu_mask = cpu_num_to_mask(cpu);
+    let is_domain_handled = (*cpus_for_handled_domains & cpu_mask) != 0;
+    if is_active && power_state.is_enabled() && !is_domain_handled {
+        *cpus_to_evaluate_updates |= cpu_mask;
+        let domain_cpu_mask = power_state.domain().map_or(0, |d| d.cpus() as CpuMask);
+        *cpus_for_handled_domains |= domain_cpu_mask;
+    }
+}
+
+/// Applies a pending processing-rate and power-coefficient update on
+/// `(power_state, plc, exported_rate, exported_max_rate)`, emitting the legacy per-CPU `Rate`
+/// counter for `cpu` only when `exported_rate` changes. Returns `true` iff `plc.processing_rate`
+/// changed.
+pub(crate) fn update_processing_rate_in(
+    cpu: CpuNum,
+    power_state: &PowerState<'_>,
+    plc: &mut PowerLevelControlState,
+    exported_rate: &RelaxedAtomicI64,
+    exported_max_rate: &RelaxedAtomicI64,
+) -> bool {
+    let rate = plc.updated_processing_rate;
+    let rate_changed = plc.processing_rate != rate;
+    if plc.is_processing_rate_update_pending() {
+        core::hint::cold_path();
+        plc.has_pending_power_coefficient_update = false;
+        plc.active_power_coefficient_nw = power_state.active_power_coefficient_nw();
+        plc.idle_power_nw = power_state.idle_power_nw();
+        let exported_changed = exported_rate.load() != rate.raw_value();
+        if rate_changed {
+            plc.processing_rate = rate;
+            plc.processing_rate_reciprocal =
+                SchedProcessingRate::from(SchedDuration::from_raw(1) / rate);
+            if !power_state.is_enabled() {
+                plc.max_processing_rate = rate;
+                let clamped_max = plc.clamped_max_processing_rate();
+                exported_max_rate.store(clamped_max.raw_value());
+            }
+        }
+        if exported_changed {
+            exported_rate.store(rate.raw_value());
+            trace_cpu_processing_rate_now(cpu, rate);
+        }
+        return rate_changed;
+    }
+    false
+}
+
+/// Re-evaluates the domain active power level for `cpu` against per-CPU demands returned by
+/// `read_cpu_demand`, arming or consuming down-scale hysteresis according to `down_hysteresis`.
+pub(crate) fn reevaluate_power_level_in(
+    power_state: &mut PowerState<'_>,
+    plc: &mut PowerLevelControlState,
+    cpu: CpuNum,
+    read_active_mask: impl FnOnce() -> CpuMask,
+    down_hysteresis: Option<(SchedTime, SchedDuration)>,
+    mut read_cpu_demand: impl FnMut(CpuNum) -> SchedUtilization,
+) -> Option<SchedTime> {
+    let mut max_clamped_demand = SchedUtilization::from_raw(0);
+    let mut domain_cpus = power_state.domain().map_or(0, |d| d.cpus() as CpuMask);
+    while domain_cpus != 0 {
+        let cpu_num = remove_cpu_from_mask(&mut domain_cpus);
+        max_clamped_demand = core::cmp::max(max_clamped_demand, read_cpu_demand(cpu_num));
+    }
+
+    let preceding_rate = if power_state.is_enabled() {
+        power_state.preceding_target_processing_rate()
+    } else {
+        SchedProcessingRate::from_raw(0)
+    };
+    let target_rate = if power_state.is_enabled() {
+        power_state.target_processing_rate()
+    } else {
+        plc.processing_rate
+    };
+
+    local_ktrace_instant!(
+        QUEUE,
+        "ReevaluateCurrentPowerLevel",
+        "max_clamped_utilization" => max_clamped_demand,
+        "preceding_processing_rate" => preceding_rate,
+        "processing_rate" => target_rate,
+    );
+
+    if max_clamped_demand > target_rate {
+        pend_power_level_request_for_rate_in(power_state, plc, cpu, max_clamped_demand);
+        return None;
+    }
+
+    if power_state.has_preceding_target_power_level() && max_clamped_demand <= preceding_rate {
+        if let Some((now, down_hysteresis_ns)) = down_hysteresis
+            && down_hysteresis_ns.raw_value() > 0
+            && let Some(domain) = power_state.domain()
+        {
+            match domain.check_or_arm_down_hold(
+                now.raw_value(),
+                down_hysteresis_ns.raw_value(),
+                cpu,
+                u64::from(read_active_mask()),
+            ) {
+                DownscaleHysteresis::Proceed => {}
+                DownscaleHysteresis::Defer { deadline_ns, arm_timer } => {
+                    return if arm_timer { Some(SchedTime::from_raw(deadline_ns)) } else { None };
+                }
+                DownscaleHysteresis::Skip => return None,
+            }
+        }
+        pend_power_level_request_for_rate_in(power_state, plc, cpu, max_clamped_demand);
+        return None;
+    }
+
+    // Domain demand remains within the current target OPP's band (e.g. a sibling CPU keeps
+    // demand above `preceding_rate`), so cancel any pending down-scale hold.
+    if let Some(domain) = power_state.domain() {
+        domain.clear_down_hold();
+    }
+    None
 }
 
 /// Consistent snapshot of a [`Scheduler`]'s power domain and power level state.
@@ -322,7 +725,7 @@ pub fn to_user_performance_scale(
 ///
 /// Instances of `PowerLevelControlState` are protected by the scheduler's `queue_lock`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct PowerLevelControlState {
+pub(crate) struct PowerLevelControlState {
     /// The normalized processing rate of this processor at its current active power level.
     pub processing_rate: SchedProcessingRate,
     /// The reciprocal of the normalized processing rate.
@@ -575,19 +978,6 @@ impl Scheduler {
         unsafe { (*self.tail_ptr()).power_state.is_enabled() }
     }
 
-    /// Returns the CPUs in this processor's power domain, or an empty mask if it has none.
-    ///
-    /// # Safety
-    ///
-    /// The caller must hold this scheduler's `queue_lock_`.
-    #[inline]
-    unsafe fn power_domain_cpus(&self) -> CpuMask {
-        // SAFETY: `self` is a valid `Scheduler` and `queue_lock_` is held by the caller.
-        unsafe { (*self.tail_ptr()).power_state.domain() }
-            .as_ref()
-            .map_or(0, |domain| domain.cpus() as CpuMask)
-    }
-
     /// Returns the target processing rate of this processor (the in-flight
     /// desired rate if a transition is pending, or the current processing rate).
     ///
@@ -708,30 +1098,20 @@ impl Scheduler {
     ///
     /// The caller must hold this scheduler's `queue_lock_`.
     unsafe fn pend_power_level_request(&self, power_level: u8) -> bool {
-        let cpu = self.this_cpu();
-        let _trace = local_ktrace_begin_scope!(
-            QUEUE,
-            "sched_req_power_level",
-            "cpu" => cpu,
-            "power_level" => power_level as u32,
-        );
-
         // If there is already a pending request, it can be updated without issuing a reschedule,
         // since this update raced with dispatch of the previous request and won.
+        let cpu = self.this_cpu();
         let state = self.state.get();
         let tail = self.tail_ptr();
         // SAFETY: `queue_lock_` is held by the caller, guarding `power_level_control`
         // and `power_state`.
         unsafe {
-            if let Some(domain) = (*tail).power_state.domain().as_ref() {
-                domain.clear_down_hold();
-            }
-            let had_pending_request = (*state).power_level_control.has_pending_update_request;
-            if let Some(request) = (*tail).power_state.request_transition(cpu, power_level) {
-                (*state).power_level_control.pending_update_request = request;
-                (*state).power_level_control.has_pending_update_request = true;
-            }
-            !had_pending_request && (*state).power_level_control.has_pending_update_request
+            pend_power_level_request_in(
+                &mut (*tail).power_state,
+                &mut (*state).power_level_control,
+                cpu,
+                power_level,
+            )
         }
     }
 
@@ -745,22 +1125,19 @@ impl Scheduler {
         &self,
         processing_rate: SchedProcessingRate,
     ) -> bool {
-        // SAFETY: `queue_lock_` is held by the caller.
-        if unsafe { self.power_level_control_is_enabled() } {
-            // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-            let level =
-                unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref().and_then(|domain| {
-                    domain
-                        .model()
-                        .find_active_power_level_for_rate(processing_rate)
-                        .map(|l| l.level())
-                });
-            if let Some(level) = level {
-                // SAFETY: `queue_lock_` is held by the caller.
-                return unsafe { self.pend_power_level_request(level) };
-            }
+        let cpu = self.this_cpu();
+        let state = self.state.get();
+        let tail = self.tail_ptr();
+        // SAFETY: `queue_lock_` is held by the caller, guarding `power_level_control`
+        // and `power_state`.
+        unsafe {
+            pend_power_level_request_for_rate_in(
+                &mut (*tail).power_state,
+                &mut (*state).power_level_control,
+                cpu,
+                processing_rate,
+            )
         }
-        false
     }
 
     /// Returns the lock-free value of the total estimated utilization (deadline + fair),
@@ -798,84 +1175,24 @@ impl Scheduler {
         &self,
         down_hysteresis: Option<(SchedTime, SchedDuration)>,
     ) -> Option<SchedTime> {
-        let mut max_clamped_demand = SchedUtilization::from_raw(0);
-        // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
-        let mut domain_cpus = if unsafe { self.power_level_control_is_enabled() } {
-            // SAFETY: `queue_lock_` is held by the caller.
-            unsafe { self.power_domain_cpus() }
-        } else {
-            0
-        };
-        while domain_cpus != 0 {
-            let cpu_num = remove_cpu_from_mask(&mut domain_cpus);
-            // SAFETY: `cpu_num` comes from `domain_cpus`, so it is a valid CPU number.
-            max_clamped_demand = core::cmp::max(max_clamped_demand, unsafe {
-                Self::get_cpu_clamped_total_utilization(cpu_num)
-            });
+        let cpu = self.this_cpu();
+        let processor_count = PerCpu::processor_count();
+        // SAFETY: `queue_lock_` is held by the caller, guarding `power_state` and
+        // `power_level_control`. The release `assert!` below enforces `cpu_num < processor_count`
+        // before `Self::get_cpu_clamped_total_utilization` indexes `PerCpu::get`.
+        unsafe {
+            reevaluate_power_level_in(
+                &mut (*self.tail_ptr()).power_state,
+                &mut (*self.state.get()).power_level_control,
+                cpu,
+                peek_active_mask,
+                down_hysteresis,
+                |cpu_num| {
+                    assert!((cpu_num as usize) < processor_count);
+                    Self::get_cpu_clamped_total_utilization(cpu_num)
+                },
+            )
         }
-
-        // SAFETY: `queue_lock_` is held by the caller.
-        let preceding_rate = unsafe { self.preceding_target_processing_rate() };
-        // SAFETY: `queue_lock_` is held by the caller.
-        let target_rate = unsafe { self.target_processing_rate() };
-
-        local_ktrace_instant!(
-            QUEUE,
-            "ReevaluateCurrentPowerLevel",
-            "max_clamped_utilization" => max_clamped_demand,
-            "preceding_processing_rate" => preceding_rate,
-            "processing_rate" => target_rate,
-        );
-
-        if max_clamped_demand > target_rate {
-            // SAFETY: `queue_lock_` is held by the caller.
-            unsafe {
-                self.pend_power_level_request_for_rate(max_clamped_demand);
-            }
-            return None;
-        }
-
-        // SAFETY: `queue_lock_` is held by the caller.
-        if unsafe { self.has_preceding_target_power_level() }
-            && max_clamped_demand <= preceding_rate
-        {
-            if let Some((now, down_hysteresis_ns)) = down_hysteresis
-                && down_hysteresis_ns.raw_value() > 0
-            {
-                // SAFETY: `queue_lock_` is held by the caller, guarding `power_state`.
-                if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
-                    match domain.check_or_arm_down_hold(
-                        now.raw_value(),
-                        down_hysteresis_ns.raw_value(),
-                        self.this_cpu(),
-                        u64::from(peek_active_mask()),
-                    ) {
-                        DownscaleHysteresis::Proceed => {}
-                        DownscaleHysteresis::Defer { deadline_ns, arm_timer } => {
-                            return if arm_timer {
-                                Some(SchedTime::from_raw(deadline_ns))
-                            } else {
-                                None
-                            };
-                        }
-                        DownscaleHysteresis::Skip => return None,
-                    }
-                }
-            }
-            // SAFETY: `queue_lock_` is held by the caller.
-            unsafe {
-                self.pend_power_level_request_for_rate(max_clamped_demand);
-            }
-            return None;
-        }
-
-        // Domain demand remains within the current target OPP's band (e.g. a sibling CPU keeps
-        // demand above `preceding_rate`), so cancel any pending down-scale hold.
-        // SAFETY: `queue_lock_` is held by the caller, guarding `power_state`.
-        if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
-            domain.clear_down_hold();
-        }
-        None
     }
 
     /// Sends a pending power level request immediately using the registered
@@ -921,82 +1238,35 @@ impl Scheduler {
     #[cold]
     #[inline(never)]
     unsafe fn send_pending_power_level_request_slow(&self) -> CpuMask {
-        // Latch a reference to the domain's controller while `queue_lock_` is still held.
-        // `power_state` is guarded by `queue_lock_`, and a concurrent
-        // `Scheduler::exchange_power_domain_set` on another CPU could otherwise replace or clear
-        // the domain while the lock is dropped below. Only the controller is needed to post the
-        // request.
-        // SAFETY: `self.tail_ptr()` points to `self`'s initialized `RustSchedulerTail`,
-        // `queue_lock_` is held exclusively preventing mutable aliases, and the temporary
-        // `&PowerState` borrow ends before `self.unlock_queue()` below.
-        let Some(controller) = (unsafe {
-            (*self.tail_ptr())
-                .power_state
-                .domain()
-                .as_ref()
-                .filter(|domain| domain.controller().is_serving())
-                .map(|domain| domain.controller().clone())
-        }) else {
-            return 0;
+        // Borrow the immortal `'static` controller and clear the pending request before releasing
+        // `queue_lock_`. Because `PowerDomainSet` is write-once and never replaced or freed, no
+        // reference counting or teardown synchronization is needed across the unlocked `post`.
+        // SAFETY: `queue_lock_` is held exclusively, guarding `tail_ptr().power_state` and
+        // `state.power_level_control`; both temporary borrows end before `unlock_queue()` below
+        // while the extracted `&'static PowerLevelControllerHandle` remains valid forever.
+        let pending = unsafe {
+            take_pending_power_level_request_in(
+                &(*self.tail_ptr()).power_state,
+                &mut (*self.state.get()).power_level_control,
+            )
         };
-
-        // Move the pending request into a local copy, leaving the pending request member cleared
-        // before releasing the queue lock.
-        // SAFETY: `queue_lock_` is held by the caller.
-        let request = unsafe {
-            let state = self.state.get();
-            (*state).power_level_control.has_pending_update_request = false;
-            (*state).power_level_control.pending_update_request
-        };
-
-        let trace = local_ktrace_begin_scope!(
-            QUEUE,
-            "sched_opp_request_fast",
-            "domain_id" => request.domain_id,
-            "control_argument" => request.control_argument,
-        );
-
-        // SAFETY: `queue_lock_` is held untracked by the caller with interrupts disabled.
-        // Temporarily release `queue_lock_` around `controller.post` (which may acquire other
-        // CPUs' `queue_lock_`s) and re-acquire it below before returning.
-        unsafe {
-            self.unlock_queue();
-        }
-
-        let cpus_to_reschedule_mask = match controller.post(&request) {
-            Ok(mask) => mask,
-            Err(status) => {
-                core::hint::cold_path();
+        dispatch_pending_power_level_request_in(
+            pending,
+            // SAFETY: `queue_lock_` is held untracked by the caller with interrupts disabled.
+            || unsafe { self.unlock_queue() },
+            // SAFETY: `queue_lock_` was released above with interrupts disabled; re-acquire it
+            // untracked to restore the caller's lock invariant before returning.
+            || unsafe { self.lock_queue() },
+            |controller, request| controller.post(request),
+            |request, status| {
                 debug::kernel_oops!(
                     "Failed to set OPP: domain_id={} control_argument={}: {}\n",
                     request.domain_id,
                     request.control_argument,
                     status.into_raw(),
                 );
-                0
-            }
-        };
-
-        // Drop the reference before re-acquiring `queue_lock_` to keep the atomic refcount
-        // decrement out of the critical section. Because interrupts are still disabled and a
-        // `ChainLockTransaction` is active, this drop must never release the final reference (which
-        // would acquire `TheHeapLock`); callers removing or replacing domains enforce this by
-        // synchronizing via `mp::sync_exec(MpIpiTarget::All, ...)` before dropping their own
-        // references.
-        drop(controller);
-
-        // SAFETY: `queue_lock_` was released above with interrupts disabled; re-acquire it
-        // untracked to restore the caller's lock invariant before returning.
-        unsafe {
-            self.lock_queue();
-        }
-
-        ktrace::end_scope!(
-            trace,
-            "cpus_to_reschedule_mask" => cpus_to_reschedule_mask,
-        );
-
-        cpus_to_reschedule_mask
+            },
+        )
     }
 
     /// Increases the processing rate when the required utilization increases
@@ -1008,10 +1278,7 @@ impl Scheduler {
     /// The caller must hold this scheduler's `queue_lock_`.
     pub(super) unsafe fn power_level_control_update_rate(&self) {
         // SAFETY: `queue_lock_` is held by the caller.
-        if unsafe {
-            self.power_level_control_is_enabled()
-                && (*self.tail_ptr()).power_state.scheduler_control_enabled()
-        } {
+        if unsafe { self.power_level_control_is_enabled() } {
             // SAFETY: `queue_lock_` is held by the caller.
             let demand = unsafe { self.clamped_total_demand() };
             // SAFETY: `queue_lock_` is held by the caller.
@@ -1024,7 +1291,7 @@ impl Scheduler {
                     && demand <= self.preceding_target_processing_rate()
             } {
                 // SAFETY: `queue_lock_` is held by the caller, guarding `tail_ptr().power_state`.
-                if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
+                if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() } {
                     domain.clear_down_hold();
                 }
             }
@@ -1050,7 +1317,7 @@ impl Scheduler {
         // SAFETY: `queue_lock_` is held by the caller, guarding `tail_ptr().power_state` and
         // `state.power_level_control`.
         if unsafe {
-            !(*self.tail_ptr()).power_state.scheduler_control_enabled()
+            !self.power_level_control_is_enabled()
                 || (*self.state.get()).power_level_control.has_pending_update_request
         } {
             return None;
@@ -1067,7 +1334,7 @@ impl Scheduler {
             // Local demand is within the current target OPP's band (or at the minimum OPP),
             // so cancel any pending domain down-scale hold.
             // SAFETY: `queue_lock_` is held by the caller, guarding `tail_ptr().power_state`.
-            if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
+            if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() } {
                 domain.clear_down_hold();
             }
             None
@@ -1110,29 +1377,44 @@ impl Scheduler {
                 return;
             }
 
-            // SAFETY: `_guard` holds `self.queue_lock_`, guarding `tail_ptr().power_state`.
-            let is_owner = unsafe { (*self.tail_ptr()).power_state.domain() }
-                .as_ref()
-                .is_some_and(|domain| domain.is_down_hold_owner(cpu));
-            if is_owner {
-                // SAFETY: `_guard` holds `self.queue_lock_`.
-                let _ = unsafe {
-                    self.power_level_control_reevaluate_if_needed(DownscaleHysteresisMode::Bypass)
-                };
-                // SAFETY: `_guard` holds `self.queue_lock_`, guarding `tail_ptr().power_state`.
-                if let Some(domain) = unsafe { (*self.tail_ptr()).power_state.domain() }.as_ref() {
-                    domain.clear_down_hold();
-                }
-            }
+            let processor_count = PerCpu::processor_count();
+            // SAFETY: `_guard` holds `self.queue_lock_`, guarding `power_state` and
+            // `power_level_control`. The temporary `&mut` borrows end before
+            // `dispatch_pending_power_level_request_in` releases `queue_lock_`, and the release
+            // `assert!` ensures `cpu_num < processor_count` for `PerCpu::get`.
+            let pending = unsafe {
+                let should_reevaluate = self.processing_rate_should_change();
+                prepare_flush_power_level_down_hold_in(
+                    &mut (*self.tail_ptr()).power_state,
+                    &mut (*self.state.get()).power_level_control,
+                    cpu,
+                    should_reevaluate,
+                    |cpu_num| {
+                        assert!((cpu_num as usize) < processor_count);
+                        Self::get_cpu_clamped_total_utilization(cpu_num)
+                    },
+                )
+            };
 
             // Send any pending power level request unconditionally so requests pended by another
             // CPU (for example, `Scheduler::update_processing_limits`) before this CPU entered
             // `Offline` or `Suspend` are not stranded when `is_owner` is false.
-            // SAFETY: `_guard` holds `self.queue_lock_` untracked with interrupts disabled, caller
-            // guarantees no other `queue_lock_` or power-controller lock is held on this CPU, and
-            // this method holds no invariants across the temporary unlock/re-lock performed by
-            // `send_pending_power_level_request`.
-            let mask = unsafe { self.send_pending_power_level_request() };
+            let mask = dispatch_pending_power_level_request_in(
+                pending,
+                // SAFETY: `_guard` holds `self.queue_lock_` untracked with interrupts disabled.
+                || unsafe { self.unlock_queue() },
+                // SAFETY: `self.queue_lock_` was released above with interrupts disabled.
+                || unsafe { self.lock_queue() },
+                |controller, request| controller.post(request),
+                |request, status| {
+                    debug::kernel_oops!(
+                        "Failed to set OPP: domain_id={} control_argument={}: {}\n",
+                        request.domain_id,
+                        request.control_argument,
+                        status.into_raw(),
+                    );
+                },
+            );
 
             if preempt_timer_action == DownHoldPreemptTimerAction::Reset {
                 let timer_queue = &PerCpu::get_current().timer_queue;
@@ -1179,58 +1461,32 @@ impl Scheduler {
         var_cache.clamp_to_next_finish_time(clamped).max(now)
     }
 
-    /// Updates the scheduler's power level control state after the power domain set
-    /// associated with this scheduler has been updated.
+    /// Updates the scheduler's power level control state after this processor's power domain
+    /// has been initialized.
     ///
     /// # Safety
     ///
     /// The caller must hold this scheduler's `queue_lock_`.
-    unsafe fn on_power_domain_set_updated(&self, power_state: &PowerState) {
-        let active_power_coefficient_nw = power_state.active_power_coefficient_nw();
-        let idle_power_nw = power_state.idle_power_nw();
-        let active_rate = power_state.active_processing_rate();
-        let domain_max_rate = power_state.max_processing_rate();
-        let has_domain = power_state.is_enabled();
-        // SAFETY: `queue_lock_` is held by the caller, serializing mutable access
-        // to `power_level_control` and `exported_max_processing_rate`.
+    unsafe fn on_power_domain_set_updated(&self, power_state: &PowerState<'static>) {
+        let cpu = self.this_cpu();
+        let cache = is_valid_cpu_num(cpu).then(|| CPU_IDLE_POWER_CACHE[cpu as usize].get());
+        // SAFETY: `queue_lock_` is held by the caller, serializing mutable access to
+        // `power_level_control` and `exported_max_processing_rate`.
         unsafe {
             let state = self.state.get();
-            let plc = &mut (*state).power_level_control;
-            // Set the active and idle power coefficients from the power state config.
-            plc.active_power_coefficient_nw = active_power_coefficient_nw;
-            plc.idle_power_nw = idle_power_nw;
-            // Clear the request to ensure that a DPC racing with a domain change cannot latch a
-            // pending request intended for the previous domain and the new domain ref pointer
-            // together.
-            plc.pending_update_request = PowerLevelUpdateRequest::default();
-            plc.has_pending_update_request = false;
-            // Reset the processing rate using either the current rate for the domain or the
-            // default.
-            if active_rate > SchedProcessingRate::from_raw(0) {
-                plc.updated_processing_rate = active_rate;
-            } else {
-                plc.updated_processing_rate = plc.default_processing_rate;
-            }
-            // If `exported_processing_rate` differs from `updated_processing_rate` (e.g. an idle
-            // CPU updated its exported shadow before a domain swap whose initial rate matches
-            // `processing_rate`), force `update_processing_rate` to reconcile the shadow and trace
-            // on the next reschedule.
-            plc.has_pending_power_coefficient_update =
-                (*state).exported_processing_rate.load() != plc.updated_processing_rate.raw_value();
-            // Set the max processing rate for admission control comparisons.
-            plc.max_processing_rate =
-                if has_domain { domain_max_rate } else { plc.default_processing_rate };
-            // Update the cross-processor shadow value of the max processing rate to match the
-            // current power domain value.
-            (*state)
-                .exported_max_processing_rate
-                .store(plc.clamped_max_processing_rate().raw_value());
+            on_power_domain_set_updated_in(
+                cpu,
+                power_state,
+                &mut (*state).power_level_control,
+                (&(*state).exported_processing_rate, &(*state).exported_max_processing_rate),
+                cache,
+                platform_on_idle_states_updated,
+                platform_is_idle_state_supported,
+            );
         }
-        self.update_selectable_deep_idle_flags(power_state);
     }
 
-    /// Called by the power level controller server (e.g. the userspace component servicing the
-    /// kernel power level control interface) for the domain associated with this scheduler to
+    /// Called by the power level controller for the domain associated with this scheduler to
     /// acknowledge that a power level request has been completed.
     pub fn update_active_power_level(&self, power_level: u8) -> Result<(), Status> {
         self.update_active_power_level_inner(power_level).map(|_| ())
@@ -1256,46 +1512,36 @@ impl Scheduler {
             "power_level" => power_level as u32,
         );
 
+        let cpu = self.this_cpu();
+        let idle_power_cache =
+            is_valid_cpu_num(cpu).then(|| CPU_IDLE_POWER_CACHE[cpu as usize].get());
         // SAFETY: `_guard` holds `self.queue_lock_` with interrupts disabled, serializing access
         // to the initialized `tail_ptr()` (`power_state`) and `state` (`power_level_control`,
         // `active_thread`, `exported_processing_rate`). When `active_thread` is non-null, its
         // pointee remains a valid, live `Thread` for `Thread::is_idle_ptr` because the target CPU
-        // cannot complete a context switch away from it while its `queue_lock_` is held. The
-        // temporary `&mut PowerState` borrow ends before `&PowerState` is formed for
-        // `active_processing_rate()`, and no `&mut RustSchedulerState` is formed.
+        // cannot complete a context switch away from it while its `queue_lock_` is held, and no
+        // `&mut RustSchedulerState` is formed.
         let result = unsafe {
             let tail = self.tail_ptr();
-            let previous_level = (*tail).power_state.active_power_level();
-            match (*tail).power_state.update_active_power_level(power_level) {
-                Ok(()) => {
-                    let level_changed = previous_level != Some(power_level);
-                    let state = self.state.get();
-                    let active_thread = (*state).active_thread;
-                    let is_busy = !active_thread.is_null() && !Thread::is_idle_ptr(active_thread);
-                    if level_changed {
-                        let new_rate = (*tail).power_state.active_processing_rate();
-                        (*state).power_level_control.updated_processing_rate = new_rate;
-                        (*state).power_level_control.has_pending_power_coefficient_update = true;
-                        if !is_busy {
-                            // Publish the updated rate to the lock-free shadow immediately so
-                            // placement searches (`find_target_cpu`) do not observe a stale OPP
-                            // rate on idle siblings omitted from the reschedule IPI mask.
-                            // `processing_rate` remains unchanged so
-                            // `is_processing_rate_update_pending()` stays true until wakeup.
-                            let prev_exported = (*state).exported_processing_rate.load();
-                            (*state).exported_processing_rate.store(new_rate.raw_value());
-                            // Emit the legacy per-CPU `Rate` counter on the idle CPU's behalf
-                            // (timestamped after the store to preserve ordering against
-                            // `report_starting_cpu_counters`) only when the exported rate changed.
-                            if prev_exported != new_rate.raw_value() {
-                                self.trace_processing_rate_now(new_rate);
-                            }
-                        }
+            let state = self.state.get();
+            let active_thread = (*state).active_thread;
+            let is_busy = !active_thread.is_null() && !Thread::is_idle_ptr(active_thread);
+            match apply_active_power_level_update(
+                &mut (*tail).power_state,
+                &mut (*state).power_level_control,
+                &(*state).exported_processing_rate,
+                idle_power_cache,
+                power_level,
+                is_busy,
+            ) {
+                Ok((outcome, idle_rate_for_trace)) => {
+                    if let Some(new_rate) = idle_rate_for_trace {
+                        // Emit the legacy per-CPU `Rate` counter on the idle CPU's behalf
+                        // (timestamped after the store to preserve ordering against
+                        // `report_starting_cpu_counters`) only when the exported rate changed.
+                        self.trace_processing_rate_now(new_rate);
                     }
-                    Ok(UpdateActivePowerLevelOutcome {
-                        level_changed,
-                        needs_reschedule: level_changed && is_busy,
-                    })
+                    Ok(outcome)
                 }
                 Err(status) => Err(status),
             }
@@ -1347,34 +1593,22 @@ impl Scheduler {
         min: SchedProcessingRate,
         max: SchedProcessingRate,
     ) -> bool {
-        let zero = SchedProcessingRate::from_raw(0);
-        let one = SchedProcessingRate::from_raw(1 << 31);
-        let state = self.state.get();
-        // SAFETY: `queue_lock_` is held by the caller, serializing access to
-        // `power_level_control` and `exported_max_processing_rate`.
-        unsafe {
-            (*state).power_level_control.processing_rate_limit_min = min.clamp(zero, one);
-            (*state).power_level_control.processing_rate_limit_max = max.clamp(zero, one);
-
-            let clamped_max = (*state).power_level_control.clamped_max_processing_rate();
-            (*state).exported_max_processing_rate.store(clamped_max.raw_value());
-        }
-
         // SAFETY: `self` is valid and `queue_lock_` is held by the caller.
         let norm_deadline = unsafe { self.normalized_utilization() };
-        // SAFETY: `queue_lock_` is held by the caller.
+        // SAFETY: `queue_lock_` is held by the caller, serializing access to
+        // `power_level_control` and exported demand/rate shadows.
         unsafe {
+            let state = self.state.get();
             let fair_demand = self.fair_demand();
-            let total_demand = norm_deadline + fair_demand;
-
-            let clamped_deadline = (*state).power_level_control.clamp_demand(norm_deadline);
-            let clamped_fair = (*state).power_level_control.clamp_demand(fair_demand);
-            let clamped_total = (*state).power_level_control.clamp_demand(total_demand);
-
-            (*state).exported_clamped_deadline_utilization.store(clamped_deadline.raw_value());
-            (*state).exported_clamped_fair_utilization.store(clamped_fair.raw_value());
-            (*state).exported_clamped_total_utilization.store(clamped_total.raw_value());
-
+            user_set_processing_rate_limits_in(
+                &mut (*state).power_level_control,
+                &(*state).exported_max_processing_rate,
+                &(*state).exported_clamped_deadline_utilization,
+                &(*state).exported_clamped_fair_utilization,
+                &(*state).exported_clamped_total_utilization,
+                (min, max),
+                (norm_deadline, fair_demand),
+            );
             self.processing_rate_should_change()
         }
     }
@@ -1451,61 +1685,33 @@ impl Scheduler {
     unsafe fn power_state<'a>(
         &'a self,
         _token: &'a ksync::LockToken<'_, SchedulerQueueLockClass>,
-    ) -> &'a PowerState {
+    ) -> &'a PowerState<'static> {
         // SAFETY: `tail_ptr` points to `self`'s initialized `RustSchedulerTail`, whose
         // `power_state` is guarded by `queue_lock_`; the caller guarantees `_token` comes from
         // `self.queue_lock()` with no mutable access during `'a`.
         unsafe { &(*self.tail_ptr()).power_state }
     }
 
-    /// Sets the power domain set for this scheduler instance, returning the previous set.
-    pub fn exchange_power_domain_set(&self, mut domain_set: PowerDomainSet) -> PowerDomainSet {
-        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
-        let this_cpu = self.this_cpu();
-        // SAFETY: `_guard` holds `self.queue_lock_` with interrupts disabled, serializing access
-        // to `power_state` and `power_level_control`. `tail_ptr()` points to `self`'s initialized
-        // `RustSchedulerTail`, no other reference to `power_state` exists during this block, and
-        // the temporary `&mut PowerState` borrow ends before `&*power_state` is passed to
-        // `on_power_domain_set_updated`.
-        unsafe {
-            let power_state = &raw mut (*self.tail_ptr()).power_state;
-            (*power_state).update_power_domain_set(&mut domain_set, this_cpu);
-            self.on_power_domain_set_updated(&*power_state);
-        }
-        domain_set
-    }
-
-    /// Sets the power domain set for all CPUs.
-    pub fn set_power_domain_set(power_domain_set: &PowerDomainSet) {
-        let mut replaced: fbl::Vector<PowerDomainSet> = fbl::Vector::new();
+    /// Initializes the per-CPU power domains for all CPUs from the immutable global
+    /// `power_domain_set`. Called at most once during boot from
+    /// [`crate::power_management::register_domains`].
+    pub fn init_power_domain_set(power_domain_set: &'static PowerDomainSet) {
         for (_cpu_num, percpu) in PerCpu::iter() {
-            let old = percpu.scheduler.exchange_power_domain_set(power_domain_set.clone());
-            if !old.is_empty() {
-                if replaced.reserve(PerCpu::processor_count()).is_ok() {
-                    let _ = replaced.push_back(old);
-                } else {
-                    // OOM fallback: wait for all CPUs to exit any interrupt-disabled
-                    // `send_pending_power_level_request` while `old` is still alive, then drop it.
-                    // SAFETY: `target` is `MpIpiTarget::All` (not `MpIpiTarget::AllButLocal`), so
-                    // `mp::sync_exec` does not require interrupts to be disabled on the calling
-                    // CPU.
-                    unsafe {
-                        mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-                    }
-                    drop(old);
-                }
-            }
-        }
-        if !replaced.is_empty() {
-            // Wait for all online CPUs to pass an interrupt-enabled quiescent point before
-            // dropping replaced `PowerDomainSet`s so no in-flight
-            // `send_pending_power_level_request` can release the final `RefPtr` with interrupts
-            // disabled.
-            //
-            // SAFETY: `target` is `MpIpiTarget::All` (not `MpIpiTarget::AllButLocal`), so
-            // `mp::sync_exec` does not require interrupts to be disabled on the calling CPU.
+            let sched = &percpu.scheduler;
+            let this_cpu = sched.this_cpu();
+            let Some(domain) = power_domain_set.find_by_cpu_num(this_cpu) else {
+                continue;
+            };
+            ksync::lock!(let _guard = sched.queue_lock().lock_with(ksync::source_tag!()));
+            // SAFETY: `_guard` holds `sched.queue_lock_` with interrupts disabled, serializing
+            // access to `power_state` and `power_level_control`. `tail_ptr()` points to `sched`'s
+            // initialized `RustSchedulerTail`, no other reference to `power_state` exists during
+            // this block, and the temporary `&mut PowerState` borrow ends before `&*power_state`
+            // is passed to `on_power_domain_set_updated`.
             unsafe {
-                mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
+                let power_state = &raw mut (*sched.tail_ptr()).power_state;
+                (*power_state).init_domain(domain);
+                sched.on_power_domain_set_updated(&*power_state);
             }
         }
         if !power_domain_set.is_empty() {
@@ -1521,85 +1727,6 @@ impl Scheduler {
         unsafe { self.power_state(guard.token()) }.active_power_level()
     }
 
-    /// Returns the current power domain for this scheduler instance.
-    #[cfg(ktest)]
-    pub fn get_power_domain_for_testing(&self) -> Option<RefPtr<PowerDomain>> {
-        ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
-        // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
-        // `power_state` occurs while the shared reference is live.
-        unsafe { self.power_state(guard.token()) }.domain().clone()
-    }
-
-    /// Returns the steady-state idle power in nanowatts latched by the last reschedule on this CPU.
-    /// Updates from [`Self::update_active_power_level`] are reflected after the next reschedule.
-    #[cfg(ktest)]
-    pub fn get_idle_power_nw_for_testing(&self) -> u64 {
-        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
-        // SAFETY: `_guard` holds `self.queue_lock_`, which protects `self.state`.
-        unsafe { (*self.state.get()).power_level_control.idle_power_nw }
-    }
-
-    /// Returns the lock-free `exported_processing_rate` shadow for this scheduler (for testing).
-    #[cfg(ktest)]
-    pub fn exported_processing_rate_for_testing(&self) -> SchedProcessingRate {
-        // SAFETY: `self.state` is initialized and `exported_processing_rate` is a
-        // `RelaxedAtomicI64` safe for concurrent reads without holding `queue_lock_`.
-        unsafe {
-            SchedProcessingRate::from_raw((*self.state.get()).exported_processing_rate.load())
-        }
-    }
-
-    /// Sets the lock-free `exported_processing_rate` shadow for this scheduler (for testing).
-    #[cfg(ktest)]
-    pub fn set_exported_processing_rate_for_testing(&self, rate: SchedProcessingRate) {
-        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
-        // SAFETY: `_guard` holds `self.queue_lock_`, which protects `self.state`.
-        unsafe {
-            (*self.state.get()).exported_processing_rate.store(rate.raw_value());
-        }
-    }
-
-    /// Runs [`Self::reevaluate_current_power_level`] with an explicit timestamp and hysteresis
-    /// duration for testing, returning any deferred down-hold deadline and consuming any newly
-    /// pended power level update request.
-    #[cfg(ktest)]
-    pub fn reevaluate_current_power_level_for_testing(
-        &self,
-        now_ns: i64,
-        down_hysteresis_ns: i64,
-    ) -> (Option<i64>, Option<PowerLevelUpdateRequest>) {
-        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
-        // SAFETY: `_guard` holds `self.queue_lock_`, which protects `power_state` and
-        // `power_level_control`.
-        unsafe {
-            let deadline = self.reevaluate_current_power_level(Some((
-                SchedTime::from_raw(now_ns),
-                SchedDuration::from_raw(down_hysteresis_ns),
-            )));
-            let plc = &mut (*self.state.get()).power_level_control;
-            let pending = if plc.has_pending_update_request {
-                plc.has_pending_update_request = false;
-                Some(plc.pending_update_request)
-            } else {
-                None
-            };
-            (deadline.map(|d| d.raw_value()), pending)
-        }
-    }
-
-    /// Returns a cloned snapshot of this scheduler's current power domain set.
-    pub(super) fn power_domain_set_snapshot(&self) -> PowerDomainSet {
-        ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
-        // SAFETY: `guard.token()` was obtained from `self.queue_lock()`, and no mutable access to
-        // `power_state` occurs while the shared reference is live.
-        unsafe { self.power_state(guard.token()) }.power_domain_set().clone()
-    }
-
-    /// Returns the current power domain set for this scheduler instance.
-    pub fn get_power_domain_set_for_testing(&self) -> PowerDomainSet {
-        self.power_domain_set_snapshot()
-    }
-
     /// Returns a consistent snapshot of this scheduler's power domain and power level state.
     pub fn power_state_snapshot(&self) -> SchedulerPowerStateSnapshot {
         ksync::lock!(let guard = self.queue_lock().lock_with(ksync::source_tag!()));
@@ -1612,9 +1739,9 @@ impl Scheduler {
             (control.active_power_coefficient_nw, control.idle_power_nw)
         };
         SchedulerPowerStateSnapshot {
-            domain_id: power_state.domain().as_ref().map(|d| d.id()),
+            domain_id: power_state.domain_id(),
             active_power_level: power_state.active_power_level(),
-            idle_state_index: power_state.domain().as_ref().map(|_| power_state.idle_state_index()),
+            idle_state_index: power_state.domain().map(|_| power_state.idle_state_index()),
             active_power_coefficient_nw,
             idle_power_nw,
         }
@@ -1752,29 +1879,18 @@ impl Scheduler {
                     let _guard = QueueLockGuard::acquire(sched_ptr);
                     let scheduler = &*sched_ptr;
 
-                    // Convert the user limits, expressed in units of USER_PROCESSING_RATE_SCALE,
-                    // using the 64-bit `FastFixed` division path. The generic `Fixed` division
-                    // evaluates in i128 and requires the 128-bit division builtins, which the
-                    // kernel does not link. Values above the scale saturate and are clamped to
-                    // 1.0 by `user_set_processing_rate_limits`.
-                    let scale = FastFixed::<u64, 0>::from_raw(USER_PROCESSING_RATE_SCALE);
-                    let min =
-                        SchedProcessingRate::from(FastFixed::<u64, 0>::from_raw(entry.min) / scale);
-                    let max =
-                        SchedProcessingRate::from(FastFixed::<u64, 0>::from_raw(entry.max) / scale);
+                    let min = convert_user_rate_limit(entry.min);
+                    let max = convert_user_rate_limit(entry.max);
                     scheduler.user_set_processing_rate_limits(min, max);
 
                     // A rate change only needs to be evaluated for one active CPU in each domain.
-                    let cpu_mask = cpu_num_to_mask(entry.logical_cpu_number);
-                    let is_domain_handled = (cpus_for_handled_domains & cpu_mask) != 0;
-                    if scheduler.is_scheduler_active_locked()
-                        && scheduler.power_level_control_is_enabled()
-                        && !is_domain_handled
-                    {
-                        cpus_to_evaluate_updates |= cpu_mask;
-                        let domain_cpu_mask = scheduler.power_domain_cpus();
-                        cpus_for_handled_domains |= domain_cpu_mask;
-                    }
+                    record_domain_for_limit_update(
+                        entry.logical_cpu_number,
+                        scheduler.is_scheduler_active_locked(),
+                        &(*scheduler.tail_ptr()).power_state,
+                        &mut cpus_for_handled_domains,
+                        &mut cpus_to_evaluate_updates,
+                    );
                 }
             }
         }
@@ -1849,43 +1965,14 @@ impl Scheduler {
         // SAFETY: The caller holds `queue_lock_`, synchronizing access to `power_level_control`,
         // `power_state`, and exported processing rate state.
         unsafe {
-            let rate = (*state).power_level_control.updated_processing_rate;
-            let rate_changed = (*state).power_level_control.processing_rate != rate;
-            if (*state).power_level_control.is_processing_rate_update_pending() {
-                core::hint::cold_path();
-                (*state).power_level_control.has_pending_power_coefficient_update = false;
-                let power_state = &(*self.tail_ptr()).power_state;
-                (*state).power_level_control.active_power_coefficient_nw =
-                    power_state.active_power_coefficient_nw();
-                (*state).power_level_control.idle_power_nw = power_state.idle_power_nw();
-                let exported_changed = (*state).exported_processing_rate.load() != rate.raw_value();
-                if rate_changed {
-                    (*state).power_level_control.processing_rate = rate;
-                    (*state).power_level_control.processing_rate_reciprocal =
-                        SchedProcessingRate::from(SchedDuration::from_raw(1) / rate);
-                    if !self.power_level_control_is_enabled() {
-                        (*state).power_level_control.max_processing_rate = rate;
-                        let clamped_max =
-                            (*state).power_level_control.clamped_max_processing_rate();
-                        (*state).exported_max_processing_rate.store(clamped_max.raw_value());
-                    }
-                }
-                if exported_changed {
-                    (*state).exported_processing_rate.store(rate.raw_value());
-                    self.trace_processing_rate_now(rate);
-                }
-                return rate_changed;
-            }
-            false
+            update_processing_rate_in(
+                self.this_cpu(),
+                &(*self.tail_ptr()).power_state,
+                &mut (*state).power_level_control,
+                &(*state).exported_processing_rate,
+                &(*state).exported_max_processing_rate,
+            )
         }
-    }
-
-    /// Invokes [`Self::update_processing_rate`] under `queue_lock_` (for testing).
-    #[cfg(ktest)]
-    pub fn update_processing_rate_for_testing(&self) -> bool {
-        ksync::lock!(let _guard = self.queue_lock().lock_with(ksync::source_tag!()));
-        // SAFETY: `_guard` holds `self.queue_lock_`.
-        unsafe { self.update_processing_rate() }
     }
 
     /// Returns `true` if this CPU's idle/power thread has pending power work that

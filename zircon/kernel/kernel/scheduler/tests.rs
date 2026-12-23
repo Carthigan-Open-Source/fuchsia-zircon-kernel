@@ -21,21 +21,24 @@ mod tests {
         lookup_cpu_idle_placement_info, needs_migration_for_cpu, projected_fair_share,
         queue_time_from_load, should_steal_fair, target_cpu_mask_avoiding_deep_suspend,
     };
-    use super::super::power::PowerLevelControlState;
+    use super::super::power::{
+        PowerLevelControlState, apply_active_power_level_update, on_power_domain_set_updated_in,
+        update_processing_rate_in,
+    };
     use super::super::profile::{
         AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, K_MAX_DEADLINE_WEIGHT,
         NO_RESERVATION_CPU, RunQueueKind, SchedDeadlineParams, SchedulerState,
     };
     use super::super::{
-        Affine, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD, K_MINIMUM_FAIR_CAPACITY,
-        K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX, MAX_BANDWIDTH_RESERVATIONS,
-        MAX_OPP_DOWN_HYSTERESIS_US, PerCpu, QueueLockGuard, QueueLockIrqSaveGuard,
-        RustSchedulerState, SCHEDULER_QUEUE_LOCK_STRING_REG, SchedDuration, SchedProcessingRate,
-        SchedTime, SchedUtilization, SchedWeight, Scheduler, SchedulerQueueLockClass,
-        ScopedCpuDeepSuspend, ScopedCpuIdleState, Slope, UnblockType, ZX_TIME_INFINITE,
-        clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask, peek_cpu_idle_state,
-        peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms, sched_ns, sched_us,
-        set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states,
+        Affine, CpuIdlePowerCache, CpuIdleState, DEEP_IDLE_ACCOUNTING, K_DEFAULT_FAIR_PERIOD,
+        K_MINIMUM_FAIR_CAPACITY, K_RECIPROCAL_DEFAULT_FAIR_PERIOD, K_THREAD_UTILIZATION_MAX,
+        MAX_BANDWIDTH_RESERVATIONS, MAX_OPP_DOWN_HYSTERESIS_US, PerCpu, QueueLockGuard,
+        QueueLockIrqSaveGuard, RustSchedulerState, SCHEDULER_QUEUE_LOCK_STRING_REG, SchedDuration,
+        SchedProcessingRate, SchedTime, SchedUtilization, SchedWeight, Scheduler,
+        SchedulerQueueLockClass, ScopedCpuDeepSuspend, ScopedCpuIdleState, Slope, UnblockType,
+        ZX_TIME_INFINITE, clamp_opp_down_hysteresis_us, cpu_stats_get, peek_active_mask,
+        peek_cpu_idle_state, peek_deep_suspend_mask, pi_target_eligibility_enabled, sched_ms,
+        sched_ns, sched_us, set_cpu_idle_state, shallow_idle_energy_nj, snapshot_cpu_idle_states,
         thread_blocking_wait_queue, thread_get_lock, unblock_list_raw, unblock_raw,
         unblock_synchronous_raw,
     };
@@ -3065,7 +3068,7 @@ mod tests {
         let big_model = EnergyModel::create_from_config(&big_cfg, 1_000)?;
         let mid_domain = PowerDomain::create_for_test(0, mid_mask, mid_model)?;
         let big_domain = PowerDomain::create_for_test(1, big_mask, big_model)?;
-        PowerDomainSet::create(&[Some(mid_domain), Some(big_domain)])
+        PowerDomainSet::create(&mut [Some(mid_domain), Some(big_domain)])
     }
 
     /// Builds a two-domain (`mid_cpu` + `big_cpu`) `PowerDomainSet` backed by a test
@@ -3129,7 +3132,7 @@ mod tests {
         };
         let model = EnergyModel::create_from_config(&cfg, 1_000)?;
         let domain = PowerDomain::create_for_test(0, cpu_mask, model)?;
-        Ok(PowerDomainSet::create_for_test(Some(&domain)))
+        PowerDomainSet::create_for_test(domain)
     }
 
     /// Verifies `CpuIdleState` raw `u16` encoding round-trips and saturates above `256`.
@@ -4266,9 +4269,9 @@ mod tests {
             unittest::unwrap_ok!(PowerDomain::create_for_test(0, mid_mask as u64, mid_model));
         let big_dom =
             unittest::unwrap_ok!(PowerDomain::create_for_test(1, big_mask as u64, big_model));
-        let single_set = PowerDomainSet::create_for_test(Some(&smp_dom));
+        let single_set = unittest::unwrap_ok!(PowerDomainSet::create_for_test(smp_dom));
         let multi_set =
-            unittest::unwrap_ok!(PowerDomainSet::create(&[Some(mid_dom), Some(big_dom)]));
+            unittest::unwrap_ok!(PowerDomainSet::create(&mut [Some(mid_dom), Some(big_dom)]));
 
         let demand = fair_demand(ONE / 4, true);
         let load_half_rate = CandidateLoad {
@@ -4306,8 +4309,7 @@ mod tests {
         // `1_000_000`, with `domain_utilization = 0.5` registered via `PowerState`):
         // `(0.5 + 0.25) * 1_000_000 - 0.5 * 500_000 == 750_000 - 250_000 == 500_000 nW`.
         let mut ps = PowerState::new();
-        let mut set_for_ps = multi_set.clone();
-        ps.update_power_domain_set(&mut set_for_ps, big_cpu);
+        ps.init_domain(unittest::unwrap_some!(multi_set.find_by_cpu_num(big_cpu)));
         ps.update_utilization(SchedUtilization::from_raw(ONE / 2));
         // `ps` shares `big_dom` with `multi_set`; this is the `domain_utilization` used below.
         unittest::expect_eq!(
@@ -4649,8 +4651,9 @@ mod tests {
             interface == ControlInterface::ArmPsci && u32::try_from(control_argument).is_ok()
         };
 
-        // Pin to a fixed active CPU so all four fake `PowerDomainSet`s are constructed once
-        // outside the IRQ-disabled section.
+        // Pin to a fixed active CPU so local idle accounting tests run cleanly on `local_cpu`
+        // while all idle-state selection tests use purely local `PowerDomain`s and `AtomicU8`
+        // flags without mutating live scheduler power domains.
         // SAFETY: Called from normal thread context with no spinlocks held.
         let previous_affinity =
             unsafe { crate::kernel::thread::ThreadPtr::current().get_cpu_affinity() };
@@ -4721,37 +4724,248 @@ mod tests {
                 IdlePowerStateConfig { power_model: IdlePowerModel::ClockGated, ..c4_state },
             ],
         ));
-        let empty_set = PowerDomainSet::default();
+        let wfi_domain = wfi_only_set.find_by_cpu_num(local_cpu);
+        let deep_domain = deep_set.find_by_cpu_num(local_cpu);
+        let timer_stops_domain = timer_stops_set.find_by_cpu_num(local_cpu);
 
-        // Holds displaced `PowerDomainSet`s until after `_irqd` drops (re-enabling interrupts) and
-        // runs a cross-CPU `sync_exec` barrier before freeing them on every exit path, including
-        // early returns from `unwrap_some!`.
-        struct RetiredDomainSets {
-            sets: [Option<PowerDomainSet>; 5],
-            len: usize,
-        }
-        impl RetiredDomainSets {
-            const fn new() -> Self {
-                Self { sets: [const { None }; 5], len: 0 }
-            }
-            fn push(&mut self, set: PowerDomainSet) {
-                self.sets[self.len] = Some(set);
-                self.len += 1;
-            }
-        }
-        impl Drop for RetiredDomainSets {
-            fn drop(&mut self) {
-                if self.len > 0 {
-                    // SAFETY: Declared before `_irqd`, so interrupts are re-enabled before `Drop`
-                    // runs; synchronize across all CPUs before freeing retired `PowerDomainSet`s.
-                    unsafe {
-                        crate::kernel::mp::sync_exec(crate::kernel::mp::MpIpiTarget::All, 0, || {});
-                    }
-                }
-            }
-        }
-        let retired = core::cell::RefCell::new(RetiredDomainSets::new());
+        let cache = CpuIdlePowerCache::new();
+        let predictor = IdleWakeupPredictor::new();
 
+        // 1. Empty domain: no selectable deep idle state under either timer-stop mode.
+        cache.refresh_selectable_deep_idle(local_cpu, None, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    None,
+                    TimerStopSupport::Unsupported,
+                    20_000_000,
+                    &predictor,
+                    test_is_supported,
+                )
+                .is_none()
+        );
+
+        // 2. WFI-only domain: still no selectable deep idle state.
+        cache.refresh_selectable_deep_idle(local_cpu, wfi_domain, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    wfi_domain,
+                    TimerStopSupport::Unsupported,
+                    20_000_000,
+                    &predictor,
+                    test_is_supported,
+                )
+                .is_none()
+        );
+
+        // 3. Deep idle domain: `platform_is_idle_state_supported` matches
+        //    `platform_supports_cpu_idle()`, and with an injected support predicate selects [C2]
+        //    for 3 ms, [C3, C2] for 20 ms, and [C4, C3, C2] for 50 ms, latching each candidate's
+        //    steady-state idle power at selection time.
+        cache.refresh_selectable_deep_idle(
+            local_cpu,
+            deep_domain,
+            platform_is_idle_state_supported,
+        );
+        unittest::expect_eq!(
+            cache.has_selectable_deep_idle(TimerStopSupport::Unsupported),
+            platform_supports_cpu_idle()
+        );
+        unittest::expect_eq!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer),
+            platform_supports_cpu_idle()
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, deep_domain, test_is_supported);
+        unittest::expect_true!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        let c2_only = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            3_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c2_only.states.as_slice().len(), 1);
+        unittest::expect_eq!(c2_only.states.primary().state_index(), 1);
+        unittest::expect_true!(c2_only.power_nw_for_state(1) == Some(500_000));
+        unittest::expect_true!(c2_only.power_nw_for_state(0).is_none());
+        unittest::expect_true!(c2_only.power_nw_for_state(2).is_none());
+
+        let c3_chain = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            20_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c3_chain.states.as_slice().len(), 2);
+        unittest::expect_eq!(c3_chain.states.as_slice()[0].state_index(), 2);
+        unittest::expect_eq!(c3_chain.states.as_slice()[1].state_index(), 1);
+        unittest::expect_true!(c3_chain.power_nw_for_state(2) == Some(100_000));
+        unittest::expect_true!(c3_chain.power_nw_for_state(1) == Some(500_000));
+        unittest::expect_true!(c3_chain.power_nw_for_state(3).is_none());
+
+        // Under `Unsupported`, `LOCAL_TIMER_STOPS` C4 is excluded, leaving [C3, C2];
+        // `AlwaysOnWakeupTimer` forwards into the governor and includes C4.
+        let c4_excluded = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c4_excluded.states.as_slice().len(), 2);
+        unittest::expect_eq!(c4_excluded.states.as_slice()[0].state_index(), 2);
+        unittest::expect_eq!(c4_excluded.states.as_slice()[1].state_index(), 1);
+
+        let c4_chain = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        ));
+        unittest::expect_eq!(c4_chain.states.as_slice().len(), 3);
+        unittest::expect_eq!(c4_chain.states.as_slice()[0].state_index(), 3);
+        unittest::expect_eq!(c4_chain.states.as_slice()[1].state_index(), 2);
+        unittest::expect_eq!(c4_chain.states.as_slice()[2].state_index(), 1);
+        unittest::expect_true!(c4_chain.power_nw_for_state(3) == Some(20_000));
+
+        // 4. Platform-disabled state filtering and self-healing `cache` refresh: disabling C2
+        //    skips C2 while keeping the fast-path flags set (even on a short 100 us horizon where
+        //    C3 is still supported); disabling both `Unsupported` states (C2 and C3) clears
+        //    `SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT` while keeping `AlwaysOnWakeupTimer` (`C4`)
+        //    set; disabling all states clears both bits; refreshing restores both bits.
+        let skip_c2 = unittest::unwrap_some!(cache.select_idle_power_state(
+            local_cpu,
+            deep_domain,
+            TimerStopSupport::Unsupported,
+            20_000_000,
+            &predictor,
+            |_, arg| arg != TEST_C2_ARG,
+        ));
+        unittest::expect_eq!(skip_c2.states.as_slice().len(), 1);
+        unittest::expect_eq!(skip_c2.states.as_slice()[0].state_index(), 2);
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    deep_domain,
+                    TimerStopSupport::Unsupported,
+                    100_000,
+                    &predictor,
+                    |_, arg| arg != TEST_C2_ARG,
+                )
+                .is_none()
+        );
+        unittest::expect_true!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    deep_domain,
+                    TimerStopSupport::Unsupported,
+                    100_000,
+                    &predictor,
+                    |_, arg| arg != TEST_C2_ARG && arg != TEST_C3_ARG,
+                )
+                .is_none()
+        );
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        unittest::expect_true!(
+            cache
+                .select_idle_power_state(
+                    local_cpu,
+                    deep_domain,
+                    TimerStopSupport::AlwaysOnWakeupTimer,
+                    50_000_000,
+                    &predictor,
+                    |_, _| false,
+                )
+                .is_none()
+        );
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, deep_domain, test_is_supported);
+        unittest::expect_true!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+
+        // 5. `LOCAL_TIMER_STOPS`-only `ClockGated` domain: cached flags distinguish `Unsupported`
+        //    (`false`) from `AlwaysOnWakeupTimer` (`true`), selection latches the active OPP's
+        //    `static_power_nw` (`0` when active level is `None`, then `100_000 nW` at level 0),
+        //    and refreshing with `None` clears `AlwaysOnWakeupTimer` back to `false`.
+        cache.refresh_selectable_deep_idle(
+            local_cpu,
+            timer_stops_domain,
+            platform_is_idle_state_supported,
+        );
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_eq!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer),
+            platform_supports_cpu_idle()
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, timer_stops_domain, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+        cache.set_active_power_level(None);
+        let before_active_level = cache.select_idle_power_state(
+            local_cpu,
+            timer_stops_domain,
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        );
+        unittest::expect_true!(
+            before_active_level.and_then(|selected| selected.power_nw_for_state(1)) == Some(0)
+        );
+        cache.set_active_power_level(Some(0));
+        let latched_clock_gated = cache.select_idle_power_state(
+            local_cpu,
+            timer_stops_domain,
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            test_is_supported,
+        );
+        unittest::expect_true!(
+            latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1))
+                == Some(TEST_ACTIVE_LEVELS[0].static_power_nw)
+        );
+        cache.refresh_selectable_deep_idle(local_cpu, None, test_is_supported);
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_false!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+
+        // 6. Lock-free `complete_deep_idle`, consumer accounting swap, and
+        //    `reset_processor_idle_time` on `local_cpu` with interrupts disabled (preserving
+        //    pre-existing idle accounting and leaving power domains untouched).
         let mut acquired_irqd = None;
         for _ in 0..100 {
             let irqd = InterruptDisableGuard::new();
@@ -4773,7 +4987,6 @@ mod tests {
             // SAFETY: `local_cpu` is initialized and `_q` holds `queue_lock_`.
             unsafe { (*cpu_stats_get(local_cpu)).idle_energy_consumption_nj }
         };
-        let orig_active_level = sched.get_active_power_level();
         let (orig_idle_ns, orig_deep_ns, orig_deep_energy_nj, orig_idle_energy_nj) = {
             // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
             let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
@@ -4788,375 +5001,274 @@ mod tests {
                 )
             }
         };
+        let _restore_state = zr::defer(|| {
+            // SAFETY: Interrupts remain disabled on `local_cpu` (`_irqd` outlives this defer)
+            // and `queue_lock_` is not held.
+            unsafe {
+                let _q = QueueLockGuard::acquire((&raw const *sched).cast_mut());
+                (*sched.state.get()).processor_idle_time_ns.store(orig_idle_ns);
+                let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
+                accounting.time_ns.store(orig_deep_ns);
+                accounting.energy_nj.store(orig_deep_energy_nj);
+                (*cpu_stats_get(local_cpu)).idle_energy_consumption_nj = orig_idle_energy_nj;
+            }
+        });
 
-        let orig_domain_set = sched.exchange_power_domain_set(empty_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
+        macro_rules! expect_deep_accounting {
+            ($expected_time_ns:expr, $expected_energy_nj:expr) => {{
+                let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
+                unittest::expect_eq!(accounting.time_ns.load(), $expected_time_ns);
+                unittest::expect_eq!(accounting.energy_nj.load(), $expected_energy_nj);
+            }};
+        }
+
+        sched.reset_processor_idle_time();
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+        let energy_before = read_idle_energy_nj();
+
+        // Non-positive duration is a no-op.
+        sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(0));
+        sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(-100));
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+
+        // Shallow (`None`) adds `processor_idle_time_ns` without deep accounting.
+        sched.complete_deep_idle(None, SchedDuration::from_raw(250_000_000));
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 250_000_000);
+        expect_deep_accounting!(0, 0);
+        unittest::expect_eq!(read_idle_energy_nj(), energy_before);
+
+        // Deep (`Some(500_000)` for 0.5 s = 250_000 nJ, `Some(100_000)` for 0.5 s = 50_000 nJ,
+        // and `Some(0)` for 0.25 s = 0 nJ) accumulate lock-free (even while `queue_lock_` is
+        // held) without mutating `CpuStats` directly until `take_processor_idle_accounting`.
         {
-            let _restore_state = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired.borrow_mut().push(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
-                // SAFETY: Interrupts remain disabled on `local_cpu` (`_irqd` outlives this block)
-                // and `queue_lock_` is not held.
-                unsafe {
-                    let _q = QueueLockGuard::acquire((&raw const *sched).cast_mut());
-                    (*sched.state.get()).processor_idle_time_ns.store(orig_idle_ns);
-                    let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
-                    accounting.time_ns.store(orig_deep_ns);
-                    accounting.energy_nj.store(orig_deep_energy_nj);
-                    (*cpu_stats_get(local_cpu)).idle_energy_consumption_nj = orig_idle_energy_nj;
-                }
-            });
-
-            let predictor = IdleWakeupPredictor::new();
-            macro_rules! expect_deep_accounting {
-                ($expected_time_ns:expr, $expected_energy_nj:expr) => {{
-                    let accounting = DEEP_IDLE_ACCOUNTING[local_cpu as usize].get();
-                    unittest::expect_eq!(accounting.time_ns.load(), $expected_time_ns);
-                    unittest::expect_eq!(accounting.energy_nj.load(), $expected_energy_nj);
-                }};
-            }
-            // 1. Empty domain set: no selectable deep idle state under either timer-stop mode,
-            //    and `complete_deep_idle` accumulates lock-free without touching `CpuStats`
-            //    (drained and discarded by `update_estimated_energy_consumption` while power
-            //    control is disabled).
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        20_000_000,
-                        &predictor,
-                        test_is_supported,
-                    )
-                    .is_none()
-            });
-            sched.reset_processor_idle_time();
-            let empty_energy_before = read_idle_energy_nj();
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(500_000_000));
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 500_000_000);
-            expect_deep_accounting!(500_000_000, 250_000);
-            unittest::expect_eq!(read_idle_energy_nj(), empty_energy_before);
-            sched.reset_processor_idle_time();
-            expect_deep_accounting!(0, 0);
-
-            // 2. WFI-only domain set: still no selectable deep idle state.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(wfi_only_set));
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        20_000_000,
-                        &predictor,
-                        test_is_supported,
-                    )
-                    .is_none()
-            });
-
-            // 3. Deep idle domain set: live `exchange_power_domain_set` populates
-            //    `SELECTABLE_DEEP_IDLE_FLAGS` according to `platform_supports_cpu_idle()`, and
-            //    with an injected support predicate selects [C2] for 3 ms, [C3, C2] for 20 ms,
-            //    and [C4, C3, C2] for 50 ms, latching each candidate's steady-state idle power
-            //    at selection time.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(deep_set));
-            unittest::expect_eq!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported),
-                platform_supports_cpu_idle()
-            );
-            unittest::expect_eq!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer),
-                platform_supports_cpu_idle()
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unsafe { sched.refresh_selectable_deep_idle_flags_with(test_is_supported) };
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c2_only = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    3_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c2_only.states.as_slice().len(), 1);
-            unittest::expect_eq!(c2_only.states.primary().state_index(), 1);
-            unittest::expect_true!(c2_only.power_nw_for_state(1) == Some(500_000));
-            unittest::expect_true!(c2_only.power_nw_for_state(0).is_none());
-            unittest::expect_true!(c2_only.power_nw_for_state(2).is_none());
-
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c3_chain = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    20_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c3_chain.states.as_slice().len(), 2);
-            unittest::expect_eq!(c3_chain.states.as_slice()[0].state_index(), 2);
-            unittest::expect_eq!(c3_chain.states.as_slice()[1].state_index(), 1);
-            unittest::expect_true!(c3_chain.power_nw_for_state(2) == Some(100_000));
-            unittest::expect_true!(c3_chain.power_nw_for_state(1) == Some(500_000));
-            unittest::expect_true!(c3_chain.power_nw_for_state(3).is_none());
-
-            // Under `Unsupported`, `LOCAL_TIMER_STOPS` C4 is excluded, leaving [C3, C2];
-            // `AlwaysOnWakeupTimer` forwards into the governor and includes C4.
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c4_excluded = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c4_excluded.states.as_slice().len(), 2);
-            unittest::expect_eq!(c4_excluded.states.as_slice()[0].state_index(), 2);
-            unittest::expect_eq!(c4_excluded.states.as_slice()[1].state_index(), 1);
-
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let c4_chain = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::AlwaysOnWakeupTimer,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            });
-            unittest::expect_eq!(c4_chain.states.as_slice().len(), 3);
-            unittest::expect_eq!(c4_chain.states.as_slice()[0].state_index(), 3);
-            unittest::expect_eq!(c4_chain.states.as_slice()[1].state_index(), 2);
-            unittest::expect_eq!(c4_chain.states.as_slice()[2].state_index(), 1);
-            unittest::expect_true!(c4_chain.power_nw_for_state(3) == Some(20_000));
-
-            // 4. Lock-free `complete_deep_idle`, consumer accounting swap, and
-            //    `reset_processor_idle_time`:
-            sched.reset_processor_idle_time();
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-            let energy_before = read_idle_energy_nj();
-
-            // Non-positive duration is a no-op.
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(0));
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(-100));
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-
-            // Shallow (`None`) adds `processor_idle_time_ns` without deep accounting.
-            sched.complete_deep_idle(None, SchedDuration::from_raw(250_000_000));
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 250_000_000);
-            expect_deep_accounting!(0, 0);
-            unittest::expect_eq!(read_idle_energy_nj(), energy_before);
-
-            // Deep (`Some(500_000)` for 0.5 s = 250_000 nJ, `Some(100_000)` for 0.5 s = 50_000 nJ,
-            // and `Some(0)` for 0.25 s = 0 nJ) accumulate lock-free (even while `queue_lock_` is
-            // held) without mutating `CpuStats` directly until `take_processor_idle_accounting`.
-            {
-                // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
-                let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
-                sched.complete_deep_idle(
-                    c3_chain.power_nw_for_state(1),
-                    SchedDuration::from_raw(500_000_000),
-                );
-            }
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 750_000_000);
-            expect_deep_accounting!(500_000_000, 250_000);
-            unittest::expect_eq!(read_idle_energy_nj(), energy_before);
+            // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
+            let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
             sched.complete_deep_idle(
-                c3_chain.power_nw_for_state(2),
+                c3_chain.power_nw_for_state(1),
                 SchedDuration::from_raw(500_000_000),
-            );
-            expect_deep_accounting!(1_000_000_000, 300_000);
-            // A 0 nW deep state still increments deep idle time so it is not billed as WFI.
-            sched.complete_deep_idle(Some(0), SchedDuration::from_raw(250_000_000));
-            expect_deep_accounting!(1_250_000_000, 300_000);
-
-            // Consumer accounting swaps total time, deep time, and deep energy to 0 so the shallow
-            // remainder (0.25 s at 1_000_000 nW = 250_000 nJ) combines cleanly with deep energy
-            // (300_000 nJ) without double-counting or leaking into the next window.
-            let (taken_idle, taken_deep, taken_deep_energy) = {
-                // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
-                let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
-                // SAFETY: `_q` holds `queue_lock_` exclusively.
-                unsafe { sched.take_processor_idle_accounting() }
-            };
-            unittest::expect_eq!(taken_idle.raw_value(), 1_500_000_000);
-            unittest::expect_eq!(taken_deep, 1_250_000_000);
-            unittest::expect_eq!(taken_deep_energy, 300_000);
-            unittest::expect_eq!(
-                shallow_idle_energy_nj(taken_idle.raw_value(), taken_deep, 1_000_000),
-                250_000
-            );
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-
-            // `reset_processor_idle_time` also clears total idle time, deep time, and deep energy.
-            sched.complete_deep_idle(Some(500_000), SchedDuration::from_raw(4_000_000));
-            sched.reset_processor_idle_time();
-            unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
-            expect_deep_accounting!(0, 0);
-
-            // 5. Platform-disabled state filtering and self-healing `SELECTABLE_DEEP_IDLE_FLAGS`
-            //    refresh: disabling C2 skips C2 while keeping the fast-path flags set (even on a
-            //    short 100 us horizon where C3 is still supported); disabling both `Unsupported`
-            //    states (C2 and C3) clears `SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT` while keeping
-            //    `AlwaysOnWakeupTimer` (`C4`) set; disabling all states clears both bits;
-            //    `refresh_selectable_deep_idle_flags_with` re-evaluates and restores both bits.
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let skip_c2 = unittest::unwrap_some!(unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::Unsupported,
-                    20_000_000,
-                    &predictor,
-                    |_, arg| arg != TEST_C2_ARG,
-                )
-            });
-            unittest::expect_eq!(skip_c2.states.as_slice().len(), 1);
-            unittest::expect_eq!(skip_c2.states.as_slice()[0].state_index(), 2);
-            // Short horizon with C2 disabled and C3 still supported leaves `Unsupported` bit set.
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        100_000,
-                        &predictor,
-                        |_, arg| arg != TEST_C2_ARG,
-                    )
-                    .is_none()
-            });
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::Unsupported,
-                        100_000,
-                        &predictor,
-                        |_, arg| arg != TEST_C2_ARG && arg != TEST_C3_ARG,
-                    )
-                    .is_none()
-            });
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unittest::expect_true!(unsafe {
-                sched
-                    .select_idle_power_state(
-                        TimerStopSupport::AlwaysOnWakeupTimer,
-                        50_000_000,
-                        &predictor,
-                        |_, _| false,
-                    )
-                    .is_none()
-            });
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unsafe { sched.refresh_selectable_deep_idle_flags_with(test_is_supported) };
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-
-            // 6. `LOCAL_TIMER_STOPS`-only `ClockGated` domain set: cached flags distinguish
-            //    `Unsupported` (`false`) from `AlwaysOnWakeupTimer` (`true`), selection latches
-            //    the active OPP's `static_power_nw` (`0` before `update_active_power_level`, then
-            //    `100_000 nW` at level 0), and swapping back to an empty domain set clears
-            //    `AlwaysOnWakeupTimer` back to `false`.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(timer_stops_set));
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_eq!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer),
-                platform_supports_cpu_idle()
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            unsafe { sched.refresh_selectable_deep_idle_flags_with(test_is_supported) };
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_true!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
-            );
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let before_active_level = unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::AlwaysOnWakeupTimer,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            };
-            unittest::expect_true!(
-                before_active_level.and_then(|selected| selected.power_nw_for_state(1)) == Some(0)
-            );
-            unittest::expect_true!(sched.update_active_power_level(0).is_ok());
-            // SAFETY: Interrupts are disabled and `queue_lock_` is not held.
-            let latched_clock_gated = unsafe {
-                sched.select_idle_power_state(
-                    TimerStopSupport::AlwaysOnWakeupTimer,
-                    50_000_000,
-                    &predictor,
-                    test_is_supported,
-                )
-            };
-            unittest::expect_true!(
-                latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1))
-                    == Some(TEST_ACTIVE_LEVELS[0].static_power_nw)
-            );
-            sched.complete_deep_idle(
-                latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1)),
-                SchedDuration::from_raw(500_000_000),
-            );
-            expect_deep_accounting!(500_000_000, 50_000);
-            sched.reset_processor_idle_time();
-
-            // Clearing back to an empty domain set transitions `AlwaysOnWakeupTimer` from `true`
-            // back to `false`.
-            retired.borrow_mut().push(sched.exchange_power_domain_set(PowerDomainSet::default()));
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::Unsupported)
-            );
-            unittest::expect_false!(
-                sched.has_selectable_deep_idle_state(TimerStopSupport::AlwaysOnWakeupTimer)
             );
         }
-        // `_restore_state` already restored the original domain set and accounting, `_irqd` drops
-        // next (re-enabling interrupts), and `retired` then runs `mp::sync_exec` before freeing.
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 750_000_000);
+        expect_deep_accounting!(500_000_000, 250_000);
+        unittest::expect_eq!(read_idle_energy_nj(), energy_before);
+        sched.complete_deep_idle(
+            c3_chain.power_nw_for_state(2),
+            SchedDuration::from_raw(500_000_000),
+        );
+        expect_deep_accounting!(1_000_000_000, 300_000);
+        // A 0 nW deep state still increments deep idle time so it is not billed as WFI.
+        sched.complete_deep_idle(Some(0), SchedDuration::from_raw(250_000_000));
+        expect_deep_accounting!(1_250_000_000, 300_000);
+
+        // Consumer accounting swaps total time, deep time, and deep energy to 0 so the shallow
+        // remainder (0.25 s at 1_000_000 nW = 250_000 nJ) combines cleanly with deep energy
+        // (300_000 nJ) without double-counting or leaking into the next window.
+        let (taken_idle, taken_deep, taken_deep_energy) = {
+            // SAFETY: Interrupts are disabled on `local_cpu` and `queue_lock_` is not held.
+            let _q = unsafe { QueueLockGuard::acquire((&raw const *sched).cast_mut()) };
+            // SAFETY: `_q` holds `queue_lock_` exclusively.
+            unsafe { sched.take_processor_idle_accounting() }
+        };
+        unittest::expect_eq!(taken_idle.raw_value(), 1_500_000_000);
+        unittest::expect_eq!(taken_deep, 1_250_000_000);
+        unittest::expect_eq!(taken_deep_energy, 300_000);
+        unittest::expect_eq!(
+            shallow_idle_energy_nj(taken_idle.raw_value(), taken_deep, 1_000_000),
+            250_000
+        );
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+
+        // ClockGated deep state energy accumulation (100_000 nW * 0.5 s = 50_000 nJ).
+        sched.complete_deep_idle(
+            latched_clock_gated.and_then(|selected| selected.power_nw_for_state(1)),
+            SchedDuration::from_raw(500_000_000),
+        );
+        expect_deep_accounting!(500_000_000, 50_000);
+
+        // `reset_processor_idle_time` also clears total idle time, deep time, and deep energy.
+        sched.reset_processor_idle_time();
+        unittest::expect_eq!(sched.processor_idle_time().raw_value(), 0);
+        expect_deep_accounting!(0, 0);
+    }
+
+    /// Verifies domain-init idle-cache refresh, OPP cache publication, and rate/coeff latching.
+    #[test]
+    fn test_power_domain_init_and_rate_latch_wiring() {
+        use crate::kernel::relaxed_atomic::RelaxedAtomicI64;
+        use crate::power_management::{
+            ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
+            IdlePowerStateConfig, IdleStateFlags, IdleWakeupPredictor, PowerDomain,
+            PowerDomainConfig, PowerState, TimerStopSupport,
+        };
+
+        const TEST_C2_ARG: u64 = 0x101;
+        const ACTIVE_LEVELS: [ActivePowerLevelConfig<'static>; 2] = [
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 500,
+                frequency_khz: 500_000,
+                active_power_nw: 250_000,
+                static_power_nw: 80_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 0,
+                diagnostic_name: "low",
+            },
+            ActivePowerLevelConfig {
+                options: 0,
+                processing_rate: 1000,
+                frequency_khz: 1_000_000,
+                active_power_nw: 1_200_000,
+                static_power_nw: 300_000,
+                control_interface: ControlInterface::CpuDriver,
+                control_argument: 1,
+                diagnostic_name: "high",
+            },
+        ];
+        const IDLE_STATES: [IdlePowerStateConfig<'static>; 2] = [
+            IdlePowerStateConfig { diagnostic_name: "WFI", ..IdlePowerStateConfig::ARM_WFI },
+            IdlePowerStateConfig {
+                power_model: IdlePowerModel::ClockGated,
+                entry_latency_ns: 20_000,
+                exit_latency_ns: 20_000,
+                min_residency_ns: 200_000,
+                scope_cpu_mask: 0,
+                flags: IdleStateFlags::LOCAL_TIMER_STOPS,
+                control_interface: ControlInterface::ArmPsci,
+                control_argument: TEST_C2_ARG,
+                diagnostic_name: "C2",
+            },
+        ];
+
+        let cpu = 0u32;
+        let cfg = PowerDomainConfig {
+            domain_id: 1,
+            cpu_mask: 1u64 << cpu,
+            active_levels: &ACTIVE_LEVELS,
+            idle_states: &IDLE_STATES,
+            active_transitions: &[],
+        };
+        let model = unittest::unwrap_ok!(EnergyModel::create_from_config(&cfg, 1000));
+        let domain = unittest::unwrap_ok!(PowerDomain::create_for_test(1, cfg.cpu_mask, model));
+        let mut power_state = PowerState::new();
+        power_state.init_domain(&domain);
+        let mut plc = PowerLevelControlState::new();
+        let exported_rate = RelaxedAtomicI64::new(0);
+        let exported_max_rate = RelaxedAtomicI64::new(0);
+        let cache = CpuIdlePowerCache::new();
+        let predictor = IdleWakeupPredictor::new();
+
+        // 1. `on_power_domain_set_updated_in` initializes `plc`, notifies `on_idle_states_updated`,
+        //    and populates `CpuIdlePowerCache`'s selectable deep-idle flags.
+        let mut notified_cpu = u32::MAX;
+        let mut notified_len = 0usize;
+        on_power_domain_set_updated_in(
+            cpu,
+            &power_state,
+            &mut plc,
+            (&exported_rate, &exported_max_rate),
+            Some(&cache),
+            |c, states| {
+                notified_cpu = c;
+                notified_len = states.len();
+            },
+            |_, arg| arg == TEST_C2_ARG,
+        );
+        unittest::expect_eq!(notified_cpu, cpu);
+        unittest::expect_eq!(notified_len, IDLE_STATES.len());
+        unittest::expect_eq!(
+            plc.max_processing_rate.raw_value(),
+            power_state.max_processing_rate().raw_value()
+        );
+        unittest::expect_eq!(
+            exported_max_rate.load(),
+            plc.clamped_max_processing_rate().raw_value()
+        );
+        unittest::expect_false!(cache.has_selectable_deep_idle(TimerStopSupport::Unsupported));
+        unittest::expect_true!(
+            cache.has_selectable_deep_idle(TimerStopSupport::AlwaysOnWakeupTimer)
+        );
+
+        // 2. `apply_active_power_level_update` publishes the new active level into `cache` so
+        //    `ClockGated` deep-idle selection immediately observes the OPP's `static_power_nw`.
+        let (outcome0, _) = unittest::unwrap_ok!(apply_active_power_level_update(
+            &mut power_state,
+            &mut plc,
+            &exported_rate,
+            Some(&cache),
+            0,
+            true,
+        ));
+        unittest::expect_true!(outcome0.level_changed);
+        unittest::expect_true!(outcome0.needs_reschedule);
+        let sel0 = cache.select_idle_power_state(
+            cpu,
+            Some(&domain),
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            |_, arg| arg == TEST_C2_ARG,
+        );
+        unittest::expect_true!(
+            sel0.and_then(|s| s.power_nw_for_state(1)) == Some(ACTIVE_LEVELS[0].static_power_nw)
+        );
+
+        // 3. `update_processing_rate_in` with `power_state.is_enabled() == true` latches the
+        //    active and idle power coefficients and rate without overwriting `max_processing_rate`.
+        let orig_max = plc.max_processing_rate;
+        let updated0 = update_processing_rate_in(
+            cpu,
+            &power_state,
+            &mut plc,
+            &exported_rate,
+            &exported_max_rate,
+        );
+        unittest::expect_true!(updated0);
+        unittest::expect_false!(plc.has_pending_power_coefficient_update);
+        unittest::expect_eq!(
+            plc.active_power_coefficient_nw,
+            power_state.active_power_coefficient_nw()
+        );
+        unittest::expect_eq!(plc.idle_power_nw, ACTIVE_LEVELS[0].static_power_nw);
+        unittest::expect_eq!(plc.max_processing_rate.raw_value(), orig_max.raw_value());
+
+        // Transition to OPP 1 and verify both cache static power and latched coefficients update.
+        let (outcome1, _) = unittest::unwrap_ok!(apply_active_power_level_update(
+            &mut power_state,
+            &mut plc,
+            &exported_rate,
+            Some(&cache),
+            1,
+            true,
+        ));
+        unittest::expect_true!(outcome1.level_changed);
+        let sel1 = cache.select_idle_power_state(
+            cpu,
+            Some(&domain),
+            TimerStopSupport::AlwaysOnWakeupTimer,
+            50_000_000,
+            &predictor,
+            |_, arg| arg == TEST_C2_ARG,
+        );
+        unittest::expect_true!(
+            sel1.and_then(|s| s.power_nw_for_state(1)) == Some(ACTIVE_LEVELS[1].static_power_nw)
+        );
+        let updated1 = update_processing_rate_in(
+            cpu,
+            &power_state,
+            &mut plc,
+            &exported_rate,
+            &exported_max_rate,
+        );
+        unittest::expect_true!(updated1);
+        unittest::expect_eq!(
+            plc.active_power_coefficient_nw,
+            power_state.active_power_coefficient_nw()
+        );
+        unittest::expect_eq!(plc.idle_power_nw, ACTIVE_LEVELS[1].static_power_nw);
+        unittest::expect_eq!(plc.max_processing_rate.raw_value(), orig_max.raw_value());
     }
 
     /// Verifies PI base-profile updates drop `queue_lock_` before rescheduling.

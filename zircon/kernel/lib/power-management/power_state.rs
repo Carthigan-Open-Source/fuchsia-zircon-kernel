@@ -9,10 +9,9 @@
 use core::mem::{align_of, size_of};
 use core::sync::atomic::Ordering;
 
-use fbl::RefPtr;
 use zx_status::Status;
 
-use super::energy_model::{POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain, PowerDomainSet};
+use super::energy_model::{POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain};
 pub use super::power_level_controller::PowerLevelUpdateRequest;
 use super::{ProcessingRate, Utilization};
 
@@ -23,12 +22,12 @@ use super::{ProcessingRate, Utilization};
 /// lock associated with the owning processor.
 #[repr(C)]
 #[derive(Default)]
-pub struct PowerState {
-    /// The power domain set configured for this processor.
-    power_domain_set: PowerDomainSet,
+pub struct PowerState<'a> {
+    /// The power domain the processor belongs to (write-once during initialization).
+    domain: Option<&'a PowerDomain>,
 
-    /// The power domain the processor belongs to.
-    domain: Option<RefPtr<PowerDomain>>,
+    /// The current normalized utilization of the processor.
+    normalized_utilization: Utilization,
 
     /// The 0-based active power level index (`0..active_levels().len()`) when the processor is
     /// actively running.
@@ -40,62 +39,41 @@ pub struct PowerState {
     /// The 0-based idle state index (`0..idle_states().len()`) for this processor (`0` = shallowest
     /// idle state, typically WFI).
     idle_state_index: u8,
-
-    /// The current normalized utilization of the processor.
-    normalized_utilization: Utilization,
 }
 
-zr::static_assert!(size_of::<PowerState>() == 56);
-zr::static_assert!(align_of::<PowerState>() == 8);
+zr::static_assert!(size_of::<PowerState<'static>>() == 24);
+zr::static_assert!(align_of::<PowerState<'static>>() == 8);
 
-impl PowerState {
+impl<'a> PowerState<'a> {
     /// Creates a new default `PowerState`.
     #[inline]
     pub const fn new() -> Self {
         Self {
-            power_domain_set: PowerDomainSet::new(),
             domain: None,
+            normalized_utilization: Utilization::from_raw(0),
             active_power_level: None,
             desired_active_power_level: None,
             idle_state_index: 0,
-            normalized_utilization: Utilization::from_raw(0),
         }
     }
 
     /// Returns true if the power domain is set.
     #[inline]
     pub const fn is_enabled(&self) -> bool {
-        self.domain().is_some()
+        self.domain.is_some()
     }
 
     /// Domain the PowerState is being modeled after. Returns `None` if there is
     /// no power domain configured for processor owning this power state.
     #[inline]
-    pub const fn domain(&self) -> &Option<RefPtr<PowerDomain>> {
-        &self.domain
+    pub const fn domain(&self) -> Option<&'a PowerDomain> {
+        self.domain
     }
 
     /// Returns the id of the domain this power state belongs to.
     #[inline]
     pub fn domain_id(&self) -> Option<u32> {
-        if let Some(domain) = self.domain() {
-            return Some(domain.id());
-        }
-        None
-    }
-
-    /// Returns whether the domain's controller is serving requests. Returns false if there is no
-    /// domain.
-    #[inline]
-    pub fn is_serving(&self) -> bool {
-        self.domain().as_ref().is_some_and(|domain| domain.controller().is_serving())
-    }
-
-    /// Returns whether the kernel scheduler should send power level update requests through the
-    /// control interface to handle utilization changes.
-    #[inline]
-    pub fn scheduler_control_enabled(&self) -> bool {
-        self.domain().as_ref().is_some_and(|domain| domain.scheduler_control_enabled())
+        self.domain.map(PowerDomain::id)
     }
 
     /// Returns the 0-based active power level index when the processor is not idle.
@@ -121,7 +99,7 @@ impl PowerState {
     /// there is no active power level or no domain is set.
     #[inline]
     pub fn active_power_coefficient_nw(&self) -> u64 {
-        if let (Some(domain), Some(active_power_level)) = (self.domain(), self.active_power_level) {
+        if let (Some(domain), Some(active_power_level)) = (self.domain, self.active_power_level) {
             return domain.model().active_levels()[active_power_level as usize].active_power_nw();
         }
         0
@@ -133,7 +111,7 @@ impl PowerState {
     /// `None`.
     #[inline]
     pub fn idle_power_nw(&self) -> u64 {
-        if let Some(domain) = self.domain() {
+        if let Some(domain) = self.domain {
             return domain.model().idle_power_nw(
                 self.idle_state_index as usize,
                 self.active_power_level.map(usize::from),
@@ -145,7 +123,7 @@ impl PowerState {
     /// Returns true if the given 0-based power level index is a valid active power level.
     #[inline]
     pub fn is_valid_active_power_level(&self, power_level: u8) -> bool {
-        if let Some(domain) = self.domain() {
+        if let Some(domain) = self.domain {
             return (power_level as usize) < domain.model().active_levels().len();
         }
         false
@@ -154,7 +132,7 @@ impl PowerState {
     /// Returns the processing rate of the fastest power level in this domain.
     #[inline]
     pub fn max_processing_rate(&self) -> ProcessingRate {
-        if let Some(domain) = self.domain() {
+        if let Some(domain) = self.domain {
             return domain.model().max_processing_rate();
         }
         ProcessingRate::from_raw(0)
@@ -164,7 +142,7 @@ impl PowerState {
     /// active power level or no domain is set.
     #[inline]
     pub fn active_processing_rate(&self) -> ProcessingRate {
-        if let (Some(domain), Some(active_power_level)) = (self.domain(), self.active_power_level) {
+        if let (Some(domain), Some(active_power_level)) = (self.domain, self.active_power_level) {
             return domain.model().active_levels()[active_power_level as usize].processing_rate();
         }
         ProcessingRate::from_raw(0)
@@ -176,7 +154,7 @@ impl PowerState {
     /// is set.
     #[inline]
     pub fn preceding_active_processing_rate(&self) -> ProcessingRate {
-        if let (Some(domain), Some(active_power_level)) = (self.domain(), self.active_power_level) {
+        if let (Some(domain), Some(active_power_level)) = (self.domain, self.active_power_level) {
             let index = active_power_level as usize;
             if index > 0 {
                 return domain.model().active_levels()[index - 1].processing_rate();
@@ -196,7 +174,7 @@ impl PowerState {
     /// desired level if set, otherwise the current active level).
     #[inline]
     pub fn target_processing_rate(&self) -> ProcessingRate {
-        if let Some(domain) = self.domain()
+        if let Some(domain) = self.domain
             && let Some(level) = self.target_active_power_level()
         {
             return domain.model().active_levels()[level as usize].processing_rate();
@@ -209,7 +187,7 @@ impl PowerState {
     /// power level).
     #[inline]
     pub fn preceding_target_processing_rate(&self) -> ProcessingRate {
-        if let Some(domain) = self.domain()
+        if let Some(domain) = self.domain
             && let Some(level) = self.target_active_power_level()
         {
             let index = level as usize;
@@ -224,7 +202,7 @@ impl PowerState {
     /// preceding it (i.e. is not the lowest active power level).
     #[inline]
     pub fn has_preceding_target_power_level(&self) -> bool {
-        if self.domain().is_some()
+        if self.domain.is_some()
             && let Some(level) = self.target_active_power_level()
         {
             return level > 0;
@@ -241,56 +219,40 @@ impl PowerState {
     /// Returns the total normalized utilization of the domain this processor belongs to.
     #[inline]
     pub fn total_normalized_utilization(&self) -> Utilization {
-        if let Some(domain) = self.domain() {
+        if let Some(domain) = self.domain {
             return domain.total_normalized_utilization();
         }
         Utilization::from_raw(0)
     }
 
-    /// Updates the power domain set and associates this power state with the domain in the set
-    /// matching the given CPU number, swapping `power_domain_set` with the previous power domain
-    /// set in place.
-    pub fn update_power_domain_set(&mut self, power_domain_set: &mut PowerDomainSet, cpu_num: u32) {
-        let domain = power_domain_set.find_by_cpu_num(cpu_num).cloned();
-
-        if let Some(current_domain) = &self.domain {
-            // Relaxed suffices: domain utilization sum is a standalone heuristic metric that does
-            // not synchronize other memory accesses.
-            current_domain
-                .total_normalized_utilization_atomic()
-                .fetch_sub(self.normalized_utilization.raw_value(), Ordering::Relaxed);
-        }
+    /// Associates this power state with `domain` once during initialization, querying the
+    /// controller's initial active power level and transferring any already-accumulated
+    /// processor utilization into the domain total.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a power domain has already been initialized on this `PowerState`.
+    pub fn init_domain(&mut self, domain: &'a PowerDomain) {
+        assert!(self.domain.is_none(), "PowerState domain already initialized");
 
         self.active_power_level = None;
         self.desired_active_power_level = None;
         self.idle_state_index = 0;
-        self.domain = domain;
+        self.domain = Some(domain);
 
-        if let Some(domain) = &self.domain {
-            let control_argument_result = domain.controller().get_current_power_level(domain.id());
-            if let Ok(control_argument) = control_argument_result {
-                let level = domain.model().find_active_power_level(
-                    domain.controller().control_interface(),
-                    control_argument,
-                );
-                self.active_power_level = level;
-                self.desired_active_power_level = level;
-            }
-
-            // Relaxed suffices: domain utilization sum is a standalone heuristic metric that does
-            // not synchronize other memory accesses.
-            domain
-                .total_normalized_utilization_atomic()
-                .fetch_add(self.normalized_utilization.raw_value(), Ordering::Relaxed);
+        if let Ok(control_argument) = domain.controller().get_current_power_level(domain.id()) {
+            let level = domain
+                .model()
+                .find_active_power_level(domain.controller().control_interface(), control_argument);
+            self.active_power_level = level;
+            self.desired_active_power_level = level;
         }
 
-        core::mem::swap(power_domain_set, &mut self.power_domain_set);
-    }
-
-    /// Returns the power domain set configured for this processor.
-    #[inline]
-    pub const fn power_domain_set(&self) -> &PowerDomainSet {
-        &self.power_domain_set
+        // Relaxed suffices: domain utilization sum is a standalone heuristic metric that does
+        // not synchronize other memory accesses.
+        domain
+            .total_normalized_utilization_atomic()
+            .fetch_add(self.normalized_utilization.raw_value(), Ordering::Relaxed);
     }
 
     /// Posts a request to transition the power domain associated with this power state to a given
@@ -306,9 +268,7 @@ impl PowerState {
         cpu_num: u32,
         active_power_level: u8,
     ) -> Option<PowerLevelUpdateRequest> {
-        let Some(domain) = &self.domain else {
-            return None;
-        };
+        let domain = self.domain?;
 
         self.active_power_level?;
 
@@ -342,7 +302,7 @@ impl PowerState {
     /// Updates the 0-based active power level of this power state. Typically called in response to
     /// the power level controller completing a power level transition request.
     pub fn update_active_power_level(&mut self, level: u8) -> Result<(), Status> {
-        let Some(domain) = &self.domain else {
+        let Some(domain) = self.domain else {
             return Err(Status::BAD_STATE);
         };
 
@@ -361,7 +321,7 @@ impl PowerState {
     /// Update the utilization of this processor and the total utilization of its domain.
     #[inline]
     pub fn update_utilization(&mut self, utilization_delta: Utilization) -> Utilization {
-        if let Some(domain) = self.domain() {
+        if let Some(domain) = self.domain {
             // Relaxed suffices: domain utilization sum is a standalone heuristic metric that does
             // not synchronize other memory accesses.
             domain
@@ -376,12 +336,11 @@ impl PowerState {
 /// Unit tests for per-processor power state tracking.
 #[cfg(all(test, feature = "userspace"))]
 mod tests {
-    use fbl::RefPtr;
     use zx_status::Status;
 
     use super::super::energy_model::{
         ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerStateConfig, IdleStateFlags,
-        POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain, PowerDomainConfig, PowerDomainSet,
+        POWER_LEVEL_OPTIONS_DOMAIN_INDEPENDENT, PowerDomain, PowerDomainConfig,
     };
     use super::super::power_level_controller::TestPowerLevelController;
     use super::super::{ControlInterface, ProcessingRate, Utilization};
@@ -410,16 +369,12 @@ mod tests {
         mask
     }
 
-    fn make_power_domain_helper(id: u32, cpus: &[u32]) -> RefPtr<PowerDomain> {
+    fn make_power_domain_helper(id: u32, cpus: &[u32]) -> PowerDomain {
         let model = EnergyModel::create_for_test(DEFAULT_IDLE_STATES, DEFAULT_ACTIVE_POWER_LEVELS);
         make_power_domain_with_model(id, model, cpus)
     }
 
-    fn make_power_domain_with_model(
-        id: u32,
-        model: EnergyModel,
-        cpus: &[u32],
-    ) -> RefPtr<PowerDomain> {
+    fn make_power_domain_with_model(id: u32, model: EnergyModel, cpus: &[u32]) -> PowerDomain {
         PowerDomain::create_for_test(id, make_cpu_mask(cpus), model).expect("valid power domain")
     }
 
@@ -427,16 +382,21 @@ mod tests {
         domain.controller().as_test()
     }
 
-    /// Creates a [`PowerState`] attached to the standard transition-test domain, optionally
-    /// initializing its active power level.
-    fn make_transition_state(initial_active_level: Option<u8>) -> PowerState {
+    /// Creates the standard transition-test [`PowerDomain`].
+    fn make_transition_domain() -> PowerDomain {
         let energy_model =
             EnergyModel::create_for_test(DEFAULT_IDLE_STATES, ACTIVE_LEVELS as usize);
-        let domain = make_power_domain_with_model(MODEL_ID, energy_model, &[0, 1, 2, 3, 4, 5]);
+        make_power_domain_with_model(MODEL_ID, energy_model, &[0, 1, 2, 3, 4, 5])
+    }
 
+    /// Creates a [`PowerState`] attached to `domain`, optionally initializing its active level.
+    fn make_transition_state<'a>(
+        domain: &'a PowerDomain,
+        initial_active_level: Option<u8>,
+    ) -> PowerState<'a> {
         let mut state = PowerState::new();
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
-        assert!(state.domain().as_ref().is_some_and(|d| RefPtr::ptr_eq(d, &domain)));
+        state.init_domain(domain);
+        assert!(state.domain().is_some_and(|d| core::ptr::eq(d, domain)));
         if let Some(level) = initial_active_level {
             assert_eq!(state.update_active_power_level(level), Ok(()));
         }
@@ -450,7 +410,6 @@ mod tests {
         assert!(state.domain().is_none());
         assert!(!state.is_enabled());
         assert!(state.domain_id().is_none());
-        assert!(!state.is_serving());
         assert!(state.active_power_level().is_none());
         assert!(state.desired_active_power_level().is_none());
         assert_eq!(state.active_power_coefficient_nw(), 0);
@@ -459,21 +418,35 @@ mod tests {
         assert_eq!(state.normalized_utilization(), ZERO_UTILIZATION);
     }
 
-    /// Verifies that updating the power domain set installs the domain and clears power levels.
+    /// Verifies that initializing the power domain installs the model and leaves levels unset when
+    /// the controller does not report an initial OPP.
     #[test]
-    fn update_domain_sets_model() {
+    fn init_domain_sets_model() {
         let domain = make_power_domain_helper(MODEL_ID, &[0, 1, 2, 3, 4, 5]);
 
         let mut state = PowerState::new();
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
+        state.init_domain(&domain);
 
-        assert!(state.domain().as_ref().is_some_and(|d| RefPtr::ptr_eq(d, &domain)));
+        assert!(state.domain().is_some_and(|d| core::ptr::eq(d, &domain)));
         assert_eq!(state.domain_id(), Some(MODEL_ID));
         assert!(state.active_power_level().is_none());
         assert!(state.desired_active_power_level().is_none());
         assert_eq!(state.active_power_coefficient_nw(), 0);
         // Clock-gated WFI without a known active OPP reports 0 nW.
         assert_eq!(state.idle_power_nw(), 0);
+    }
+
+    /// Verifies that initializing a domain queries the controller's current power level.
+    #[test]
+    fn init_domain_queries_controller_power_level() {
+        let domain = make_power_domain_helper(MODEL_ID, &[0, 1, 2, 3, 4, 5]);
+        test_controller(&domain).set_current_power_level(Some(1));
+
+        let mut state = PowerState::new();
+        state.init_domain(&domain);
+        assert!(state.domain().is_some_and(|d| core::ptr::eq(d, &domain)));
+        assert_eq!(state.active_power_level(), Some(1));
+        assert_eq!(state.desired_active_power_level(), Some(1));
     }
 
     /// Verifies that idle power tracks active static power and reports 0 nW with no idle states.
@@ -483,7 +456,7 @@ mod tests {
         let domain = make_power_domain_with_model(MODEL_ID, energy_model, &[0, 1]);
 
         let mut state = PowerState::new();
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
+        state.init_domain(&domain);
 
         // State 0 is ClockGated WFI: `idle_power_nw()` tracks the active OPP's `static_power_nw`.
         assert_eq!(state.update_active_power_level(0), Ok(()));
@@ -498,50 +471,10 @@ mod tests {
         let empty_idle_model = EnergyModel::create_for_test(0, ACTIVE_LEVELS as usize);
         let empty_idle_domain =
             make_power_domain_with_model(MODEL_ID + 1, empty_idle_model, &[0, 1]);
-        state.update_power_domain_set(
-            &mut PowerDomainSet::create_for_test(Some(&empty_idle_domain)),
-            0,
-        );
-        assert_eq!(state.update_active_power_level(3), Ok(()));
-        assert_eq!(state.idle_power_nw(), 0);
-    }
-
-    /// Verifies replacing a domain with the same model ID queries the new controller's level.
-    #[test]
-    fn update_domain_keeps_power_level_when_same_model_id() {
-        let domain = make_power_domain_helper(MODEL_ID, &[0, 1, 2, 3, 4, 5]);
-        let domain2 = make_power_domain_helper(MODEL_ID, &[0, 1, 2, 3, 4]);
-
-        let mut state = PowerState::new();
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
-        assert!(state.domain().as_ref().is_some_and(|d| RefPtr::ptr_eq(d, &domain)));
-        assert_eq!(state.update_active_power_level(1), Ok(()));
-
-        test_controller(&domain2).set_current_power_level(Some(0));
-
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain2)), 0);
-        assert!(state.domain().as_ref().is_some_and(|d| RefPtr::ptr_eq(d, &domain2)));
-        assert_eq!(state.active_power_level(), Some(0));
-        assert_eq!(state.desired_active_power_level(), Some(0));
-    }
-
-    /// Verifies replacing a domain with a different model ID queries the new controller's level.
-    #[test]
-    fn update_domain_clears_power_level_when_different_model_id() {
-        let domain = make_power_domain_helper(MODEL_ID, &[0, 1, 2, 3, 4, 5]);
-        let domain2 = make_power_domain_helper(MODEL_ID + 1, &[0, 1, 2, 3, 4, 5]);
-
-        let mut state = PowerState::new();
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
-        assert!(state.domain().as_ref().is_some_and(|d| RefPtr::ptr_eq(d, &domain)));
-        assert_eq!(state.update_active_power_level(2), Ok(()));
-
-        test_controller(&domain2).set_current_power_level(Some(1));
-
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain2)), 0);
-        assert!(state.domain().as_ref().is_some_and(|d| RefPtr::ptr_eq(d, &domain2)));
-        assert_eq!(state.active_power_level(), Some(1));
-        assert_eq!(state.desired_active_power_level(), Some(1));
+        let mut empty_state = PowerState::new();
+        empty_state.init_domain(&empty_idle_domain);
+        assert_eq!(empty_state.update_active_power_level(3), Ok(()));
+        assert_eq!(empty_state.idle_power_nw(), 0);
     }
 
     /// Verifies transition requests are ignored when no domain is configured.
@@ -554,21 +487,24 @@ mod tests {
     /// Verifies transition requests are ignored when the active power level is unknown.
     #[test]
     fn transition_when_power_level_is_unknown() {
-        let mut state = make_transition_state(None);
+        let domain = make_transition_domain();
+        let mut state = make_transition_state(&domain, None);
         assert!(state.request_transition(1, 1).is_none());
     }
 
     /// Verifies transition requests matching the desired power level are ignored.
     #[test]
     fn transition_when_power_level_is_desired_power_level() {
-        let mut state = make_transition_state(Some(0));
+        let domain = make_transition_domain();
+        let mut state = make_transition_state(&domain, Some(0));
         assert!(state.request_transition(1, 0).is_none());
     }
 
     /// Verifies duplicate in-flight requests are suppressed while newer desired levels proceed.
     #[test]
     fn transition_when_power_level_is_already_in_flight() {
-        let mut state = make_transition_state(Some(0));
+        let domain = make_transition_domain();
+        let mut state = make_transition_state(&domain, Some(0));
 
         // First request for a higher level succeeds and enters in-flight state.
         assert!(state.request_transition(1, 1).is_some());
@@ -591,7 +527,8 @@ mod tests {
     /// Verifies active power level bounds checks on validation and update.
     #[test]
     fn transition_and_update_out_of_range() {
-        let mut state = make_transition_state(Some(0));
+        let domain = make_transition_domain();
+        let mut state = make_transition_state(&domain, Some(0));
 
         assert!(state.is_valid_active_power_level(0));
         assert!(state.is_valid_active_power_level(ACTIVE_LEVELS - 1));
@@ -607,12 +544,13 @@ mod tests {
         ignore
     )]
     fn transition_out_of_range_panics() {
-        let mut state = make_transition_state(Some(0));
+        let domain = make_transition_domain();
+        let mut state = make_transition_state(&domain, Some(0));
         let _ = state.request_transition(1, ACTIVE_LEVELS);
     }
 
-    /// Verifies utilization updates reflect on the currently associated domain and migrate on
-    /// domain changes.
+    /// Verifies utilization accumulated before domain init transfers into the domain total and
+    /// subsequent updates track it.
     #[test]
     fn update_utilization_reflects_on_domain() {
         let one_half_utilization = Utilization::from(ffl::Fixed::<i64, 31>::from_ratio(1, 2));
@@ -620,53 +558,37 @@ mod tests {
 
         let energy_model =
             EnergyModel::create_for_test(DEFAULT_IDLE_STATES, ACTIVE_LEVELS as usize);
-        let energy_model2 =
-            EnergyModel::create_for_test(DEFAULT_IDLE_STATES, ACTIVE_LEVELS as usize);
         let domain = make_power_domain_with_model(MODEL_ID, energy_model, &[0, 1, 2, 3, 4, 5]);
-        let domain2 =
-            make_power_domain_with_model(MODEL_ID + 1, energy_model2, &[0, 1, 2, 3, 4, 5]);
 
         let mut state = PowerState::new();
 
         assert_eq!(state.normalized_utilization(), ZERO_UTILIZATION);
         assert_eq!(domain.total_normalized_utilization(), ZERO_UTILIZATION);
-        assert_eq!(domain2.total_normalized_utilization(), ZERO_UTILIZATION);
 
         // Update utilization before associating with a domain.
         state.update_utilization(one_half_utilization);
 
         assert_eq!(state.normalized_utilization(), one_half_utilization);
         assert_eq!(domain.total_normalized_utilization(), ZERO_UTILIZATION);
-        assert_eq!(domain2.total_normalized_utilization(), ZERO_UTILIZATION);
 
-        // Associating with a domain should update the domain total.
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
-        assert!(state.domain().as_ref().is_some_and(|d| RefPtr::ptr_eq(d, &domain)));
-
+        // Associating with a domain should transfer accumulated utilization to the domain total.
+        state.init_domain(&domain);
+        assert!(state.domain().is_some_and(|d| core::ptr::eq(d, &domain)));
         assert_eq!(domain.total_normalized_utilization(), one_half_utilization);
-        assert_eq!(domain2.total_normalized_utilization(), ZERO_UTILIZATION);
 
         // Update utilization while associated with a domain.
         state.update_utilization(-one_quarter_utilization);
 
         assert_eq!(state.normalized_utilization(), one_quarter_utilization);
         assert_eq!(domain.total_normalized_utilization(), one_quarter_utilization);
-        assert_eq!(domain2.total_normalized_utilization(), ZERO_UTILIZATION);
-
-        // Changing to a different domain should move the utilization from the
-        // previous domain to the new domain.
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain2)), 0);
-
-        assert_eq!(state.normalized_utilization(), one_quarter_utilization);
-        assert_eq!(domain.total_normalized_utilization(), ZERO_UTILIZATION);
-        assert_eq!(domain2.total_normalized_utilization(), one_quarter_utilization);
     }
 
     /// Verifies preceding active and target processing rates across level changes and in-flight
     /// transitions.
     #[test]
     fn preceding_target_and_active_power_level() {
-        let mut state = make_transition_state(Some(0));
+        let domain = make_transition_domain();
+        let mut state = make_transition_state(&domain, Some(0));
 
         // At active index 0, there is no preceding active level.
         let level0_rate = state.active_processing_rate();
@@ -692,33 +614,15 @@ mod tests {
         assert_eq!(state.preceding_active_processing_rate(), level0_rate);
     }
 
-    /// Verifies `PowerState::scheduler_control_enabled` tracks the domain's flag.
-    #[test]
-    fn scheduler_control_enabled() {
-        let domain = make_power_domain_helper(MODEL_ID, &[0, 1, 2, 3, 4, 5]);
-
-        let mut state = PowerState::new();
-        assert!(!state.scheduler_control_enabled());
-
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
-        assert!(!state.scheduler_control_enabled());
-
-        domain.set_scheduler_control_enabled(true);
-        assert!(state.scheduler_control_enabled());
-
-        domain.set_scheduler_control_enabled(false);
-        assert!(!state.scheduler_control_enabled());
-    }
-
     /// Verifies that an unknown control argument reported by the controller leaves power levels
     /// unset.
     #[test]
-    fn update_domain_with_unknown_control_argument_leaves_level_unset() {
+    fn init_domain_with_unknown_control_argument_leaves_level_unset() {
         let domain = make_power_domain_helper(MODEL_ID, &[0, 1]);
         test_controller(&domain).set_current_power_level(Some(99));
 
         let mut state = PowerState::new();
-        state.update_power_domain_set(&mut PowerDomainSet::create_for_test(Some(&domain)), 0);
+        state.init_domain(&domain);
         assert!(state.active_power_level().is_none());
         assert!(state.desired_active_power_level().is_none());
         assert_eq!(state.idle_power_nw(), 0);
@@ -759,10 +663,9 @@ mod tests {
         };
         let model = EnergyModel::create_from_config(&config, 0).expect("valid model");
         let domain = PowerDomain::create_for_test(123, 0x0f, model).expect("valid domain");
-        let mut domain_set = PowerDomainSet::create_for_test(Some(&domain));
 
         let mut state = PowerState::new();
-        state.update_power_domain_set(&mut domain_set, 2);
+        state.init_domain(&domain);
         assert!(state.update_active_power_level(0).is_ok());
 
         let req = state.request_transition(2, 1).expect("expected transition request");
@@ -813,51 +716,52 @@ mod tests {
             },
         ];
 
-        let mut state = PowerState::new();
-        let set_domain_idle_states =
-            |state: &mut PowerState, domain_id: u32, idle_states: &[IdlePowerStateConfig<'_>]| {
-                let model = EnergyModel::create_from_config(
-                    &PowerDomainConfig {
-                        domain_id,
-                        cpu_mask: 0x03,
-                        active_levels: &active_levels,
-                        idle_states,
-                        active_transitions: &[],
-                    },
-                    0,
-                )
-                .expect("valid energy model");
-                let domain =
-                    PowerDomain::create_for_test(domain_id, 0x03, model).expect("valid domain");
-                let mut domain_set = PowerDomainSet::create_for_test(Some(&domain));
-                state.update_power_domain_set(&mut domain_set, 0);
-            };
+        let make_domain = |domain_id: u32, idle_states: &[IdlePowerStateConfig<'_>]| {
+            let model = EnergyModel::create_from_config(
+                &PowerDomainConfig {
+                    domain_id,
+                    cpu_mask: 0x03,
+                    active_levels: &active_levels,
+                    idle_states,
+                    active_transitions: &[],
+                },
+                0,
+            )
+            .expect("valid energy model");
+            PowerDomain::create_for_test(domain_id, 0x03, model).expect("valid domain")
+        };
 
         // ClockGated idle state tracks the active OPP's static_power_nw.
-        set_domain_idle_states(&mut state, 1, &clock_gated_idle);
-        assert_eq!(state.idle_state_index(), 0);
-        assert_eq!(state.idle_power_nw(), 0);
+        let cg_domain = make_domain(1, &clock_gated_idle);
+        let mut cg_state = PowerState::new();
+        cg_state.init_domain(&cg_domain);
+        assert_eq!(cg_state.idle_state_index(), 0);
+        assert_eq!(cg_state.idle_power_nw(), 0);
 
-        assert!(state.update_active_power_level(0).is_ok());
-        assert_eq!(state.idle_power_nw(), 150_000);
-        assert!(state.update_active_power_level(1).is_ok());
-        assert_eq!(state.idle_power_nw(), 400_000);
+        assert!(cg_state.update_active_power_level(0).is_ok());
+        assert_eq!(cg_state.idle_power_nw(), 150_000);
+        assert!(cg_state.update_active_power_level(1).is_ok());
+        assert_eq!(cg_state.idle_power_nw(), 400_000);
 
         // PowerGated idle state (index 1) reports residual_power_nw regardless of active OPP,
         // while baseline ClockGated WFI (index 0) continues tracking OPP static power.
-        set_domain_idle_states(&mut state, 2, &power_gated_idle);
-        state.idle_state_index = 1;
-        assert_eq!(state.idle_power_nw(), 25_000);
-        assert!(state.update_active_power_level(0).is_ok());
-        assert_eq!(state.idle_power_nw(), 25_000);
-        assert!(state.update_active_power_level(1).is_ok());
-        assert_eq!(state.idle_power_nw(), 25_000);
-        state.idle_state_index = 0;
-        assert_eq!(state.idle_power_nw(), 400_000);
+        let pg_domain = make_domain(2, &power_gated_idle);
+        let mut pg_state = PowerState::new();
+        pg_state.init_domain(&pg_domain);
+        pg_state.idle_state_index = 1;
+        assert_eq!(pg_state.idle_power_nw(), 25_000);
+        assert!(pg_state.update_active_power_level(0).is_ok());
+        assert_eq!(pg_state.idle_power_nw(), 25_000);
+        assert!(pg_state.update_active_power_level(1).is_ok());
+        assert_eq!(pg_state.idle_power_nw(), 25_000);
+        pg_state.idle_state_index = 0;
+        assert_eq!(pg_state.idle_power_nw(), 400_000);
 
         // Empty idle_states slice reports 0 nW.
-        set_domain_idle_states(&mut state, 3, &[]);
-        assert!(state.update_active_power_level(1).is_ok());
-        assert_eq!(state.idle_power_nw(), 0);
+        let empty_domain = make_domain(3, &[]);
+        let mut empty_state = PowerState::new();
+        empty_state.init_domain(&empty_domain);
+        assert!(empty_state.update_active_power_level(1).is_ok());
+        assert_eq!(empty_state.idle_power_nw(), 0);
     }
 }

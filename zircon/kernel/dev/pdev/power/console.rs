@@ -19,7 +19,7 @@ use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler::Scheduler;
 use crate::kernel::types::{
-    BOOT_CPU_ID, INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t, cpu_num_t, remove_cpu_from_mask,
+    INVALID_CPU, SMP_MAX_CPUS, cpu_mask_t, cpu_num_t, remove_cpu_from_mask,
 };
 use core::ffi::{CStr, c_int};
 use debug::dprintf;
@@ -32,16 +32,8 @@ use zx_types::{ZX_CPU_PERF_LIMIT_TYPE_RATE, zx_cpu_perf_limit_t};
 zr::static_assert!(SMP_MAX_CPUS <= cpu_mask_t::BITS as usize);
 
 /// Dumps all registered power domains and per-CPU power state to the kernel console.
-///
-/// # Safety
-///
-/// The caller must ensure that per-CPU state is initialized.
-unsafe fn rppm_dump() {
-    // SAFETY: `BOOT_CPU_ID` (`0`) is less than `PerCpu::processor_count()` (which is always at
-    // least `1`), and the caller guarantees that per-CPU state is initialized.
-    let power_domain_set =
-        unsafe { PerCpu::get(BOOT_CPU_ID) }.scheduler.get_power_domain_set_for_testing();
-    power_domain_set.dump();
+fn rppm_dump() {
+    crate::power_management::power_domain_set().dump();
 
     kprintln!("");
 
@@ -212,10 +204,7 @@ pub unsafe extern "C" fn rppm_console_cmd(argc: c_int, argv: *const CmdArgs, _fl
     };
 
     if subcmd == c"dump" {
-        // SAFETY: Caller guarantees per-CPU state is initialized.
-        unsafe {
-            rppm_dump();
-        }
+        rppm_dump();
         return 0;
     }
 

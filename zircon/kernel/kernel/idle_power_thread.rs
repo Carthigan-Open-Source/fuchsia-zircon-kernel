@@ -41,7 +41,8 @@ use crate::kernel::mp::{
 };
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler::{
-    DownHoldPreemptTimerAction, SchedDuration, Scheduler, ScopedCpuIdleState, peek_active_mask,
+    DownHoldPreemptTimerAction, SchedDuration, Scheduler, ScopedCpuIdleState,
+    SelectedIdleCandidates, peek_active_mask,
 };
 use crate::kernel::thread::{
     AutoPreemptDisabler, Thread, ThreadPtr, current_preemption_state, preempt_is_enabled,
@@ -73,8 +74,7 @@ use crate::platform_rs::timer::{
     timer_unpause_monotonic, zx_min, zx_msec, zx_sec, zx_usec,
 };
 use crate::power_management::{
-    ControlInterface, IdleAttemptOutcome, IdlePowerState, IdleWakeupPredictor, TimerStopSupport,
-    resolve_idle_wakeup,
+    IdleAttemptOutcome, IdlePowerState, IdleWakeupPredictor, TimerStopSupport, resolve_idle_wakeup,
 };
 use crate::suspend_wakeup_timer::{Callback as SuspendWakeupTimerCallback, SuspendWakeupTimer};
 use crate::userabi::vdso::VDso;
@@ -872,9 +872,22 @@ trait CpuIdleBackend {
     type Broadcast: WakeupBroadcast + Copy;
     type LockupGuard;
 
-    /// Returns whether `(interface, control_argument)` is supported by this backend; for
-    /// [`PlatformCpuIdleBackend`], matches [`platform_is_idle_state_supported`].
-    fn is_state_supported(&self, interface: ControlInterface, control_argument: u64) -> bool;
+    /// Returns whether this backend's power domain exposes at least one selectable deep idle state
+    /// under `timer_stop_support`.
+    fn has_selectable_deep_idle_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+    ) -> bool;
+
+    /// Selects an ordered deepest-to-shallowest chain of platform-supported deep idle states.
+    fn select_idle_power_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+        time_until_timer_ns: zx_duration_mono_t,
+        predictor: &IdleWakeupPredictor,
+    ) -> Option<SelectedIdleCandidates>;
 
     /// Returns a safe handle to this backend's always-on wakeup broadcast timer when
     /// `LOCAL_TIMER_STOPS` states are supported, or `None` otherwise; for
@@ -952,8 +965,28 @@ impl CpuIdleBackend for PlatformCpuIdleBackend {
     type LockupGuard = IdleLockupGuard;
 
     #[inline(always)]
-    fn is_state_supported(&self, interface: ControlInterface, control_argument: u64) -> bool {
-        platform_is_idle_state_supported(interface, control_argument)
+    fn has_selectable_deep_idle_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+    ) -> bool {
+        this_scheduler.has_selectable_deep_idle_state(timer_stop_support)
+    }
+
+    #[inline(always)]
+    fn select_idle_power_state(
+        &self,
+        this_scheduler: &Scheduler,
+        timer_stop_support: TimerStopSupport,
+        time_until_timer_ns: zx_duration_mono_t,
+        predictor: &IdleWakeupPredictor,
+    ) -> Option<SelectedIdleCandidates> {
+        this_scheduler.select_idle_power_state(
+            timer_stop_support,
+            time_until_timer_ns,
+            predictor,
+            platform_is_idle_state_supported,
+        )
     }
 
     #[inline(always)]
@@ -2139,9 +2172,9 @@ impl IdlePowerThread {
         } else {
             TimerStopSupport::Unsupported
         };
-        // Lock-free fast path: skip `queue_lock_` when no domain is registered or no deep idle
-        // state is selectable on this CPU under `timer_stop_support`.
-        if !this_scheduler.has_selectable_deep_idle_state(timer_stop_support) {
+        // Lock-free fast path: skip idle-state selection when no domain is registered or no deep
+        // idle state is selectable on this CPU under `timer_stop_support`.
+        if !backend.has_selectable_deep_idle_state(this_scheduler, timer_stop_support) {
             let _ = Self::enter_baseline_idle_with(cpu_num, this_scheduler, || {
                 // SAFETY: Preconditions match `backend.enter_shallow_idle`.
                 unsafe { backend.enter_shallow_idle() };
@@ -2185,16 +2218,14 @@ impl IdlePowerThread {
             });
 
         // SAFETY: `is_valid_cpu_num(cpu_num)`, running on `cpu_num` with interrupts disabled,
-        // `this_scheduler`'s `queue_lock_` not held, and no aliasing predictor reference.
+        // and no aliasing predictor reference.
         let selected = unsafe {
             IDLE_PREDICTORS.with_current_cpu(cpu_num, |predictor| {
-                this_scheduler.select_idle_power_state(
+                backend.select_idle_power_state(
+                    this_scheduler,
                     timer_stop_support,
                     horizons.waking_horizon_ns,
                     predictor,
-                    |interface, control_argument| {
-                        backend.is_state_supported(interface, control_argument)
-                    },
                 )
             })
         };
@@ -3988,14 +4019,16 @@ crate::console::static_command!(
 mod tests {
     use crate::arch_rs::set_blocking_disallowed;
     use crate::kconcurrent::{IRQ_SAVE_OPTION, clt_tag, single_chain_lock_guard_owned};
+    use crate::kernel::scheduler::CpuIdlePowerCache;
     use crate::kernel::scheduler_state::ThreadStateKind;
     use crate::kernel::thread::{DEFAULT_PRIORITY, create_with_priority, sleep_relative};
     use crate::kernel::timer::NextTimerDeadline;
     use crate::kernel::types::lowest_cpu_set;
     use crate::platform_rs::power::platform_suspend_off_cpu_refuse_for_testing;
     use crate::power_management::{
-        ActivePowerLevelConfig, EnergyModel, IdlePowerModel, IdlePowerStateConfig, IdleStateFlags,
-        MAX_IDLE_SELECTION_CANDIDATES, PowerDomain, PowerDomainConfig, PowerDomainSet,
+        ActivePowerLevelConfig, ControlInterface, EnergyModel, IdlePowerModel,
+        IdlePowerStateConfig, IdleStateFlags, MAX_IDLE_SELECTION_CANDIDATES, PowerDomain,
+        PowerDomainConfig,
     };
     use core::ffi::CStr;
     use core::sync::atomic::AtomicU32;
@@ -5354,10 +5387,10 @@ mod tests {
         diagnostic_name: "p0",
     }];
 
-    fn make_test_domain_set(
+    fn make_test_domain(
         cpu: cpu_num_t,
         idle_states: &[IdlePowerStateConfig<'_>],
-    ) -> Result<PowerDomainSet, Status> {
+    ) -> Result<PowerDomain, Status> {
         let cpu_mask = u64::from(cpu_num_to_mask(cpu));
         let cfg = PowerDomainConfig {
             domain_id: 0,
@@ -5367,8 +5400,7 @@ mod tests {
             active_transitions: &[],
         };
         let model = EnergyModel::create_from_config(&cfg, 1_000)?;
-        let domain = PowerDomain::create_for_test(0, cpu_mask, model)?;
-        Ok(PowerDomainSet::create_for_test(Some(&domain)))
+        PowerDomain::create_for_test(0, cpu_mask, model)
     }
 
     struct FakeBroadcast<'b, 'h> {
@@ -5468,6 +5500,8 @@ mod tests {
 
     struct FakeBackend<'f, 'b, 'h> {
         cpu: cpu_num_t,
+        domain: Option<PowerDomain>,
+        idle_cache: CpuIdlePowerCache,
         broadcast_enabled: bool,
         fake_broadcast: &'f FakeBroadcast<'b, 'h>,
         fake_lockup: Option<&'f FakeLockup>,
@@ -5497,9 +5531,15 @@ mod tests {
 
     impl<'f, 'b, 'h> FakeBackend<'f, 'b, 'h> {
         #[inline(never)]
-        fn new(cpu: cpu_num_t, fake_broadcast: &'f FakeBroadcast<'b, 'h>) -> Self {
-            Self {
+        fn new(
+            cpu: cpu_num_t,
+            fake_broadcast: &'f FakeBroadcast<'b, 'h>,
+            domain: Option<PowerDomain>,
+        ) -> Self {
+            let mut backend = Self {
                 cpu,
+                domain: None,
+                idle_cache: CpuIdlePowerCache::new(),
                 broadcast_enabled: false,
                 fake_broadcast,
                 fake_lockup: None,
@@ -5529,7 +5569,23 @@ mod tests {
                 observed_lockup_paused_on_enter: false,
                 observed_lockup_paused_on_shallow: false,
                 observed_deferrable_timers_on_enter: None,
-            }
+            };
+            backend.set_domain(domain);
+            backend
+        }
+
+        fn is_state_supported(interface: ControlInterface, control_argument: u64) -> bool {
+            interface == ControlInterface::ArmPsci && u32::try_from(control_argument).is_ok()
+        }
+
+        fn set_domain(&mut self, domain: Option<PowerDomain>) -> Option<PowerDomain> {
+            let previous = core::mem::replace(&mut self.domain, domain);
+            self.idle_cache.refresh_selectable_deep_idle(
+                self.cpu,
+                self.domain.as_ref(),
+                Self::is_state_supported,
+            );
+            previous
         }
 
         fn reset_counts(&mut self) {
@@ -5557,8 +5613,29 @@ mod tests {
         type Broadcast = &'f FakeBroadcast<'b, 'h>;
         type LockupGuard = FakeLockupGuard<'f>;
 
-        fn is_state_supported(&self, interface: ControlInterface, control_argument: u64) -> bool {
-            interface == ControlInterface::ArmPsci && u32::try_from(control_argument).is_ok()
+        fn has_selectable_deep_idle_state(
+            &self,
+            _this_scheduler: &Scheduler,
+            timer_stop_support: TimerStopSupport,
+        ) -> bool {
+            self.idle_cache.has_selectable_deep_idle(timer_stop_support)
+        }
+
+        fn select_idle_power_state(
+            &self,
+            _this_scheduler: &Scheduler,
+            timer_stop_support: TimerStopSupport,
+            time_until_timer_ns: zx_duration_mono_t,
+            predictor: &IdleWakeupPredictor,
+        ) -> Option<SelectedIdleCandidates> {
+            self.idle_cache.select_idle_power_state(
+                self.cpu,
+                self.domain.as_ref(),
+                timer_stop_support,
+                time_until_timer_ns,
+                predictor,
+                Self::is_state_supported,
+            )
         }
 
         fn wakeup_broadcast(&self) -> Option<Self::Broadcast> {
@@ -5690,7 +5767,7 @@ mod tests {
     }
 
     #[inline(never)]
-    fn make_fast_test_domain_set(local_cpu: cpu_num_t) -> Result<PowerDomainSet, Status> {
+    fn make_fast_test_domain(local_cpu: cpu_num_t) -> Result<PowerDomain, Status> {
         let cpu_bit = u64::from(cpu_num_to_mask(local_cpu));
         let cluster_mask = cpu_bit | (1u64 << ((local_cpu + 1) % u64::BITS));
         // Synthetic `control_argument` values are never issued to firmware.
@@ -5719,11 +5796,11 @@ mod tests {
                 diagnostic_name: "test-c3",
             },
         ];
-        make_test_domain_set(local_cpu, &fast_states)
+        make_test_domain(local_cpu, &fast_states)
     }
 
     #[inline(never)]
-    fn make_long_residency_test_domain_set(local_cpu: cpu_num_t) -> Result<PowerDomainSet, Status> {
+    fn make_long_residency_test_domain(local_cpu: cpu_num_t) -> Result<PowerDomain, Status> {
         let long_states = [
             IdlePowerStateConfig::ARM_WFI,
             IdlePowerStateConfig {
@@ -5738,11 +5815,11 @@ mod tests {
                 diagnostic_name: "test-long",
             },
         ];
-        make_test_domain_set(local_cpu, &long_states)
+        make_test_domain(local_cpu, &long_states)
     }
 
     #[inline(never)]
-    fn make_timer_stops_test_domain_set(local_cpu: cpu_num_t) -> Result<PowerDomainSet, Status> {
+    fn make_timer_stops_test_domain(local_cpu: cpu_num_t) -> Result<PowerDomain, Status> {
         let timer_stops_states = [
             IdlePowerStateConfig::ARM_WFI,
             IdlePowerStateConfig {
@@ -5757,15 +5834,15 @@ mod tests {
                 diagnostic_name: "test-timer-stops",
             },
         ];
-        make_test_domain_set(local_cpu, &timer_stops_states)
+        make_test_domain(local_cpu, &timer_stops_states)
     }
 
     /// Drives `enter_governed_idle_with` end to end for entry, cascade, and fallback outcomes.
     #[test]
     fn enter_governed_idle_with_fake_domain() {
         // Pin to a fixed active CPU `< 8` (matching the local `IdleWakeupBroadcast<8, _>` table,
-        // preferring a non-boot CPU when available) so fake domain sets are constructed once
-        // outside the IRQ-disabled section.
+        // preferring a non-boot CPU when available) so fake domains are constructed once outside
+        // the IRQ-disabled section and dropped after interrupts are re-enabled.
         // SAFETY: Called from normal thread context with no spinlocks held.
         let previous_affinity = unsafe { ThreadPtr::current().get_cpu_affinity() };
         let _restore_affinity = zr::defer(move || {
@@ -5778,10 +5855,11 @@ mod tests {
         let local_cpu = curr_cpu_num();
         assert_eq!(local_cpu, target_cpu);
 
-        let fast_set = unwrap_ok!(make_fast_test_domain_set(local_cpu));
+        let fast_domain = unwrap_ok!(make_fast_test_domain(local_cpu));
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(fast_domain));
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(local_cpu),
@@ -5789,19 +5867,8 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(fast_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let mut retired_end: Option<PowerDomainSet> = None;
-
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
@@ -5819,15 +5886,6 @@ mod tests {
             //    `prepare`, `ScopedIdleWakeupDeadline`, `enter`, kcounters, `complete_deep_idle`,
             //    and predictor updates.
             let domain_before = COUNTER_CPU_IDLE_DOMAIN_ENTRIES.value_curr_cpu();
-            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
-            // Populate `SELECTABLE_DEEP_IDLE_FLAGS` using `FakeBackend`'s predicate so this test
-            // does not depend on host `platform_supports_cpu_idle()`.
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
             // SAFETY: Running on `local_cpu` with interrupts and preemption disabled, no locks
             // held, and using `FakeBackend`.
             unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
@@ -5937,16 +5995,6 @@ mod tests {
                 );
             }
         }
-
-        // Re-enable interrupts and preemption before synchronizing across CPUs and dropping retired
-        // `PowerDomainSet`s so heap deallocation happens with interrupts enabled.
-        drop(_irqd);
-        drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop(retired_end);
     }
 
     /// Drives `enter_governed_idle_with` for pending-preemption aborts and horizon/empty fast paths.
@@ -5964,13 +6012,16 @@ mod tests {
         let local_cpu = curr_cpu_num();
         assert_eq!(local_cpu, target_cpu);
 
-        let fast_set = unwrap_ok!(make_fast_test_domain_set(local_cpu));
-        let long_residency_set = unwrap_ok!(make_long_residency_test_domain_set(local_cpu));
-        let empty_set = PowerDomainSet::default();
+        let fast_domain = unwrap_ok!(make_fast_test_domain(local_cpu));
+        let long_residency_domain = unwrap_ok!(make_long_residency_test_domain(local_cpu));
 
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(fast_domain));
+        // Stash swapped-out domains outside the IRQ-disabled scope so heap frees run with IRQs on.
+        let retired_fast: Option<PowerDomain>;
+        let retired_long: Option<PowerDomain>;
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(local_cpu),
@@ -5978,35 +6029,14 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(fast_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let retired_fast;
-        let retired_long;
-        let mut retired_end: Option<PowerDomainSet> = None;
-
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
                 }
                 sched.reset_processor_idle_time();
             });
-
-            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
 
             // 1. Pending preemption before `prepare` returns early without calling `prepare`,
             //    `enter`, or shallow idle.
@@ -6076,14 +6106,14 @@ mod tests {
                 );
                 // Predictor was not biased by the aborted attempt: without resetting it, a
                 // follow-up selection still picks `[C3, C2]`.
-                // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
+                // SAFETY: Running on `local_cpu` with interrupts disabled.
                 let still_selected = unsafe {
                     IDLE_PREDICTORS.with_current_cpu(local_cpu, |predictor| {
-                        sched.select_idle_power_state(
+                        backend.select_idle_power_state(
+                            sched,
                             TimerStopSupport::Unsupported,
                             zx_msec(200),
                             predictor,
-                            |interface, arg| backend.is_state_supported(interface, arg),
                         )
                     })
                 };
@@ -6096,13 +6126,7 @@ mod tests {
             unsafe {
                 IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
             }
-            retired_fast = sched.exchange_power_domain_set(long_residency_set);
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
+            retired_fast = backend.set_domain(Some(long_residency_domain));
             backend.reset_counts();
             // SAFETY: Same as above.
             unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
@@ -6110,9 +6134,9 @@ mod tests {
             expect_eq!(backend.enter_calls, 0);
             expect_eq!(backend.shallow_idle_calls, 1);
 
-            // 4. Empty domain set takes the lock-free `has_selectable_deep_idle_state` fast path
+            // 4. Empty domain takes the lock-free `has_selectable_deep_idle_state` fast path
             //    straight to baseline shallow idle.
-            retired_long = sched.exchange_power_domain_set(empty_set);
+            retired_long = backend.set_domain(None);
             backend.reset_counts();
             // SAFETY: Same as above.
             unsafe { IdlePowerThread::enter_governed_idle_with(local_cpu, sched, &mut backend) };
@@ -6123,11 +6147,7 @@ mod tests {
 
         drop(_irqd);
         drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop((retired_fast, retired_long, retired_end));
+        drop((retired_fast, retired_long));
     }
 
     /// Drives `enter_governed_idle_with` broadcast guards, non-timer-stopping bypass, and armed registration.
@@ -6145,11 +6165,13 @@ mod tests {
         let local_cpu = curr_cpu_num();
         assert_eq!(local_cpu, target_cpu);
 
-        let fast_set = unwrap_ok!(make_fast_test_domain_set(local_cpu));
-        let timer_stops_set = unwrap_ok!(make_timer_stops_test_domain_set(local_cpu));
+        let fast_domain = unwrap_ok!(make_fast_test_domain(local_cpu));
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(fast_domain));
+        let retired_fast: Option<PowerDomain>;
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(local_cpu),
@@ -6157,34 +6179,14 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(fast_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let retired_fast;
-        let mut retired_end: Option<PowerDomainSet> = None;
-
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
                 }
                 sched.reset_processor_idle_time();
             });
-
-            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
 
             // 1. Defensive guard: if `prepare` reports `local_timer_stops == true` while
             //    `wakeup_broadcast()` is `None`, fall back to shallow idle without arming hardware
@@ -6235,13 +6237,7 @@ mod tests {
 
             // 3. `LOCAL_TIMER_STOPS` domain with `wakeup_broadcast() == None` takes fast path
             //    straight to shallow idle.
-            retired_fast = sched.exchange_power_domain_set(timer_stops_set);
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
+            retired_fast = backend.set_domain(Some(timer_stops_domain));
             let arms_before_no_bc = fake_hw.arm_calls.load(Ordering::Relaxed);
             backend.reset_counts();
             // SAFETY: Same as above.
@@ -6333,11 +6329,7 @@ mod tests {
 
         drop(_irqd);
         drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop((retired_fast, retired_end));
+        drop(retired_fast);
     }
 
     /// Drives `enter_governed_idle_with` broadcast `AlreadyDue`, `Unavailable`, and peer-hint paths.
@@ -6355,10 +6347,18 @@ mod tests {
         let local_cpu = curr_cpu_num();
         assert_eq!(local_cpu, target_cpu);
 
-        let timer_stops_set = unwrap_ok!(make_timer_stops_test_domain_set(local_cpu));
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend =
+            FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(local_cpu),
@@ -6366,39 +6366,14 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(timer_stops_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let mut retired_end: Option<PowerDomainSet> = None;
-
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
                 }
                 sched.reset_processor_idle_time();
             });
-
-            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
-            backend.broadcast_enabled = true;
-            backend.next_result = Ok(CpuIdleOutcome {
-                candidate_pos: 0,
-                domain_last_cpu: false,
-                denied_by_platform: false,
-            });
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
 
             // 1. `AlwaysOnWakeupTimer` + `WakeupRegistration::AlreadyDue`: returns early without
             //    entering deep or shallow idle or calling `clear_deadline`.
@@ -6515,14 +6490,6 @@ mod tests {
             expect_eq!(fake_broadcast.active_mask_for_test(), 0);
             expect_eq!(fake_broadcast.armed_deadline_hint(), ZX_TIME_INFINITE);
         }
-
-        drop(_irqd);
-        drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop(retired_end);
     }
 
     /// Drives `enter_governed_idle_with` broadcast cleanup on denial and timerless `LOCAL_TIMER_STOPS`.
@@ -6540,10 +6507,13 @@ mod tests {
         let local_cpu = curr_cpu_num();
         assert_eq!(local_cpu, target_cpu);
 
-        let timer_stops_set = unwrap_ok!(make_timer_stops_test_domain_set(local_cpu));
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend =
+            FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(local_cpu),
@@ -6551,34 +6521,14 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(timer_stops_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let mut retired_end: Option<PowerDomainSet> = None;
-
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
                 }
                 sched.reset_processor_idle_time();
             });
-
-            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
-            backend.broadcast_enabled = true;
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
 
             // 1. `enter` returning `Err(CpuIdleError::Denied)` clears the broadcast slot and
             //    disarms hardware when returning early on pending preemption.
@@ -6679,14 +6629,6 @@ mod tests {
             expect_eq!(COUNTER_WAKEUP_BROADCAST_REGISTRATIONS.value_curr_cpu(), regs_before_inf);
             expect_eq!(COUNTER_WAKEUP_BROADCAST_HW_REARMS.value_curr_cpu(), rearms_before_inf);
         }
-
-        drop(_irqd);
-        drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop(retired_end);
     }
 
     /// Verifies `IdleLockupGuard` scoping across deep idle entry, error fallback, and contention.
@@ -6704,11 +6646,20 @@ mod tests {
         let local_cpu = curr_cpu_num();
         assert_eq!(local_cpu, target_cpu);
 
-        let timer_stops_set = unwrap_ok!(make_timer_stops_test_domain_set(local_cpu));
+        let timer_stops_domain = unwrap_ok!(make_timer_stops_test_domain(local_cpu));
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
         let fake_lockup = FakeLockup::new();
+        let mut backend =
+            FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
+        backend.fake_lockup = Some(&fake_lockup);
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(local_cpu),
@@ -6716,40 +6667,15 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(timer_stops_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let mut retired_end: Option<PowerDomainSet> = None;
 
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
                 }
                 sched.reset_processor_idle_time();
             });
-
-            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
-            backend.broadcast_enabled = true;
-            backend.fake_lockup = Some(&fake_lockup);
-            backend.next_result = Ok(CpuIdleOutcome {
-                candidate_pos: 0,
-                domain_last_cpu: false,
-                denied_by_platform: false,
-            });
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
 
             // 1. Successful deep idle pauses lockup detection across `enter` and restores on exit.
             // SAFETY: Running on `local_cpu` with interrupts disabled.
@@ -6812,14 +6738,6 @@ mod tests {
             expect_eq!(fake_lockup.enter_calls.get(), 1);
             expect_eq!(fake_lockup.drop_calls.get(), 0);
         }
-
-        drop(_irqd);
-        drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop(retired_end);
     }
 
     /// Verifies `enter_governed_idle_with` on `BOOT_CPU_ID` clamps horizon and wakeup deadline.
@@ -6851,11 +6769,21 @@ mod tests {
                 diagnostic_name: "boot-c2-ts",
             },
         ];
-        let timer_stops_set = unwrap_ok!(make_test_domain_set(BOOT_CPU_ID, &timer_stops_states));
+        let timer_stops_domain = unwrap_ok!(make_test_domain(BOOT_CPU_ID, &timer_stops_states));
 
+        let fixed_now: zx_instant_boot_t = 1_000_000_000;
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(BOOT_CPU_ID, &fake_broadcast);
+        let mut backend =
+            FakeBackend::new(BOOT_CPU_ID, &fake_broadcast_handle, Some(timer_stops_domain));
+        backend.broadcast_enabled = true;
+        backend.fixed_now_boot = Some(fixed_now);
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(BOOT_CPU_ID),
@@ -6863,19 +6791,8 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(timer_stops_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let mut retired_end: Option<PowerDomainSet> = None;
-
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `BOOT_CPU_ID` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS
@@ -6889,22 +6806,6 @@ mod tests {
                 IDLE_PREDICTORS.with_current_cpu_mut(BOOT_CPU_ID, |predictor| predictor.reset());
             }
             sched.reset_processor_idle_time();
-
-            let fixed_now: zx_instant_boot_t = 1_000_000_000;
-            let mut backend = FakeBackend::new(BOOT_CPU_ID, &fake_broadcast_handle);
-            backend.broadcast_enabled = true;
-            backend.fixed_now_boot = Some(fixed_now);
-            backend.next_result = Ok(CpuIdleOutcome {
-                candidate_pos: 0,
-                domain_last_cpu: false,
-                denied_by_platform: false,
-            });
-            // SAFETY: Running on `BOOT_CPU_ID` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
 
             // 1. Peer deadline earlier than `BOOT_CPU_ID`'s comparator but above `min_residency_ns`
             //    clamps `BOOT_CPU_ID`'s published wakeup deadline to `peer_hint` while registering
@@ -6951,14 +6852,6 @@ mod tests {
             fake_broadcast.clear_deadline(peer);
             expect_eq!(fake_broadcast.active_mask_for_test(), 0);
         }
-
-        drop(_irqd);
-        drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop(retired_end);
     }
 
     /// Verifies `clamp_domain_peer_ns_with_broadcast` across caller, scope, mode, and hint cases.
@@ -7565,10 +7458,17 @@ mod tests {
                 diagnostic_name: "test-long-ts",
             },
         ];
-        let long_ts_set = unwrap_ok!(make_test_domain_set(local_cpu, &long_ts_states));
+        let long_ts_domain = unwrap_ok!(make_test_domain(local_cpu, &long_ts_states));
         let fake_hw = FakeHardwareWakeupTimer::new(true, 0);
         stack_pin_init!(let fake_broadcast = IdleWakeupBroadcast::<8, _>::pin_init(&fake_hw));
         let fake_broadcast_handle = FakeBroadcast::new(local_cpu, &fake_broadcast);
+        let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle, Some(long_ts_domain));
+        backend.broadcast_enabled = true;
+        backend.next_result = Ok(CpuIdleOutcome {
+            candidate_pos: 0,
+            domain_last_cpu: false,
+            denied_by_platform: false,
+        });
 
         let (_preempt, _irqd) = unwrap_some!(
             acquire_governed_idle_irq_context(local_cpu),
@@ -7576,39 +7476,15 @@ mod tests {
         );
 
         let sched = &PerCpu::get_current().scheduler;
-        let orig_active_level = sched.get_active_power_level();
-        let orig_domain_set = sched.exchange_power_domain_set(long_ts_set);
-        let mut orig_domain_slot = Some(orig_domain_set);
-        let mut retired_end: Option<PowerDomainSet> = None;
 
         {
             let _restore = zr::defer(|| {
-                if let Some(orig) = orig_domain_slot.take() {
-                    retired_end = Some(sched.exchange_power_domain_set(orig));
-                    if let Some(level) = orig_active_level {
-                        let _ = sched.update_active_power_level(level);
-                    }
-                }
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
                 unsafe {
                     IDLE_PREDICTORS.with_current_cpu_mut(local_cpu, |predictor| predictor.reset());
                 }
                 sched.reset_processor_idle_time();
             });
-
-            let mut backend = FakeBackend::new(local_cpu, &fake_broadcast_handle);
-            backend.broadcast_enabled = true;
-            backend.next_result = Ok(CpuIdleOutcome {
-                candidate_pos: 0,
-                domain_last_cpu: false,
-                denied_by_platform: false,
-            });
-            // SAFETY: Running on `local_cpu` with interrupts disabled and `queue_lock_` not held.
-            unsafe {
-                sched.refresh_selectable_deep_idle_flags_with(|interface, arg| {
-                    backend.is_state_supported(interface, arg)
-                });
-            }
 
             let predictor_is_clear = || {
                 // SAFETY: Running on `local_cpu` with interrupts disabled.
@@ -7830,14 +7706,6 @@ mod tests {
                 "successful deep entry must train against waking_horizon_ns"
             );
         }
-
-        drop(_irqd);
-        drop(_preempt);
-        // SAFETY: `MpIpiTarget::All` does not require interrupts disabled on the calling CPU.
-        unsafe {
-            mp::sync_exec(mp::MpIpiTarget::All, 0, || {});
-        }
-        drop(retired_end);
     }
 
     /// Verifies `idle_horizons_and_planned_wakeup` clamping and lazy reads across CPU/mode cases.
