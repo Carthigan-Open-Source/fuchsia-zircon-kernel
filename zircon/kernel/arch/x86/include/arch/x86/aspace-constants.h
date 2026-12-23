@@ -45,10 +45,6 @@ constexpr uint64_t kX86EptUc = X86_EPT_UC;
 constexpr uint64_t kX86EptWc = X86_EPT_WC;
 constexpr uint64_t kX86EptWb = X86_EPT_WB;
 
-// Typed KASAN shadow page-table flags evaluated from `<arch/x86/mmu.h>`.
-constexpr uint64_t kX86KernelKasanRwPtFlags = X86_KERNEL_KASAN_RW_PT_FLAGS;
-constexpr uint64_t kX86KernelKasanPdFlags = X86_KERNEL_KASAN_PD_FLAGS;
-
 // Computed PAT selector flags and page table masks evaluated by the C
 // preprocessor from `<arch/x86/mmu.h>` and `<page_tables/x86/constants.h>`.
 constexpr uint64_t kX86MmuPtePatWriteback = X86_MMU_PTE_PAT_WRITEBACK;

@@ -17,7 +17,6 @@
 #define X86_CR0_PG 0x80000000               /* enable paging */
 #define X86_CR4_PAE 0x00000020              /* PAE paging */
 #define X86_CR4_PGE 0x00000080              /* page global enable */
-#define X86_CR3_BASE_MASK (((1ull << 39) - 1) << 12)
 #define X86_EFER_LME 0x00000100             /* long mode enable */
 #define X86_EFER_NXE 0x00000800             /* to enable execute disable bit */
 #define X86_MSR_IA32_EFER 0xc0000080        /* EFER */

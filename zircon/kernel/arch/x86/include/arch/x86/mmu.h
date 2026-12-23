@@ -59,21 +59,6 @@
 
 #define X86_MMU_PG_NX (1UL << 63)
 
-#define X86_PT_BASE_ADDRESS_MASK (((1ull << 39) - 1) << 12)
-
-// ASAN shadow memory mapping flags; the shadow is always present, but only non-zero pages are
-// writable.
-//
-// All non-leaf page tables are mapped with flags that allow read-write, global, and no-execute.
-// These flags do not change for the life of the system.
-//
-// During early boot the entire shadow is mapped read-only to a single zero page. Later, read-write
-// pages replace portions of the shadow corresponding to memory covered by ASAN.
-#define X86_KERNEL_KASAN_INITIAL_PT_FLAGS (X86_MMU_PG_G | X86_MMU_PG_P)
-#define X86_KERNEL_KASAN_INITIAL_PD_FLAGS (X86_MMU_PG_P)
-#define X86_KERNEL_KASAN_RW_PT_FLAGS (X86_MMU_PG_G | X86_MMU_PG_RW | X86_MMU_PG_P)
-#define X86_KERNEL_KASAN_PD_FLAGS (X86_MMU_PG_RW | X86_MMU_PG_P)
-
 #define MMU_GUEST_SIZE_SHIFT 48
 
 /* page fault error code flags */

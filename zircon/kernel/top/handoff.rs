@@ -6,7 +6,6 @@
 
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use core::mem::offset_of;
 use core::ptr::{NonNull, null_mut};
 
 use boot_options::BootOptions;
@@ -138,11 +137,12 @@ pub fn physmap_size() -> usize {
 }
 
 unsafe extern "C" {
-    static __executable_start: [u8; 0];
+    pub(crate) static __executable_start: [u8; 0];
     static __data_end: [u8; 0];
     static __text_start: [u8; 0];
     #[link_name = "kBootConstants"]
-    static BOOT_CONSTANTS: BootConstants;
+    pub(crate) static BOOT_CONSTANTS: BootConstants;
+    #[cfg(not(target_arch = "x86_64"))]
     fn PhysbootHandoff(handoff: *mut Handoff);
     fn CodePatchingNopTest();
 }
@@ -198,6 +198,9 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
     unsafe_stack: crate::thread_stack::UNSAFE_STACK,
     #[cfg(not(sanitize = "safestack"))]
     unsafe_stack: NO_STACK,
+    #[cfg(target_arch = "x86_64")]
+    entry: crate::arch_rs::x86::start::physboot_handoff,
+    #[cfg(not(target_arch = "x86_64"))]
     entry: PhysbootHandoff,
     // SAFETY: `BOOT_CONSTANTS` (`kBootConstants`) is non-null, resides in the kernel's `.rodata`
     // aligned to `BootConstants` via `.balign` below, and is initialized by physboot before kernel
@@ -228,9 +231,6 @@ static ZIRCON_ABI_SPEC: SyncZirconAbiSpec = SyncZirconAbiSpec(ZirconAbiSpec {
 // and therefore cannot fold away reads of its contents. The link-time image is filled with
 // distinctive `0xdd` bytes; before the kernel runs, physboot writes the real `BootConstants`
 // contents here.
-//
-// TODO(https://fxbug.dev/379891035): arch/x86/start.S uses the
-// kKernelPhysicalLoadAddress symbol.  It can be removed when that is gone.
 const BOOT_CONSTANTS_FILL: u8 = 0xdd;
 global_asm!(
     r#"
@@ -242,16 +242,11 @@ global_asm!(
     kBootConstants:
       .space {size}, {fill}
     .size kBootConstants, {size}
-    .globl kKernelPhysicalLoadAddress
-    .hidden kKernelPhysicalLoadAddress
-    .type kKernelPhysicalLoadAddress, %object
-    kKernelPhysicalLoadAddress = kBootConstants + {offsetof_loadaddr}
     .popsection
     "#,
     alignment = const align_of::<BootConstants>(),
     size = const size_of::<BootConstants>(),
     fill = const BOOT_CONSTANTS_FILL,
-    offsetof_loadaddr = const offset_of!(BootConstants, kernel_physical_load_address),
 );
 
 /// Provides the `boot-options` crate with the global `BootOptions` instance: the one that physboot

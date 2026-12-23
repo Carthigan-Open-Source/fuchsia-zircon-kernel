@@ -174,10 +174,30 @@ const X86_EPT_WC: u64 = aspace_bindings::kX86EptWc;
 /// EPT write-back memory type.
 const X86_EPT_WB: u64 = aspace_bindings::kX86EptWb;
 
+// ASAN shadow memory mapping flags; the shadow is always present, but only non-zero pages are
+// writable.
+//
+// All non-leaf page tables are mapped with flags that allow read-write, global, and no-execute.
+// These flags do not change for the life of the system.
+//
+// During early boot the entire shadow is mapped read-only to a single zero page. Later, read-write
+// pages replace portions of the shadow corresponding to memory covered by ASAN.
+
 /// Flags for writable KASAN shadow leaf page table entries.
-pub const X86_KERNEL_KASAN_RW_PT_FLAGS: u64 = aspace_bindings::kX86KernelKasanRwPtFlags;
+#[cfg(sanitize = "address")]
+pub const X86_KERNEL_KASAN_RW_PT_FLAGS: u64 = X86_MMU_PG_G | X86_MMU_PG_RW | X86_MMU_PG_P;
 /// Flags for writable KASAN shadow page directory entries.
-pub const X86_KERNEL_KASAN_PD_FLAGS: u64 = aspace_bindings::kX86KernelKasanPdFlags;
+#[cfg(sanitize = "address")]
+pub const X86_KERNEL_KASAN_PD_FLAGS: u64 = X86_MMU_PG_RW | X86_MMU_PG_P;
+/// Physical address mask for x86-64 page table entries during early KASAN bootstrap.
+#[cfg(sanitize = "address")]
+pub(super) const X86_PT_BASE_ADDRESS_MASK: u64 = ((1u64 << 39) - 1) << 12;
+/// Flags for initial read-only KASAN shadow leaf page table entries.
+#[cfg(sanitize = "address")]
+pub(super) const X86_KERNEL_KASAN_INITIAL_PT_FLAGS: u64 = X86_MMU_PG_G | X86_MMU_PG_P;
+/// Flags for initial read-only KASAN shadow page directory entries.
+#[cfg(sanitize = "address")]
+pub(super) const X86_KERNEL_KASAN_INITIAL_PD_FLAGS: u64 = X86_MMU_PG_P;
 
 /// Assumed compile-time number of active virtual address bits on x86-64.
 const X86_VADDR_BITS: u8 = 48;
@@ -206,18 +226,17 @@ static ROOT_PAGE_TABLE_PHYS: BootStatic<usize> = BootStatic::new(0);
 
 /// The physical address of the last entry of the root page table, which covers
 /// the upper 512 GiB of the address space.
-#[used]
-// SAFETY: `upper_512gib_page_table_phys` is a globally unique linker symbol in writable `.bss`
-// written once by `start.S` under KASAN before any C or Rust code runs (otherwise it remains
-// zero-initialized in `.bss` and is never mutated).
-#[unsafe(export_name = "upper_512gib_page_table_phys")]
-static UPPER_512GIB_PAGE_TABLE_PHYS: BootStatic<usize> = BootStatic::new(0);
+///
+/// Written once by `start.rs` before `lk_main` runs and read-only thereafter.
+#[cfg(sanitize = "address")]
+pub(super) static UPPER_512GIB_PAGE_TABLE_PHYS: BootStatic<usize> = BootStatic::new(0);
 
 /// Page-aligned wrapper around `UnsafeCell<T>` for KASAN early-boot page tables written by
-/// `start.S` before Rust code runs, ensuring writable `.bss` placement with `4096`-byte alignment.
+/// `start.rs` before `lk_main` runs, ensuring writable `.bss` placement with `4096`-byte
+/// alignment.
 #[cfg(sanitize = "address")]
 #[repr(C, align(4096))]
-struct KasanAligned<T>(UnsafeCell<T>);
+pub(super) struct KasanAligned<T>(UnsafeCell<T>);
 
 #[cfg(sanitize = "address")]
 impl<T> KasanAligned<T> {
@@ -228,9 +247,9 @@ impl<T> KasanAligned<T> {
 
 #[cfg(sanitize = "address")]
 // SAFETY: `KasanAligned<T>` has no safe `&self` accessor, so safe code cannot perform
-// unsynchronized reads or writes through `&KasanAligned<T>`. `kasan_shadow_pt` and
-// `kasan_shadow_pd` are populated by `start.S` and read-only to software thereafter while the CPU
-// hardware page-table walker may set Accessed (`A`) bits, and `kasan_zero_page` is mapped
+// unsynchronized reads or writes through `&KasanAligned<T>`. `KASAN_SHADOW_PT` and
+// `KASAN_SHADOW_PD` are populated by `start.rs` and read-only to software thereafter while the CPU
+// hardware page-table walker may set Accessed (`A`) bits, and `KASAN_ZERO_PAGE` is mapped
 // read-only; wrapping in `UnsafeCell` keeps all three in writable `.bss`.
 unsafe impl<T: Send + Sync> Sync for KasanAligned<T> {}
 
@@ -239,36 +258,27 @@ zr::static_assert!(size_of::<KasanAligned<[u64; NO_OF_PT_ENTRIES]>>() == page::S
 #[cfg(sanitize = "address")]
 zr::static_assert!(align_of::<KasanAligned<[u64; NO_OF_PT_ENTRIES]>>() == page::SIZE);
 #[cfg(sanitize = "address")]
+zr::static_assert!(offset_of!(KasanAligned<[u64; NO_OF_PT_ENTRIES]>, 0) == 0);
+#[cfg(sanitize = "address")]
 zr::static_assert!(size_of::<KasanAligned<[u8; page::SIZE]>>() == page::SIZE);
 #[cfg(sanitize = "address")]
 zr::static_assert!(align_of::<KasanAligned<[u8; page::SIZE]>>() == page::SIZE);
 
 /// Leaf page tables for early-boot KASAN shadow mapping.
 #[cfg(sanitize = "address")]
-#[used]
-// SAFETY: `kasan_shadow_pt` is a globally unique, 4096-byte-aligned linker symbol in writable
-// `.bss` populated by `start.S` and read via `extern "C"` in `asan_init_x86.rs`.
-#[unsafe(export_name = "kasan_shadow_pt")]
-static KASAN_SHADOW_PT: KasanAligned<[u64; NO_OF_PT_ENTRIES]> =
+pub(super) static KASAN_SHADOW_PT: KasanAligned<[u64; NO_OF_PT_ENTRIES]> =
     KasanAligned::new([0; NO_OF_PT_ENTRIES]);
 
 /// Page directories for early-boot KASAN shadow mapping.
 #[cfg(sanitize = "address")]
-#[used]
-// SAFETY: `kasan_shadow_pd` is a globally unique, 4096-byte-aligned linker symbol in writable
-// `.bss` populated by `start.S` and read via `extern "C"` in `asan_init_x86.rs`.
-#[unsafe(export_name = "kasan_shadow_pd")]
-static KASAN_SHADOW_PD: KasanAligned<[u64; NO_OF_PT_ENTRIES]> =
+pub(super) static KASAN_SHADOW_PD: KasanAligned<[u64; NO_OF_PT_ENTRIES]> =
     KasanAligned::new([0; NO_OF_PT_ENTRIES]);
 
 // TODO(https://fxbug.dev/42104852): Share this with the vm::zero_page
 /// Zero page mapped read-only across the initial KASAN shadow region.
 #[cfg(sanitize = "address")]
-#[used]
-// SAFETY: `kasan_zero_page` is a globally unique, 4096-byte-aligned linker symbol in writable
-// `.bss` referenced by `start.S` during early KASAN shadow setup.
-#[unsafe(export_name = "kasan_zero_page")]
-static KASAN_ZERO_PAGE: KasanAligned<[u8; page::SIZE]> = KasanAligned::new([0; page::SIZE]);
+pub(super) static KASAN_ZERO_PAGE: KasanAligned<[u8; page::SIZE]> =
+    KasanAligned::new([0; page::SIZE]);
 
 /// The number of pages occupied by page tables handed off from physboot. This
 /// is incremented in [`handoff_page_tables_from_physboot`] below during
@@ -314,12 +324,29 @@ fn root_page_table() -> *mut AtomicU64 {
 }
 
 /// Returns a pointer to the upper 512 GiB PDP table in the physmap.
-#[cfg_attr(sanitize = "address", sanitize(address = "off"))]
+#[cfg(sanitize = "address")]
+#[sanitize(address = "off")]
 pub fn x86_upper_512gib_page_table() -> *mut u64 {
-    // SAFETY: `UPPER_512GIB_PAGE_TABLE_PHYS` is written once in `start.S` under KASAN before any
-    // C or Rust code runs (otherwise it remains zero-initialized in `.bss` and is never mutated).
+    // SAFETY: `UPPER_512GIB_PAGE_TABLE_PHYS` is written once in `start.rs` before `lk_main` runs
+    // and is read-only thereafter.
     let phys = unsafe { UPPER_512GIB_PAGE_TABLE_PHYS.get().read() };
     paddr_to_physmap_mut(PAddr(phys))
+}
+
+/// Returns a raw pointer to the early-boot KASAN shadow leaf page table template.
+#[cfg(sanitize = "address")]
+#[sanitize(address = "off")]
+#[inline]
+pub fn kasan_shadow_pt() -> *const u64 {
+    (&raw const KASAN_SHADOW_PT).cast::<u64>()
+}
+
+/// Returns a raw pointer to the early-boot KASAN shadow page directory template.
+#[cfg(sanitize = "address")]
+#[sanitize(address = "off")]
+#[inline]
+pub fn kasan_shadow_pd() -> *const u64 {
+    (&raw const KASAN_SHADOW_PD).cast::<u64>()
 }
 
 /// Returns the number of page table pages handed off from physboot.

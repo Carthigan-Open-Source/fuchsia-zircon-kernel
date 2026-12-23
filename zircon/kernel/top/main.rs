@@ -190,7 +190,7 @@ unsafe fn lk_main_post_thread_init(handoff_time: EarlyTicks) -> ! {
 
     kprint!("{:s}", crate::top::boot_constants::kernel_version_ident());
 
-    // At this point the physmap (set up in start.S) is available and all static
+    // At this point the physmap (set up by physboot) is available and all static
     // constructors (if needed) have been run.
 
     // SAFETY: Ordered single-CPU primary initialization prior to `driver_handoff_early` and serial

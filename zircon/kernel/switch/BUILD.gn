@@ -437,10 +437,8 @@ config("persistent_ram_config") {
   rustenv = [ "PERSISTENT_RAM_ALLOCATION_GRANULARITY=$persistent_ram_allocation_granularity" ]
 }
 
-# In architectures where it is necessary, determined the number of boot pages to
-# be preallocated from BSS to map the kernel in the higher address space for
-# enabling the MMU when booting. See `start.S` of the relevant architectures for
-# more information.
+# Upper bound on the loaded kernel memory image size, enforced by physboot in
+# //zircon/kernel/phys/bin/physboot/main.cc.
 config("kernel_image_max_size") {
   if (target_cpu == "arm64" || target_cpu == "riscv64") {
     if (toolchain_variant.tags + [
@@ -538,7 +536,7 @@ compiler_config("kernel_executable.config") {
   inputs = [ "//zircon/kernel/kernel.ld" ]
   linker_flags = [ "-T" + rebase_path(inputs[0], root_build_dir) ]
 
-  # TODO(https://fxbug.dev/379891035): There is still kASan-related start.S
+  # TODO(https://fxbug.dev/379891035): There is still kASan-related start.rs
   # bootstrap logic for x86 not yet moved into physboot.
   if (current_cpu != "x64") {
     # PhysbootHandoff is the entrypoint symbol.

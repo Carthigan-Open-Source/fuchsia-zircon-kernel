@@ -338,8 +338,7 @@ unsafe fn init_efi_services(efi_system_table: u64) -> Result<(), Status> {
 /// available or the calling CPU's scheduler is not active.
 ///
 /// WARNING: Callers accessing EFI runtime services while this guard is active must be tagged with
-/// `#[sanitize(address = "off")]` (the Rust equivalent of `NO_ASAN`) to avoid crashes when running
-/// under KASAN.
+/// `#[sanitize(address = "off")]` to avoid crashes when running under KASAN.
 ///
 /// # Safety
 ///

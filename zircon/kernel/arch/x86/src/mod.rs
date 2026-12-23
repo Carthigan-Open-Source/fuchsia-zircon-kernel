@@ -53,6 +53,7 @@ pub mod restricted;
 pub mod smp;
 mod smp_ffi;
 mod spinlock;
+pub(crate) mod start;
 pub mod system_topology;
 pub mod thread;
 mod thread_ffi;
