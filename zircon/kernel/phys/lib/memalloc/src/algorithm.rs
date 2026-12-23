@@ -4,17 +4,18 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! This module exposes the [`InputRanges`] type, which represents the expected input of memory
-//! ranges used to initialize a [`Pool`].  `InputRanges` implements [`Iterator`].  And whereas the
-//! input of memory ranges to construct `InputRanges` need not be normalized, a key feature is that
-//! the iterator *will* yield normalized ranges.  It does this by using an algorithm which scales
-//! linearly in the size of the input, and only uses stack memory.
+//! This module exposes the [`NormalizedInputRanges`] type, which represents the expected input of
+//! memory ranges used to initialize a [`Pool`].  `NormalizedInputRanges` implements
+//! [`NormalizedRangeIterator`].  And whereas the input of memory ranges to construct
+//! `NormalizedInputRanges` need not be normalized, a key feature is that the iterator *will* yield
+//! normalized ranges.  It does this by using an algorithm which scales linearly in the size of the
+//! input, and only uses stack memory.
 
 use core::iter::{Copied, Peekable};
 use core::ops::{Index, IndexMut};
 use core::slice;
 
-use crate::range::{Range, Type};
+use crate::{NormalizedRangeIterator, Range, Type};
 
 /// A two-way merge of range iterators.
 ///
@@ -73,18 +74,22 @@ struct TypeArray<T> {
 }
 
 impl<T: Default + Copy> TypeArray<T> {
+    /// Construct a type array.
     fn new() -> Self {
         Self { data: [T::default(); Type::COUNT] }
     }
 
+    /// Get an iterator over the enumerated array contents.
     fn iter(&self) -> impl Iterator<Item = (Type, T)> {
         Type::ALL.iter().copied().zip(self.data.iter().copied())
     }
 
+    /// Get an iterator over just the values of the array.
     fn values(&self) -> impl Iterator<Item = T> {
         self.data.iter().copied()
     }
 
+    /// Get an iterator which yields a mutable reference to the values of the array.
     fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.data.iter_mut()
     }
@@ -135,29 +140,19 @@ impl PendingRange {
     }
 }
 
-/// The input ranges error variants.
-///
-/// These errors enumerate the ways in which iterating [`InputRanges`] might fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InputRangesError {
-    /// There are overlapping allocated ranges in `preallocated_ranges`.
-    OverlappingAllocatedRanges,
-    /// There is a range in `preallocated_ranges` which overlaps a peripheral or reserved range from
-    /// `zbi_ranges`.
-    AllocatedOverlapsNonRam,
-}
+// Our stand-in for `SortedRanges`.
+type MergedSortedSliceIter<'a> = MergedRangeIterator<Copied<slice::Iter<'a, Range>>>;
 
-/// The input ranges iterator.
+/// The normalized input ranges iterator.
 ///
 /// This type wraps the messy overlapping ranges meant to represent the memory map that the [`Pool`]
 /// can use when bootstrapping itself, and yields them as a stream of normalized ranges-- with no
 /// extra time or space complexity cost.
 ///
 /// Uncaptured by the type system is the added invariant that the `SortedRanges` type be an
-/// iterator which yields lexicographically sorted ranges.  This invariant is upheld by the only
-/// exposed constructor of InputRanges.
+/// iterator which yields lexicographically sorted ranges.
 #[derive(Debug, Clone)]
-pub(crate) struct InputRanges<SortedRanges>
+pub(crate) struct NormalizedInputRanges<SortedRanges>
 where
     SortedRanges: Iterator<Item = Range>,
 {
@@ -166,10 +161,8 @@ where
     pending: Option<PendingRange>,
 }
 
-type RangeSliceIter<'a> = Copied<slice::Iter<'a, Range>>;
-
-impl<'a> InputRanges<MergedRangeIterator<RangeSliceIter<'a>>> {
-    /// A constructor for [`InputRanges`].
+impl<'a> NormalizedInputRanges<MergedSortedSliceIter<'a>> {
+    /// A constructor for [`NormalizedInputRanges`].
     ///
     /// The ranges used to represent the memory map come from two sources: 1) ZBI or 2) allocations
     /// which have already been made by earlier phys programs (like boot shims).  Hence we take
@@ -197,7 +190,7 @@ impl<'a> InputRanges<MergedRangeIterator<RangeSliceIter<'a>>> {
     }
 }
 
-impl<SortedRanges> InputRanges<SortedRanges>
+impl<SortedRanges> NormalizedInputRanges<SortedRanges>
 where
     SortedRanges: Iterator<Item = Range>,
 {
@@ -294,40 +287,39 @@ where
     ///
     /// We want to build-up ranges which are the most dominant type since these clobber overlapping
     /// ranges of types lower on the hierarchy.
-    fn dominant_type(&self) -> Result<Option<Type>, InputRangesError> {
+    ///
+    /// # Panics
+    ///
+    /// Panics if two different allocated types overlap, or if an allocated type overlaps a
+    /// reserved or peripheral range.
+    fn dominant_type(&self) -> Option<Type> {
         let mut allocated = self.active_types().filter(Type::is_allocated);
         if let Some(ty) = allocated.next() {
-            if allocated.next().is_some() {
-                return Err(InputRangesError::OverlappingAllocatedRanges);
-            }
-            if self.is_active(Type::Reserved) || self.is_active(Type::Peripheral) {
-                return Err(InputRangesError::AllocatedOverlapsNonRam);
-            }
-            return Ok(Some(ty));
+            assert!(allocated.next().is_none(), "preallocated ranges of different types overlap");
+            assert!(
+                !self.is_active(Type::Reserved) && !self.is_active(Type::Peripheral),
+                "preallocated range overlaps reserved or peripheral range",
+            );
+            return Some(ty);
         }
 
-        Ok([Type::Reserved, Type::Peripheral, Type::FreeRam]
-            .into_iter()
-            .find(|&ty| self.is_active(ty)))
+        [Type::Reserved, Type::Peripheral, Type::FreeRam].into_iter().find(|&ty| self.is_active(ty))
     }
 }
 
-impl<Ranges> Iterator for InputRanges<Ranges>
+impl<SortedRanges> Iterator for NormalizedInputRanges<SortedRanges>
 where
-    Ranges: Iterator<Item = Range>,
+    SortedRanges: Iterator<Item = Range>,
 {
-    type Item = Result<Range, InputRangesError>;
+    type Item = Range;
 
-    fn next(&mut self) -> Option<Result<Range, InputRangesError>> {
+    fn next(&mut self) -> Option<Range> {
         // The overall strategy here is to build up a range over multiple steps.  This in-progress
         // range is stored in `pending`.  Then as soon as the most dominant active type changes, we
         // yield `pending` as the range, and then build up a new one.
         loop {
             let addr = self.step()?;
-            let next_ty = match self.dominant_type() {
-                Ok(ty) => ty,
-                Err(err) => return Some(Err(err)),
-            };
+            let next_ty = self.dominant_type();
             match (self.pending.take(), next_ty) {
                 // The dominant type is unchanged, we can advance with the scanner.
                 //
@@ -343,7 +335,7 @@ where
                 (Some(pending), Some(next_ty)) => {
                     self.pending = Some(PendingRange::new(addr, next_ty));
                     debug_assert!(pending.addr < addr);
-                    return Some(Ok(pending.commit(addr)));
+                    return Some(pending.commit(addr));
                 }
                 // We are entering a gap where there are no active ranges, so yield the range we've
                 // been building up and hold off on building up the next.
@@ -352,7 +344,7 @@ where
                 //           ^
                 (Some(pending), None) => {
                     debug_assert!(pending.addr < addr);
-                    return Some(Ok(pending.commit(addr)));
+                    return Some(pending.commit(addr));
                 }
                 // We are exiting a gap, start building up the next range.
                 //
@@ -366,6 +358,13 @@ where
             }
         }
     }
+}
+
+// SAFETY: `new` supplies sorted, non-empty input so `step` strictly advances; `next` flushes only
+// on `dominant_type` changes.
+unsafe impl<SortedRanges> NormalizedRangeIterator for NormalizedInputRanges<SortedRanges> where
+    SortedRanges: Iterator<Item = Range>
+{
 }
 
 #[cfg(test)]
@@ -398,7 +397,7 @@ mod tests {
     // Empty inputs produce an empty normalized map.
     #[test]
     fn no_ranges() {
-        let mut iter = InputRanges::new(&mut [], &mut []);
+        let mut iter = NormalizedInputRanges::new(&mut [], &mut []);
         assert_eq!(iter.next(), None);
     }
 
@@ -408,8 +407,8 @@ mod tests {
     #[test]
     fn one_ram_range() {
         let mut zbi_ranges = [new_zbi_range(0, 10, zbi::MemType::RAM)];
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 10, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 10, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -419,8 +418,8 @@ mod tests {
     #[test]
     fn one_non_ram_range() {
         let mut zbi_ranges = [new_zbi_range(0, 10, zbi::MemType::RESERVED)];
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 10, Type::Reserved))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 10, Type::Reserved)));
         assert_eq!(iter.next(), None);
     }
 
@@ -440,9 +439,9 @@ mod tests {
             new_zbi_range(25, 5, zbi::MemType::PERIPHERAL),
         ];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 20, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(25, 5, Type::Peripheral))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 20, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(25, 5, Type::Peripheral)));
         assert_eq!(iter.next(), None);
     }
 
@@ -457,8 +456,8 @@ mod tests {
         let mut zbi_ranges =
             [new_zbi_range(10, 10, zbi::MemType::RAM), new_zbi_range(15, 15, zbi::MemType::RAM)];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(10, 20, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(10, 20, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -471,8 +470,8 @@ mod tests {
         let mut zbi_ranges =
             [new_zbi_range(10, 5, zbi::MemType::RAM), new_zbi_range(15, 15, zbi::MemType::RAM)];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(10, 20, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(10, 20, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -484,9 +483,9 @@ mod tests {
         let mut zbi_ranges =
             [new_zbi_range(0, 10, zbi::MemType::RAM), new_zbi_range(15, 15, zbi::MemType::RAM)];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 10, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(15, 15, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 10, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(15, 15, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -505,13 +504,13 @@ mod tests {
             new_zbi_range(60, u64::MAX - 60, zbi::MemType::RAM),
         ];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 5, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(10, 5, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(20, 10, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(40, 5, Type::Peripheral))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(50, 5, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(60, u64::MAX - 60, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 5, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(10, 5, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(20, 10, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(40, 5, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(50, 5, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(60, u64::MAX - 60, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -549,8 +548,8 @@ mod tests {
             new_zbi_range(10, 0, zbi::MemType::RAM),
         ];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 10, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 10, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -571,13 +570,13 @@ mod tests {
             new_zbi_range(60, 20, zbi::MemType::PERIPHERAL),
         ];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 10, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(10, 5, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(20, 10, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(30, 10, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(40, 20, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(60, 20, Type::Peripheral))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 10, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(10, 5, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(20, 10, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(30, 10, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(40, 20, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(60, 20, Type::Peripheral)));
         assert_eq!(iter.next(), None);
     }
 
@@ -597,10 +596,10 @@ mod tests {
             new_zbi_range(80, 20, zbi::MemType::RESERVED),
         ];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 60, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(60, 20, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(80, 20, Type::Reserved))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 60, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(60, 20, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(80, 20, Type::Reserved)));
         assert_eq!(iter.next(), None);
     }
 
@@ -621,10 +620,10 @@ mod tests {
             new_zbi_range(60, 20, zbi::MemType::RAM),
         ];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 10, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(10, 60, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(70, 20, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 10, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(10, 60, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(70, 20, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -654,12 +653,12 @@ mod tests {
         ];
         shuffle(&mut zbi_ranges);
         shuffle(&mut preallocated);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut preallocated);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 30, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(30, 20, Type::Peripheral))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(50, 20, Type::PhysKernel))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(70, 10, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(80, 20, Type::PhysKernel))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut preallocated);
+        assert_eq!(iter.next(), Some(Range::new(0, 30, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(30, 20, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(50, 20, Type::PhysKernel)));
+        assert_eq!(iter.next(), Some(Range::new(70, 10, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(80, 20, Type::PhysKernel)));
         assert_eq!(iter.next(), None);
     }
 
@@ -679,12 +678,12 @@ mod tests {
             new_zbi_range(20, 10, zbi::MemType::RESERVED),
         ];
         shuffle(&mut zbi_ranges);
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut []);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 10, Type::FreeRam))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(10, 10, Type::Peripheral))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(20, 10, Type::Reserved))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(30, 10, Type::Peripheral))));
-        assert_eq!(iter.next(), Some(Ok(Range::new(40, 10, Type::FreeRam))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut []);
+        assert_eq!(iter.next(), Some(Range::new(0, 10, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(10, 10, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(20, 10, Type::Reserved)));
+        assert_eq!(iter.next(), Some(Range::new(30, 10, Type::Peripheral)));
+        assert_eq!(iter.next(), Some(Range::new(40, 10, Type::FreeRam)));
         assert_eq!(iter.next(), None);
     }
 
@@ -699,12 +698,12 @@ mod tests {
     fn zero_sized_allocated_inside_peripheral() {
         let mut zbi_ranges = [new_zbi_range(0, 20, zbi::MemType::PERIPHERAL)];
         let mut preallocated = [Range::new(10, 0, Type::DataZbi)];
-        let mut iter = InputRanges::new(&mut zbi_ranges, &mut preallocated);
-        assert_eq!(iter.next(), Some(Ok(Range::new(0, 20, Type::Peripheral))));
+        let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut preallocated);
+        assert_eq!(iter.next(), Some(Range::new(0, 20, Type::Peripheral)));
         assert_eq!(iter.next(), None);
     }
 
-    // Illegal overlaps yield the corresponding error during iteration.
+    // Illegal overlaps panic with the corresponding message during iteration.
     #[test]
     fn bad_overlaps() {
         // Allocated overlapping a different allocated type.
@@ -712,13 +711,20 @@ mod tests {
         // Input:  [    PK     ]
         //               [ DZ  ]
         //
-        // Output: Err
+        // Output: panic
         {
-            let mut preallocated =
-                [Range::new(0, 10, Type::PhysKernel), Range::new(5, 5, Type::DataZbi)];
-            shuffle(&mut preallocated);
-            let mut iter = InputRanges::new(&mut [], &mut preallocated);
-            assert_eq!(iter.next(), Some(Err(InputRangesError::OverlappingAllocatedRanges)));
+            let err = std::panic::catch_unwind(|| {
+                let mut preallocated =
+                    [Range::new(0, 10, Type::PhysKernel), Range::new(5, 5, Type::DataZbi)];
+                shuffle(&mut preallocated);
+                let mut iter = NormalizedInputRanges::new(&mut [], &mut preallocated);
+                let _ = iter.next();
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<&str>(),
+                Some(&"preallocated ranges of different types overlap"),
+            );
         }
 
         // Allocated overlapping reserved.
@@ -726,12 +732,19 @@ mod tests {
         // Input:  [     R     ]
         //         [ PK  ]
         //
-        // Output: Err
+        // Output: panic
         {
-            let mut zbi_ranges = [new_zbi_range(0, 20, zbi::MemType::RESERVED)];
-            let mut preallocated = [Range::new(0, 10, Type::PhysKernel)];
-            let mut iter = InputRanges::new(&mut zbi_ranges, &mut preallocated);
-            assert_eq!(iter.next(), Some(Err(InputRangesError::AllocatedOverlapsNonRam)));
+            let err = std::panic::catch_unwind(|| {
+                let mut zbi_ranges = [new_zbi_range(0, 20, zbi::MemType::RESERVED)];
+                let mut preallocated = [Range::new(0, 10, Type::PhysKernel)];
+                let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut preallocated);
+                let _ = iter.next();
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<&str>(),
+                Some(&"preallocated range overlaps reserved or peripheral range"),
+            );
         }
 
         // Allocated overlapping peripheral.
@@ -739,17 +752,24 @@ mod tests {
         // Input:  [     P     ]
         //         [ PK  ]
         //
-        // Output: Err
+        // Output: panic
         {
-            let mut zbi_ranges = [new_zbi_range(0, 20, zbi::MemType::PERIPHERAL)];
-            let mut preallocated = [Range::new(0, 10, Type::PhysKernel)];
-            let mut iter = InputRanges::new(&mut zbi_ranges, &mut preallocated);
-            assert_eq!(iter.next(), Some(Err(InputRangesError::AllocatedOverlapsNonRam)));
+            let err = std::panic::catch_unwind(|| {
+                let mut zbi_ranges = [new_zbi_range(0, 20, zbi::MemType::PERIPHERAL)];
+                let mut preallocated = [Range::new(0, 10, Type::PhysKernel)];
+                let mut iter = NormalizedInputRanges::new(&mut zbi_ranges, &mut preallocated);
+                let _ = iter.next();
+            })
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<&str>(),
+                Some(&"preallocated range overlaps reserved or peripheral range"),
+            );
         }
     }
 
     // Non-allocated entries (including zero-sized ones) in `preallocated_ranges` panic in
-    // `InputRanges::new`.
+    // `NormalizedInputRanges::new`.
     #[test]
     fn non_allocated_preallocated_range() {
         for bad in [
@@ -761,7 +781,7 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut preallocated = [bad];
-                    let _ = InputRanges::new(&mut [], &mut preallocated);
+                    let _ = NormalizedInputRanges::new(&mut [], &mut preallocated);
                 })
                 .is_err()
             );
