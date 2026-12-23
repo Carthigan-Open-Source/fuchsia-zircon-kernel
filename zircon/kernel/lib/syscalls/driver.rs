@@ -27,8 +27,7 @@ pub fn sys_vmo_create_contiguous(
     bti: HandleValue,
     size: usize,
     mut alignment_log2: u32,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("size 0x{:x}\n", size);
 
     if size == 0 {
@@ -64,8 +63,7 @@ pub fn sys_vmo_create_contiguous(
         VmObjectDispatcher::create(vmo.vmo(), size as u64, InitialMutability::Mutable)?;
 
     // create a handle and attach the dispatcher to it
-    *out = up.make_and_add_handle(kernel_handle, rights)?;
-    Ok(())
+    up.make_and_add_handle(kernel_handle, rights)
 }
 
 // zx_status_t zx_vmo_create_physical
@@ -74,8 +72,7 @@ pub fn sys_vmo_create_physical(
     hrsrc: HandleValue,
     paddr: zx_paddr_t,
     size: usize,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("size 0x{:x}\n", size);
 
     if size == 0 {
@@ -102,8 +99,7 @@ pub fn sys_vmo_create_physical(
         VmObjectDispatcher::create(vmo.vmo(), size as u64, InitialMutability::Mutable)?;
 
     // create a handle and attach the dispatcher to it
-    *out = up.make_and_add_handle(kernel_handle, rights)?;
-    Ok(())
+    up.make_and_add_handle(kernel_handle, rights)
 }
 
 // zx_status_t zx_ioports_request

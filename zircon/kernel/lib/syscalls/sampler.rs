@@ -30,8 +30,7 @@ pub fn sys_sampler_create(
     rsrc: HandleValue,
     options: u64,
     config_ptr: UserInPtr<zx_sampler_config_t>,
-    out_handle: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("options {:#x}\n", options);
 
     if options != 0 {
@@ -65,8 +64,7 @@ pub fn sys_sampler_create(
     }
 
     let (kernel_handle, rights) = SamplerDispatcher::create(config)?;
-    *out_handle = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }
 
 #[syscall]

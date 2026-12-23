@@ -113,11 +113,7 @@ fn job_set_policy_timer_slack(
 }
 
 #[syscall]
-pub fn sys_job_create(
-    parent_job: HandleValue,
-    options: u32,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_job_create(parent_job: HandleValue, options: u32) -> Result<HandleValue, Status> {
     ltracef!("parent: {:#x}\n", parent_job.raw_value());
 
     if options != 0 {
@@ -131,8 +127,7 @@ pub fn sys_job_create(
         ZX_RIGHT_MANAGE_JOB,
     )?;
     let (handle, rights) = JobDispatcher::create(options, parent)?;
-    *out = up.make_and_add_handle(handle, rights)?;
-    Ok(())
+    up.make_and_add_handle(handle, rights)
 }
 
 #[syscall]
@@ -196,6 +191,6 @@ pub fn sys_job_set_critical(
 }
 
 #[syscall]
-pub fn sys_job_suspend(_handle: HandleValue, _token: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_job_suspend(_handle: HandleValue) -> Result<HandleValue, Status> {
     Err(Status::NOT_SUPPORTED)
 }

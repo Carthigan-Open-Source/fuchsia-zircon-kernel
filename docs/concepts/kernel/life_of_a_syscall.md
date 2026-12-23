@@ -242,11 +242,7 @@ architecture-agnostic.
 
 ```
 #[syscall]
-pub fn sys_channel_create(
-    options: u32,
-    out0: &mut HandleValue,
-    out1: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_channel_create(options: u32) -> Result<(HandleValue, HandleValue), Status> {
     ...
 }
 ```

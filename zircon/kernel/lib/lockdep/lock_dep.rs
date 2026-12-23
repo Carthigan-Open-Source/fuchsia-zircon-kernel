@@ -9,47 +9,77 @@
 mod lock_dep_ffi;
 
 use crate::backtrace::Backtrace;
-use crate::kernel::event::Event;
+#[cfg(ktest)]
+use crate::kernel::event::AutounsignalEvent;
 use crate::kernel::percpu::PerCpu;
-use crate::kernel::relaxed_atomic::RelaxedAtomicBool;
-use crate::kernel::thread::{self, Interruptible, LOW_PRIORITY, Thread};
+#[cfg(ktest)]
+use crate::kernel::thread::Interruptible;
+use crate::kernel::thread::{self, LOW_PRIORITY, Thread};
+#[cfg(ktest)]
 use crate::ksync_kernel::TrackedMutex;
-use crate::platform_rs::timer::{DurationMono, InstantMono};
+use crate::platform_rs::timer::DurationMono;
+#[cfg(ktest)]
+use crate::platform_rs::timer::InstantMono;
 use core::ffi::{CStr, c_void};
+#[cfg(ktest)]
 use core::pin::Pin;
 use core::ptr;
-use core::sync::atomic::Ordering;
+#[cfg(ktest)]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, Ordering};
 use debug::kernel_oops;
 use fbl::NameArray;
-use init::{LK_INIT_LEVEL_EARLIEST, LK_INIT_LEVEL_THREADING, LkInitLevel};
+#[cfg(ktest)]
+use init::LK_INIT_LEVEL_EARLIEST;
+use init::{LK_INIT_LEVEL_THREADING, LkInitLevel};
 use kprint::{kprint, kprintln};
+#[cfg(ktest)]
 use ksync::KMutex;
+#[cfg(ktest)]
 use lazy_init::{LazyInit, NoCheck};
 use lock_dep_ffi::cpp_lockdep_thread_lock_state_init;
 use lockdep::{LOCK_FLAGS_IRQ_SAFE, LockFlags};
+#[cfg(ktest)]
 use pin_init::pin_init;
 use zr::OpaqueFacade;
+#[cfg(ktest)]
 use zx_status::Status;
 
 const MAX_LOCK_DEPENDENCIES: usize = 193;
 
 /// Atomic flag used to indicate that a loop detection pass needs to be performed.
 ///
-/// Relaxed ordering suffices because `LockDependencySet` updates use relaxed atomics and the
-/// polling loop-detector thread does not depend on any non-atomic stores published via this flag.
-static LOOP_DETECTION_GRAPH_IS_DIRTY: RelaxedAtomicBool = RelaxedAtomicBool::new(false);
+/// `Release` swaps in [`system_trigger_loop_detection`] form a release sequence that pairs with
+/// `Acquire` swaps in [`lock_dep_thread`] so all newly recorded edges from every triggering CPU
+/// are visible to the loop detection pass.
+static LOOP_DETECTION_GRAPH_IS_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// Event to wait on the completion of a triggered loop detection pass. This is
-/// primarily to bound the async loop detection report when testing.
-static DETECTION_COMPLETE_EVENT: LazyInit<Event, NoCheck> = LazyInit::uninit();
+/// Generation counter incremented whenever a test requests a synchronized loop detection pass.
+#[cfg(ktest)]
+static DETECTION_REQUESTED_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// Synchronizes the access to the loop detection completion event.
+/// Latest requested generation whose loop detection pass has completed.
+#[cfg(ktest)]
+static DETECTION_COMPLETED_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Auto-unsignaling event to wake a waiter on completion of a requested loop detection pass.
+///
+/// [`DETECTION_COMPLETE_LOCK`] ensures at most one thread waits on this event at a time, and
+/// `AutounsignalEvent` consumes any stale signal under its internal wait-queue lock before
+/// rechecking [`DETECTION_COMPLETED_GEN`].
+#[cfg(ktest)]
+static DETECTION_COMPLETE_EVENT: LazyInit<AutounsignalEvent, NoCheck> = LazyInit::uninit();
+
+/// Serializes callers of [`trigger_and_wait_for_loop_detection`] so at most one waiter uses
+/// [`DETECTION_COMPLETE_EVENT`] at a time.
+#[cfg(ktest)]
 #[ksync::guarded]
 struct DetectionCompleteLock {
     #[mutex]
     lock: KMutex<TrackedMutex>,
 }
 
+#[cfg(ktest)]
 static DETECTION_COMPLETE_LOCK: LazyInit<DetectionCompleteLock, NoCheck> = LazyInit::uninit();
 
 /// Opaque representation of C++ `lockdep::ValidatorLockClassState`.
@@ -109,6 +139,25 @@ impl ValidatorLockClassState {
         })
     }
 
+    /// Clears the dependency set of `self` and returns it to its own connected set
+    /// (`ValidatorLockClassState::Reset()`).
+    ///
+    /// `Reset()` only performs relaxed atomic stores, and `LockDependencySet::Iterator` caches each
+    /// slot on a single atomic load, so calling this concurrently with lock validation or loop
+    /// detection is memory-safe. However, clearing `dependency_set_` concurrently with
+    /// `AddLockClass()` can orphan wrap-around probe entries in the open-addressed table (causing
+    /// missed lookups or duplicate entries until cleared again), and racing with loop detection can
+    /// leave partial disjoint-set resets. Tests call this between test cases when no locks under
+    /// test are held to discard the lock ordering they established.
+    #[cfg(ktest)]
+    pub fn reset(&self) {
+        // SAFETY: `ValidatorLockClassState` is a zero-sized `!Freeze` opaque FFI handle via
+        // `OpaqueFacade`, so `&Self` covers zero Rust-visible bytes and suppresses
+        // `readonly`/`noalias` while C++ performs relaxed-atomic interior mutation on the live,
+        // 8-byte-aligned `ValidatorLockClassState` backing object for this call.
+        unsafe { lock_dep_ffi::cpp_lockdep_state_reset(ptr::from_ref(self).cast_mut()) };
+    }
+
     /// Returns an iterator over the dependency set of `self`
     /// (`ValidatorLockClassState::dependency_set()`).
     pub fn dependency_set(&self) -> impl Iterator<Item = &'static Self> + '_ {
@@ -151,8 +200,33 @@ impl AcquiredLockEntry {
 
 /// Representation of C++ `lockdep::LockResult` (`enum class LockResult : uint8_t`).
 #[repr(transparent)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LockResult(u8);
+
+// LINT.IfChange(lock_result)
+impl LockResult {
+    /// The acquisition passed validation.
+    pub const SUCCESS: Self = Self(0);
+    /// Another lock of the same non-nestable class is already held.
+    pub const ALREADY_ACQUIRED: Self = Self(1);
+    /// The acquisition inverts a previously observed lock order.
+    pub const OUT_OF_ORDER: Self = Self(2);
+    /// A nestable lock was not acquired with a strictly greater order.
+    pub const INVALID_NESTING: Self = Self(3);
+    /// An irq-unsafe lock was acquired while holding an irq-safe lock.
+    pub const INVALID_IRQ_SAFETY: Self = Self(4);
+    /// The same lock instance is already held.
+    pub const REENTRANCE: Self = Self(5);
+    /// A lock is held where no locks may be held.
+    pub const SHOULD_NOT_HOLD: Self = Self(6);
+    /// A lock was acquired while holding a leaf lock.
+    pub const ACQUIRE_AFTER_LEAF: Self = Self(7);
+    /// The dependency set of a lock class is full.
+    pub const MAX_LOCK_DEPENDENCIES: Self = Self(8);
+    /// Internal result for a dependency set update that adds no new edge.
+    pub const DEPENDENCY_EXISTS: Self = Self(9);
+}
+// LINT.ThenChange(//zircon/kernel/lib/lockdep/lock_dep_ffi.cc:lock_result)
 
 impl LockResult {
     /// Returns a string representation of the given `LockResult` (`lockdep::ToString(result)`).
@@ -181,6 +255,35 @@ impl ThreadLockState {
     const fn as_mut_ptr(&self) -> *mut Self {
         self.0.get().cast()
     }
+
+    /// Returns the result of the most recent validated acquisition recorded in the
+    /// `ThreadLockState` that `lock_flags` selects (`ThreadLockState::Get(lock_flags)` and
+    /// `ThreadLockState::last_result()`).
+    ///
+    /// The current thread's state is selected unless `lock_flags` contains
+    /// [`LOCK_FLAGS_IRQ_SAFE`], which selects the current CPU's state.
+    ///
+    /// # Safety
+    ///
+    /// - When `(lock_flags & LOCK_FLAGS_IRQ_SAFE) != 0`, the caller must run with the current
+    ///   CPU's `PerCpu` pointer initialized and interrupts disabled, so that the per-CPU state is
+    ///   initialized and is not concurrently modified by an interrupt handler or read after
+    ///   migrating to another CPU.
+    /// - Otherwise, the caller must run on a CPU with a valid, initialized current `Thread`.
+    #[cfg(ktest)]
+    pub unsafe fn current_last_result(lock_flags: LockFlags) -> LockResult {
+        debug_assert!((lock_flags & LOCK_FLAGS_IRQ_SAFE) == 0 || crate::arch_rs::ints_disabled());
+        // SAFETY: The caller upholds the exact conditional `PerCpu` / current-`Thread`
+        // preconditions required by `system_get_thread_lock_state`.
+        let state = unsafe { system_get_thread_lock_state(lock_flags) };
+        // SAFETY: By `system_get_thread_lock_state`'s postcondition, `state` is a non-null,
+        // `align_of::<ThreadLockState>()`-aligned pointer to the live, initialized
+        // `ThreadLockState` of the current thread or CPU. For non-irq-safe flags,
+        // `Thread::lock_state` is only modified by the current thread; for irq-safe flags,
+        // interrupts are disabled so no local IRQ handler or CPU migration can concurrently
+        // modify `PerCpu::lock_state`.
+        unsafe { lock_dep_ffi::cpp_lockdep_thread_lock_state_last_result(state.cast_const()) }
+    }
 }
 
 impl Drop for ThreadLockState {
@@ -199,30 +302,55 @@ extern "C" fn lock_dep_thread(_arg: *mut c_void) -> i32 {
         // Check to see if our graph has been flagged as dirty once every 2 seconds.
         let _ = thread::sleep_relative(DurationMono::from_seconds(2));
 
-        if LOOP_DETECTION_GRAPH_IS_DIRTY.load() {
-            LOOP_DETECTION_GRAPH_IS_DIRTY.store(false);
+        #[cfg(ktest)]
+        let (requested_gen, completed_gen) = (
+            // Ordering: `Acquire` pairs with `Release` in `trigger_and_wait_for_loop_detection` so
+            // all lockdep edges added before the request happen-before this pass.
+            DETECTION_REQUESTED_GEN.load(Ordering::Acquire),
+            // Ordering: `Relaxed`, as only `lock_dep_thread` writes `DETECTION_COMPLETED_GEN`.
+            DETECTION_COMPLETED_GEN.load(Ordering::Relaxed),
+        );
+        #[cfg(ktest)]
+        let wait_requested = requested_gen > completed_gen;
+        #[cfg(not(ktest))]
+        let wait_requested = false;
+
+        // Ordering: `Acquire` pairs with the `Release` swap release sequence in
+        // `system_trigger_loop_detection`.
+        if LOOP_DETECTION_GRAPH_IS_DIRTY.swap(false, Ordering::Acquire) || wait_requested {
             // SAFETY: Called solely from the single dedicated `lockdep` loop-detection thread
-            // (spawned at `LK_INIT_LEVEL_THREADING`, after `lock_dep_event_init` at
-            // `LK_INIT_LEVEL_EARLIEST`), satisfying `lockdep::LoopDetectionPass`'s non-reentrancy
-            // requirement and guaranteeing `DETECTION_COMPLETE_EVENT` is initialized.
+            // (spawned at `LK_INIT_LEVEL_THREADING`), satisfying `lockdep::LoopDetectionPass`'s
+            // non-reentrancy requirement.
             unsafe {
                 lock_dep_ffi::cpp_lockdep_loop_detection_pass();
-                DETECTION_COMPLETE_EVENT.get_unchecked().signal();
+            }
+            #[cfg(ktest)]
+            if wait_requested {
+                // Ordering: `Release` publishes pass completion before signaling the event.
+                DETECTION_COMPLETED_GEN.store(requested_gen, Ordering::Release);
+                // SAFETY: `DETECTION_COMPLETE_EVENT` was initialized at `LK_INIT_LEVEL_EARLIEST`,
+                // before `lock_dep_thread` was spawned at `LK_INIT_LEVEL_THREADING`.
+                unsafe {
+                    DETECTION_COMPLETE_EVENT.get_unchecked().signal();
+                }
             }
         }
     }
 }
 
+#[cfg(ktest)]
 fn lock_dep_event_init(_level: LkInitLevel) {
     // SAFETY: `LK_INIT_LEVEL_EARLIEST` runs once on CPU 0 in `lk_main` with interrupts disabled
     // before `bootstrap2`, kernel threads, or secondary CPUs exist.
     unsafe {
-        let Ok(()) = Pin::static_ref(&DETECTION_COMPLETE_EVENT).init_pin(Event::init_unsignaled());
+        let Ok(()) = Pin::static_ref(&DETECTION_COMPLETE_EVENT)
+            .init_pin(AutounsignalEvent::init_unsignaled());
         let Ok(()) = Pin::static_ref(&DETECTION_COMPLETE_LOCK)
             .init_pin(pin_init!(DetectionCompleteLock { lock <- KMutex::init() }));
     }
 }
 
+#[cfg(ktest)]
 init::lk_init_hook!(lockdep_event, lock_dep_event_init, LK_INIT_LEVEL_EARLIEST);
 
 fn lock_dep_init(_level: LkInitLevel) {
@@ -243,20 +371,52 @@ fn lock_dep_init(_level: LkInitLevel) {
 
 init::lk_init_hook!(lockdep, lock_dep_init, LK_INIT_LEVEL_THREADING);
 
-/// Waits for a loop detection pass to complete, or times out. This is exposed for tests.
+/// Triggers a loop detection pass and waits for it to complete, or times out.
+///
+/// This is exposed for tests. `LK_INIT_LEVEL_THREADING` (`lock_dep_init`) must have completed for
+/// the loop-detection worker thread to exist and signal completion.
+///
+/// # Errors
+///
+/// Returns an error if waiting for the loop-detection pass times out or is interrupted:
+///
+/// - [`Status::TIMED_OUT`] if `deadline` expires before the pass completes.
+/// - [`thread::ZX_ERR_INTERNAL_INTR_KILLED`] if the calling thread is signaled for kill while
+///   waiting.
+/// - [`thread::ZX_ERR_INTERNAL_INTR_RETRY`] (`Status::INTERRUPTED_RETRY`) if the calling thread
+///   is suspended while waiting.
 ///
 /// # Safety
 ///
-/// Must only be called in blockable thread context after `LK_INIT_LEVEL_EARLIEST`
-/// (`lock_dep_event_init`) and threading initialization have completed.
-unsafe fn trigger_and_wait_for_loop_detection(deadline: InstantMono) -> Result<(), Status> {
-    // SAFETY: Caller guarantees `LK_INIT_LEVEL_EARLIEST` (`lock_dep_event_init`) has completed.
+/// The caller must run in a blockable thread context with no spinlocks held
+/// (`num_spinlocks_held() == 0`) after `LK_INIT_LEVEL_EARLIEST` (`lock_dep_event_init`) and
+/// threading initialization have completed.
+///
+/// # Panics
+///
+/// Panics if a `ChainLockTransaction` is active on the current CPU.
+#[cfg(ktest)]
+pub unsafe fn trigger_and_wait_for_loop_detection(deadline: InstantMono) -> Result<(), Status> {
+    crate::kconcurrent::assert_no_transaction_active();
+    // SAFETY: Caller guarantees `LK_INIT_LEVEL_EARLIEST` (`lock_dep_event_init`) and threading
+    // initialization have completed, blocking is permitted, and no spinlocks are held.
+    // `assert_no_transaction_active()` above verified no `ChainLockTransaction` is active on this
+    // CPU, and `DETECTION_COMPLETE_LOCK` is private to this function and never re-entered while
+    // held.
     ksync::lock!(let _guard = unsafe { DETECTION_COMPLETE_LOCK.get_unchecked() }.lock_lock());
-    // SAFETY: As above.
-    let _ = unsafe { DETECTION_COMPLETE_EVENT.get_unchecked() }.unsignal();
-    system_trigger_loop_detection();
-    // SAFETY: As above.
-    unsafe { DETECTION_COMPLETE_EVENT.get_unchecked() }.wait_deadline(deadline, Interruptible::Yes)
+    // Ordering: `Release` pairs with `Acquire` in `lock_dep_thread` so all lockdep edges added
+    // before this call are visible to the pass that fulfills `target_gen`.
+    let target_gen = DETECTION_REQUESTED_GEN.fetch_add(1, Ordering::Release) + 1;
+    // SAFETY: Caller guarantees `LK_INIT_LEVEL_EARLIEST` (`lock_dep_event_init`) has completed.
+    let event = unsafe { DETECTION_COMPLETE_EVENT.get_unchecked() };
+    // Ordering: `Acquire` pairs with `Release` in `lock_dep_thread` when publishing completion.
+    // `AutounsignalEvent` clears any stale signal under its wait-queue lock, so looping back to
+    // recheck `DETECTION_COMPLETED_GEN` neither wakes prematurely from an in-flight pass nor loses
+    // a wakeup.
+    while DETECTION_COMPLETED_GEN.load(Ordering::Acquire) < target_gen {
+        event.wait_deadline(deadline, Interruptible::Yes)?;
+    }
+    Ok(())
 }
 
 /// Prints a kernel oops when a normal lock order violation is detected
@@ -372,6 +532,10 @@ fn system_circular_lock_dependency_detected(connected_set_root: &ValidatorLockCl
 /// - When `(lock_flags & LOCK_FLAGS_IRQ_SAFE) != 0`, the current CPU's `PerCpu` pointer must be
 ///   initialized.
 /// - Otherwise, the calling CPU must have a valid, initialized current `Thread`.
+///
+/// When these preconditions are met, the returned pointer is non-null,
+/// `align_of::<ThreadLockState>()`-aligned, and points to the live, initialized `ThreadLockState`
+/// of the current CPU or thread (which is never accessed via `&mut ThreadLockState` while live).
 #[inline]
 unsafe fn system_get_thread_lock_state(lock_flags: LockFlags) -> *mut ThreadLockState {
     if (lock_flags & LOCK_FLAGS_IRQ_SAFE) != 0 {
@@ -392,7 +556,9 @@ pub fn system_init_thread_lock_state(_state: &ThreadLockState) {}
 /// is set.
 #[inline]
 fn system_trigger_loop_detection() {
-    LOOP_DETECTION_GRAPH_IS_DIRTY.store(true);
+    // Ordering: `Release` RMW preserves the release sequence across concurrent writers so the
+    // `Acquire` swap in `lock_dep_thread` synchronizes with every prior edge insertion.
+    let _ = LOOP_DETECTION_GRAPH_IS_DIRTY.swap(true, Ordering::Release);
 }
 
 #[cfg(console_enabled)]
@@ -472,4 +638,131 @@ mod console {
         command_lock_dep,
         CMD_AVAIL_NORMAL
     );
+}
+
+/// Unit tests for `lockdep` ktest hooks and loop-detection synchronization.
+#[cfg(ktest)]
+#[unittest::suite(name = "lockdep")]
+mod tests {
+    #[cfg(lock_dep_enabled_feature_level = "2")]
+    use super::ValidatorLockClassState;
+    use super::{LockResult, NameArray, ThreadLockState, trigger_and_wait_for_loop_detection};
+    use crate::arch_rs::InterruptDisableGuard;
+    use crate::ksync_kernel::{TrackedMutex, TrackedSpinlock};
+    use crate::platform_rs::timer::InstantMono;
+    #[cfg(lock_dep_enabled_feature_level = "2")]
+    use core::ptr;
+    use ksync::KMutex;
+    use lockdep::{LOCK_FLAGS_IRQ_SAFE, LOCK_FLAGS_NONE};
+    use pin_init::{pin_init, stack_pin_init};
+    #[cfg(lock_dep_enabled_feature_level = "2")]
+    use unittest::unwrap_some;
+    use unittest::{assert_ok, expect_true};
+    use zx_status::Status;
+
+    #[ksync::guarded]
+    struct TestLocks {
+        #[mutex]
+        outer: KMutex<TrackedMutex>,
+        #[mutex]
+        inner: KMutex<TrackedMutex>,
+        #[mutex]
+        irq_lock: KMutex<TrackedSpinlock>,
+    }
+
+    /// Verifies `LockResult` named constants, `Eq`, `Debug`, and `to_cstr`.
+    #[test]
+    fn lock_result_constants() {
+        const ALL: [LockResult; 10] = [
+            LockResult::SUCCESS,
+            LockResult::ALREADY_ACQUIRED,
+            LockResult::OUT_OF_ORDER,
+            LockResult::INVALID_NESTING,
+            LockResult::INVALID_IRQ_SAFETY,
+            LockResult::REENTRANCE,
+            LockResult::SHOULD_NOT_HOLD,
+            LockResult::ACQUIRE_AFTER_LEAF,
+            LockResult::MAX_LOCK_DEPENDENCIES,
+            LockResult::DEPENDENCY_EXISTS,
+        ];
+
+        for (i, &res) in ALL.iter().enumerate() {
+            expect_true!(ALL[i] == res);
+            expect_true!(res.to_cstr() != c"Unknown");
+            for &other in &ALL[i + 1..] {
+                expect_true!(res != other);
+            }
+        }
+
+        let formatted = NameArray::<32>::from_fmt(format_args!("{:?}", LockResult::SUCCESS));
+        expect_true!(formatted.as_str() == Ok("LockResult(0)"));
+    }
+
+    /// Exercises ktest lockdep hooks and loop-detection waits.
+    #[test]
+    fn ktest_hooks_smoke() {
+        stack_pin_init!(let locks = pin_init!(TestLocks {
+            outer <- KMutex::init(),
+            inner <- KMutex::init(),
+            irq_lock <- KMutex::init(),
+        }));
+        let locks = locks.into_ref().get_ref();
+
+        {
+            ksync::lock!(let _outer = locks.lock_outer());
+            ksync::lock!(let _inner = locks.lock_inner());
+        }
+        // SAFETY: Kernel unit tests run on a valid, initialized kernel thread.
+        let thread_res = unsafe { ThreadLockState::current_last_result(LOCK_FLAGS_NONE) };
+        expect_true!(thread_res == LockResult::SUCCESS);
+
+        let cpu_res = {
+            let _irqd = InterruptDisableGuard::new();
+            {
+                ksync::lock!(let _irq = locks.lock_irq_lock());
+            }
+            // SAFETY: `PerCpu` is initialized and `_irqd` disables interrupts for this call.
+            unsafe { ThreadLockState::current_last_result(LOCK_FLAGS_IRQ_SAFE) }
+        };
+        expect_true!(cpu_res == LockResult::SUCCESS);
+
+        #[cfg(lock_dep_enabled_feature_level = "2")]
+        {
+            let outer_id =
+                unwrap_some!(locks.outer.raw_mutex().class_id(), "outer lock class_id missing")
+                    .cast::<ValidatorLockClassState>();
+            let inner_id =
+                unwrap_some!(locks.inner.raw_mutex().class_id(), "inner lock class_id missing")
+                    .cast::<ValidatorLockClassState>();
+
+            let outer_state = unwrap_some!(
+                ValidatorLockClassState::iter().find(|&s| ptr::eq(s, outer_id)),
+                "outer lock class not registered"
+            );
+            let inner_state = unwrap_some!(
+                ValidatorLockClassState::iter().find(|&s| ptr::eq(s, inner_id)),
+                "inner lock class not registered"
+            );
+
+            // Acquiring `outer` then `inner` above recorded `outer` in `inner`'s dependency set.
+            expect_true!(inner_state.dependency_set().any(|dep| ptr::eq(dep, outer_state)));
+
+            inner_state.reset();
+            outer_state.reset();
+            expect_true!(inner_state.dependency_set().next().is_none());
+            expect_true!(outer_state.dependency_set().next().is_none());
+        }
+
+        // Verify an already-expired deadline does not wedge subsequent loop-detection waits.
+        // SAFETY: Kernel unit tests run in blockable thread context with no spinlocks held, after
+        // `LK_INIT_LEVEL_EARLIEST` and threading initialization.
+        let expired = unsafe { trigger_and_wait_for_loop_detection(InstantMono(0)) };
+        expect_true!(expired == Ok(()) || expired == Err(Status::TIMED_OUT));
+
+        // SAFETY: As above.
+        assert_ok!(
+            unsafe { trigger_and_wait_for_loop_detection(InstantMono::INFINITE) },
+            "loop detection pass failed"
+        );
+    }
 }

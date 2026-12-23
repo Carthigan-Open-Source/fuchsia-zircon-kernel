@@ -35,9 +35,7 @@ use crate::kernel::owned_wait_queue::OwnedWaitQueue;
 use crate::kernel::relaxed_atomic::{RelaxedAtomicU32, RelaxedAtomicU64, RelaxedAtomicUsize};
 use crate::kernel::restricted_state::RestrictedState;
 use crate::kernel::scheduler;
-use crate::kernel::scheduler_state::{
-    SchedulerState, SchedulerStateBaseProfile, ThreadStateKind, WaitQueueEffectiveProfile,
-};
+use crate::kernel::scheduler_state::{SchedulerState, ThreadStateKind, WaitQueueEffectiveProfile};
 use crate::kernel::types::{cpu_mask_t, cpu_num_t};
 use crate::kernel::wait_queue::{
     ResourceOwnership, ThreadState, WaitQueue, WaitQueueBase, WaitQueueLockClass,
@@ -72,6 +70,8 @@ pub use dump::{
     current_dump_during_panic, current_get_backtrace, current_get_backtrace_with_fp,
     dump_current_stack,
 };
+use handle::assert_no_queue_lock_held;
+pub(in crate::kernel) use handle::assert_scheduler_op_context;
 pub use handle::{NewThreadHandle, ThreadBuilder, ThreadHandle, TimedOut};
 pub use init::{
     create_idle_thread, current_become_idle, init_early, secondary_cpu_entry,
@@ -1975,7 +1975,9 @@ impl Thread {
 
     /// Acquires the thread's lock and returns a snapshot of its base profile
     /// (`Thread::SnapshotBaseProfile`).
+    #[inline(never)]
     pub fn snapshot_base_profile(&self) -> scheduler::BaseProfile {
+        assert_no_queue_lock_held("Thread::snapshot_base_profile");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -1987,7 +1989,9 @@ impl Thread {
 
     /// Acquires the thread's lock and returns a snapshot of its effective profile
     /// (`Thread::SnapshotEffectiveProfile`).
+    #[inline(never)]
     pub fn snapshot_effective_profile(&self) -> scheduler::EffectiveProfile {
+        assert_no_queue_lock_held("Thread::snapshot_effective_profile");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2001,8 +2005,10 @@ impl Thread {
     ///
     /// Hard affinity will always be respected by the scheduler; the scheduler will panic if it
     /// cannot satisfy this affinity.
+    #[inline(never)]
     pub fn get_cpu_affinity(&self) -> cpu_mask_t {
         self.assert_canary();
+        assert_no_queue_lock_held("Thread::get_cpu_affinity");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2017,8 +2023,10 @@ impl Thread {
     /// Soft affinity indicates where the thread should ideally be scheduled. The scheduler will
     /// respect the mask unless there are no other options (e.g., the soft affinity and hard
     /// affinity don't contain any common CPUs). If the two masks conflict, the hard affinity wins.
+    #[inline(never)]
     pub fn get_soft_cpu_affinity(&self) -> cpu_mask_t {
         self.assert_canary();
+        assert_no_queue_lock_held("Thread::get_soft_cpu_affinity");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2032,7 +2040,9 @@ impl Thread {
     ///
     /// This takes the thread's lock to ensure there are no races while calculating
     /// the runtime of the thread.
+    #[inline(never)]
     pub fn runtime(&self) -> DurationMono {
+        assert_no_queue_lock_held("Thread::runtime");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2044,7 +2054,9 @@ impl Thread {
 
     /// Returns the last CPU the given thread was run on, or `INVALID_CPU` if the
     /// thread has never run (`Thread::LastCpu`).
+    #[inline(never)]
     pub fn last_cpu(&self) -> cpu_num_t {
+        assert_no_queue_lock_held("Thread::last_cpu");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2056,7 +2068,9 @@ impl Thread {
 
     /// Returns both the thread's total runtime and the last CPU it was run on under a single
     /// acquisition of the thread's lock.
+    #[inline(never)]
     pub fn runtime_and_last_cpu(&self) -> (DurationMono, cpu_num_t) {
+        assert_no_queue_lock_held("Thread::runtime_and_last_cpu");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2065,6 +2079,19 @@ impl Thread {
         );
         let proof = guard.proof();
         (proof.runtime(), proof.last_cpu())
+    }
+
+    /// Returns `true` if this thread is currently blocked in a wait queue.
+    #[inline(never)]
+    pub fn is_blocked(&self) -> bool {
+        assert_no_queue_lock_held("Thread::is_blocked");
+        crate::kconcurrent::single_chain_lock_guard_owned!(
+            guard,
+            self,
+            IRQ_SAVE_OPTION,
+            clt_tag!("Thread::IsBlocked")
+        );
+        matches!(guard.proof().state(), ThreadStateKind::Blocked | ThreadStateKind::BlockedReadLock)
     }
 
     /// Set the pointer to the user-mode thread, this will receive callbacks:
@@ -2231,8 +2258,9 @@ impl Thread {
     ///    (see #1). Note; it is possible that the old thread involved in a context switch is in
     ///    the process of dying, but we know that its process cannot exit (destroying its aspace in
     ///    the process) until after it has context switched for the last time.
-    #[inline]
+    #[inline(never)]
     pub fn get_aspace_ref(&self) -> Option<fbl::RefPtr<VmAspace>> {
+        assert_no_queue_lock_held("Thread::get_aspace_ref");
         crate::kconcurrent::single_chain_lock_guard_owned!(
             guard,
             self,
@@ -2879,16 +2907,10 @@ impl ThreadPtr {
     ///   has not been destroyed or joined.
     /// - The caller must not hold `self`'s lock or have an active `ChainLockTransaction` on the
     ///   current CPU (`TA_EXCL(chainlock_transaction_token, get_lock())`).
+    #[inline]
     pub unsafe fn is_blocked(self) -> bool {
-        // SAFETY: The caller guarantees `self` points to a valid, live `Thread`.
-        let thread = unsafe { self.as_ref() };
-        crate::kconcurrent::single_chain_lock_guard_owned!(
-            guard,
-            thread,
-            IRQ_SAVE_OPTION,
-            clt_tag!("ThreadPtr::is_blocked")
-        );
-        matches!(guard.proof().state(), ThreadStateKind::Blocked | ThreadStateKind::BlockedReadLock)
+        // SAFETY: The caller guarantees `self` points to a valid, live `Thread` for this call.
+        unsafe { self.as_ref() }.is_blocked()
     }
 
     /// Returns a snapshot of the thread's name (`Thread::name`), which is at most
@@ -2951,7 +2973,7 @@ impl ThreadPtr {
     /// - This function is called from normal thread context with no spinlocks, `self`'s lock, or
     ///   active `ChainLockTransaction` held on the current CPU.
     #[inline]
-    pub unsafe fn set_base_profile(self, profile: &SchedulerStateBaseProfile) {
+    pub unsafe fn set_base_profile(self, profile: &scheduler::BaseProfile) {
         // SAFETY: Caller guarantees `self` points to a valid, live `Thread` and that the calling
         // context is a normal thread context with no active `ChainLockTransaction` or spinlocks
         // held.

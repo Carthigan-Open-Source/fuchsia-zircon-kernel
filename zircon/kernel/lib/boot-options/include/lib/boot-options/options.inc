@@ -48,7 +48,7 @@ DEFINE_OPTION("kernel.compression.storage-strategy", CompressionStorageStrategy,
 DEFINE_OPTION("kernel.compression.strategy", CompressionStrategy, compression_strategy,
               {CompressionStrategy::kNone})
 
-DEFINE_OPTION("kernel.compression.threshold", uint32_t, compression_threshold, {70})
+DEFINE_OPTION("kernel.compression.threshold", uint32_t, compression_threshold, {80})
 
 DEFINE_OPTION("kernel.cprng-disable.hw-rng", bool, cprng_disable_hw_rng, {false})
 

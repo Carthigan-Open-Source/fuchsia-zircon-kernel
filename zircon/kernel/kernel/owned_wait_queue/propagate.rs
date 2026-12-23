@@ -9,7 +9,7 @@ use crate::counters::define_kcounter;
 use crate::kconcurrent::{
     Action, ChainLockProof, ChainLockResult, ChainLockTransaction, ChainLockTransactionToken,
     ChainLocked, DONE, EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, OwnerGuard, TransactionResult,
-    assert_no_transaction_active, clt_tag,
+    clt_tag,
 };
 use crate::kernel::scheduler;
 use crate::kernel::scheduler::{
@@ -17,7 +17,7 @@ use crate::kernel::scheduler::{
     SchedDiscipline, SchedDuration, SchedUtilization, SchedWeight,
     WaitQueueInheritedSchedulerState,
 };
-use crate::kernel::thread::{PreemptDisabledToken, Thread};
+use crate::kernel::thread::{PreemptDisabledToken, Thread, assert_scheduler_op_context};
 use crate::kernel::wait_queue::{ForceInheritance, assert_in_wait_queue};
 use core::ptr::NonNull;
 
@@ -1241,7 +1241,7 @@ impl OwnedWaitQueue {
 
     /// Changes a thread's base profile and deals with profile propagation side effects.
     pub fn set_thread_base_profile_and_propagate(thread: &Thread, profile: &BaseProfile) {
-        assert_no_transaction_active();
+        assert_scheduler_op_context("OwnedWaitQueue::set_thread_base_profile_and_propagate");
         // To change this thread's base profile, we need to start by locking the
         // entire PI chain starting from this thread.
         let do_transaction = |token: &ChainLockTransactionToken| -> TransactionResult<()> {
@@ -1305,7 +1305,7 @@ impl OwnedWaitQueue {
                 // SAFETY: The entire acyclic PI chain starting from `thread` was locked by
                 // `lock_pi_chain_from_thread`, interrupts and preemption are disabled by
                 // `EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION` with no scheduler `queue_lock_` held
-                // (`assert_no_transaction_active` at entry), `new_ipvs` and `old_ipvs` are stack
+                // (`assert_scheduler_op_context` at entry), `new_ipvs` and `old_ipvs` are stack
                 // copies, and no conflicting proofs, guards, or scheduler/storage borrows exist
                 // across the call.
                 unsafe {

@@ -7,15 +7,16 @@
 use super::current::current_get;
 use super::lifecycle::{DEFAULT_PRIORITY, create_etc};
 use super::preempt::preempt_hard_disabled;
-use super::{ContextSwitchFn, MigrateFn, Thread, ThreadPtr};
+use super::{ContextSwitchFn, MigrateFn, Thread, ThreadName, ThreadPtr};
 use crate::arch_rs::ops::num_spinlocks_held;
 use crate::arch_rs::{blocking_disallowed, curr_cpu_num, ints_disabled};
+use crate::backtrace::Backtrace;
 use crate::kconcurrent::assert_no_transaction_active;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::scheduler;
 use crate::kernel::scheduler_state::{HIGHEST_PRIORITY, LOWEST_PRIORITY};
-use crate::kernel::types::cpu_mask_t;
-use crate::platform_rs::timer::InstantMono;
+use crate::kernel::types::{cpu_mask_t, cpu_num_t};
+use crate::platform_rs::timer::{DurationMono, InstantMono};
 use crate::vm::vm_aspace::VmAspace;
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -24,6 +25,7 @@ use core::mem::{ManuallyDrop, MaybeUninit, align_of, size_of};
 use core::ptr::NonNull;
 use kalloc::prelude::*;
 use zx_status::Status;
+use zx_types::zx_koid_t;
 
 /// Outlined cold panic path for context-assertion failures so callers avoid inline formatting
 /// closures and SafeStack spills.
@@ -107,7 +109,7 @@ pub(super) fn assert_thread_exit_context(op: &str) {
 ///   (an expiring timeslice extension alone does not satisfy this check).
 /// - No `ChainLockTransaction` (and therefore no `Thread` chain lock) is active on the current CPU.
 #[inline(never)]
-fn assert_scheduler_op_context(op: &str) {
+pub(in crate::kernel) fn assert_scheduler_op_context(op: &str) {
     if num_spinlocks_held() != 0 || (blocking_disallowed() && !preempt_hard_disabled()) {
         core::hint::cold_path();
         panic_invalid_context(
@@ -116,6 +118,15 @@ fn assert_scheduler_op_context(op: &str) {
         );
     }
     assert_no_transaction_active();
+}
+
+/// Verifies that no CPU's scheduler `queue_lock_` is held on the current CPU.
+#[inline]
+pub(super) fn assert_no_queue_lock_held(op: &str) {
+    if num_spinlocks_held() != 0 {
+        core::hint::cold_path();
+        assert_no_queue_lock_held_slow(op);
+    }
 }
 
 #[cold]
@@ -243,10 +254,10 @@ zr::static_assert!(align_of::<Option<NewThreadHandle>>() == align_of::<*mut Thre
 // thread (its `entry`/`arg` contract is safe to execute on any thread), and `Drop`
 // (`ThreadPtr::forget`) may be invoked from any blockable kernel thread.
 unsafe impl Send for NewThreadHandle {}
-// SAFETY: `NewThreadHandle` has no interior mutability; its public `&self` operations (`as_raw`
-// and `Debug::fmt`) copy/format the `NonNull<Thread>` pointer without dereferencing `self.raw`,
-// the private `as_thread` exposes only `&Thread` (and `Thread: Sync`), and `raw` stays alive
-// while `&self` is borrowed because all consuming transitions take `self` by value.
+// SAFETY: All `&self` methods access atomic fields lock-free or synchronize via `Thread`'s chain
+// lock / `THREAD_LIST` lock, `attach_aspace` requires `&mut self`, the private `as_thread` exposes
+// only `&Thread` (and `Thread: Sync`), and `raw` stays alive while `&self` is borrowed because all
+// consuming transitions take `self` by value.
 unsafe impl Sync for NewThreadHandle {}
 
 impl NewThreadHandle {
@@ -351,6 +362,117 @@ impl NewThreadHandle {
     #[inline]
     pub const fn as_raw(&self) -> ThreadPtr {
         ThreadPtr(self.raw)
+    }
+
+    /// Returns the koid (thread ID) of this thread.
+    #[inline]
+    pub fn tid(&self) -> zx_koid_t {
+        self.as_thread().tid()
+    }
+
+    /// Returns the process koid of this thread, or `ZX_KOID_INVALID` for kernel threads.
+    #[inline]
+    pub fn pid(&self) -> zx_koid_t {
+        self.as_thread().pid()
+    }
+
+    /// Returns a snapshot of this thread's name.
+    #[inline]
+    pub fn name(&self) -> ThreadName {
+        self.as_thread().name()
+    }
+
+    /// Sets this thread's name (truncated to `ZX_MAX_NAME_LEN - 1` bytes plus NUL).
+    #[inline]
+    pub fn set_name(&self, name: &[u8]) {
+        self.as_thread().set_name(name);
+    }
+
+    /// Returns the last CPU this thread ran on (`INVALID_CPU` while unstarted).
+    #[inline]
+    pub fn last_cpu(&self) -> cpu_num_t {
+        self.as_thread().last_cpu()
+    }
+
+    /// Returns the hard CPU affinity mask of this thread.
+    #[inline]
+    pub fn cpu_affinity(&self) -> cpu_mask_t {
+        self.as_thread().get_cpu_affinity()
+    }
+
+    /// Returns the soft CPU affinity mask of this thread.
+    #[inline]
+    pub fn soft_cpu_affinity(&self) -> cpu_mask_t {
+        self.as_thread().get_soft_cpu_affinity()
+    }
+
+    /// Returns a snapshot of this thread's scheduling base profile.
+    #[inline]
+    pub fn snapshot_base_profile(&self) -> scheduler::BaseProfile {
+        self.as_thread().snapshot_base_profile()
+    }
+
+    /// Returns a snapshot of this thread's scheduling effective profile.
+    #[inline]
+    pub fn snapshot_effective_profile(&self) -> scheduler::EffectiveProfile {
+        self.as_thread().snapshot_effective_profile()
+    }
+
+    /// Dumps diagnostic information about this thread to the kernel console.
+    #[inline]
+    pub fn dump(&self, full: bool) {
+        self.as_thread().dump(full);
+    }
+
+    /// Sets the hard CPU affinity mask of this thread and returns its previous mask.
+    pub fn set_cpu_affinity(&self, affinity: cpu_mask_t) -> cpu_mask_t {
+        assert!(affinity != 0, "NewThreadHandle::set_cpu_affinity mask must be non-zero");
+        assert_scheduler_op_context("NewThreadHandle::set_cpu_affinity");
+        // SAFETY: `self` owns a live `Thread` and scheduler op context is verified above.
+        unsafe { ThreadPtr(self.raw).set_cpu_affinity(affinity) }
+    }
+
+    /// Sets the soft CPU affinity mask of this thread and returns its previous mask.
+    pub fn set_soft_cpu_affinity(&self, affinity: cpu_mask_t) -> cpu_mask_t {
+        assert_scheduler_op_context("NewThreadHandle::set_soft_cpu_affinity");
+        // SAFETY: `self` owns a live `Thread` and scheduler op context is verified above.
+        unsafe { ThreadPtr(self.raw).set_soft_cpu_affinity(affinity) }
+    }
+
+    /// Sets the scheduling base profile of this thread.
+    pub fn set_base_profile(&self, profile: &scheduler::BaseProfile) {
+        self.as_thread().set_base_profile(profile);
+    }
+
+    /// Sets or clears the migration callback invoked when this thread migrates or exits.
+    pub fn set_migrate_fn(&self, migrate_fn: Option<MigrateFn>) {
+        assert_blockable_context("NewThreadHandle::set_migrate_fn");
+        // SAFETY: `self` is an unstarted `Thread` in `THREAD_LIST` and context is blockable.
+        unsafe { self.as_thread().set_migrate_fn_inner(migrate_fn, false) };
+    }
+
+    /// Sets or clears the context-switch callback for this thread.
+    pub fn set_context_switch_fn(&self, context_switch_fn: Option<ContextSwitchFn>) {
+        assert_blockable_context("NewThreadHandle::set_context_switch_fn");
+        self.as_thread().set_context_switch_fn(context_switch_fn);
+    }
+
+    /// Attaches `aspace` as the active address space of this unstarted thread.
+    ///
+    /// # Safety
+    ///
+    /// Same lifetime and `VmAspace` type requirements as [`ThreadBuilder::attach_aspace`].
+    pub unsafe fn attach_aspace(&mut self, aspace: NonNull<VmAspace>) {
+        if num_spinlocks_held() != 0 {
+            core::hint::cold_path();
+            panic_invalid_context(
+                "NewThreadHandle::attach_aspace",
+                "called while holding a spinlock",
+            );
+        }
+        assert_no_transaction_active();
+        // SAFETY: `aspace` meets `attach_aspace_inner`'s contract per caller; context checked.
+        unsafe { self.attach_aspace_inner(aspace) };
     }
 
     /// Starts scheduling this thread and returns an owning [`ThreadHandle`].
@@ -469,10 +591,10 @@ zr::static_assert!(align_of::<Option<ThreadHandle>>() == align_of::<*mut Thread>
 // handle's current thread; joining, detaching, or leaking the handle may happen from any kernel
 // thread (other than the thread itself for `join`/`join_deadline`, which panics).
 unsafe impl Send for ThreadHandle {}
-// SAFETY: `ThreadHandle` has no interior mutability; its only `&self` operations (`as_raw` and
-// `Debug::fmt`) copy/format the `NonNull<Thread>` pointer without dereferencing `self.raw`, and
-// `raw` stays alive while `&self` is borrowed because teardown requires consuming `self` by value
-// and the thread is not detached.
+// SAFETY: All `&self` methods access atomic fields lock-free or synchronize via `Thread`'s chain
+// lock, `set_migrate_fn` requires `&mut self`, no escaping `&Thread` reference is ever handed out,
+// and `raw` stays alive while `&self` is borrowed because teardown requires consuming `self` by
+// value and the thread is not detached.
 unsafe impl Sync for ThreadHandle {}
 
 impl ThreadHandle {
@@ -526,6 +648,152 @@ impl ThreadHandle {
     #[inline]
     pub const fn as_raw(&self) -> ThreadPtr {
         ThreadPtr(self.raw)
+    }
+
+    /// Returns the koid (thread ID) of this thread.
+    #[inline]
+    pub fn tid(&self) -> zx_koid_t {
+        self.as_thread().tid()
+    }
+
+    /// Returns the process koid of this thread, or `ZX_KOID_INVALID` for kernel threads.
+    #[inline]
+    pub fn pid(&self) -> zx_koid_t {
+        self.as_thread().pid()
+    }
+
+    /// Returns a snapshot of this thread's name.
+    #[inline]
+    pub fn name(&self) -> ThreadName {
+        self.as_thread().name()
+    }
+
+    /// Sets this thread's name (truncated to `ZX_MAX_NAME_LEN - 1` bytes plus NUL).
+    #[inline]
+    pub fn set_name(&self, name: &[u8]) {
+        self.as_thread().set_name(name);
+    }
+
+    /// Returns `true` if the thread is currently blocked in a wait queue.
+    #[inline]
+    pub fn is_blocked(&self) -> bool {
+        self.as_thread().is_blocked()
+    }
+
+    /// Returns the last CPU this thread ran on, or `INVALID_CPU` if it has never run.
+    #[inline]
+    pub fn last_cpu(&self) -> cpu_num_t {
+        self.as_thread().last_cpu()
+    }
+
+    /// Returns the total time this thread has spent running on a CPU.
+    #[inline]
+    pub fn runtime(&self) -> DurationMono {
+        self.as_thread().runtime()
+    }
+
+    /// Returns both the thread's total runtime and the last CPU it ran on under one lock
+    /// acquisition.
+    #[inline]
+    pub fn runtime_and_last_cpu(&self) -> (DurationMono, cpu_num_t) {
+        self.as_thread().runtime_and_last_cpu()
+    }
+
+    /// Returns the hard CPU affinity mask of this thread.
+    #[inline]
+    pub fn cpu_affinity(&self) -> cpu_mask_t {
+        self.as_thread().get_cpu_affinity()
+    }
+
+    /// Returns the soft CPU affinity mask of this thread.
+    #[inline]
+    pub fn soft_cpu_affinity(&self) -> cpu_mask_t {
+        self.as_thread().get_soft_cpu_affinity()
+    }
+
+    /// Returns a snapshot of this thread's scheduling base profile.
+    #[inline]
+    pub fn snapshot_base_profile(&self) -> scheduler::BaseProfile {
+        self.as_thread().snapshot_base_profile()
+    }
+
+    /// Returns a snapshot of this thread's scheduling effective profile.
+    #[inline]
+    pub fn snapshot_effective_profile(&self) -> scheduler::EffectiveProfile {
+        self.as_thread().snapshot_effective_profile()
+    }
+
+    /// Dumps diagnostic information about this thread to the kernel console.
+    #[inline]
+    pub fn dump(&self, full: bool) {
+        self.as_thread().dump(full);
+    }
+
+    /// Captures a backtrace for this thread into `out_bt` if it is blocked, sleeping, or
+    /// suspended (otherwise resets `out_bt` to empty).
+    #[inline]
+    pub fn get_backtrace(&self, out_bt: &mut Backtrace) {
+        self.as_thread().get_backtrace(out_bt);
+    }
+
+    /// Sets the hard CPU affinity mask of this thread and returns its previous mask.
+    pub fn set_cpu_affinity(&self, affinity: cpu_mask_t) -> cpu_mask_t {
+        assert!(affinity != 0, "ThreadHandle::set_cpu_affinity mask must be non-zero");
+        assert_scheduler_op_context("ThreadHandle::set_cpu_affinity");
+        // SAFETY: `self` owns a live `Thread` and scheduler op context is verified above.
+        unsafe { ThreadPtr(self.raw).set_cpu_affinity(affinity) }
+    }
+
+    /// Sets the soft CPU affinity mask of this thread and returns its previous mask.
+    pub fn set_soft_cpu_affinity(&self, affinity: cpu_mask_t) -> cpu_mask_t {
+        assert_scheduler_op_context("ThreadHandle::set_soft_cpu_affinity");
+        // SAFETY: `self` owns a live `Thread` and scheduler op context is verified above.
+        unsafe { ThreadPtr(self.raw).set_soft_cpu_affinity(affinity) }
+    }
+
+    /// Sets the scheduling base profile of this thread.
+    pub fn set_base_profile(&self, profile: &scheduler::BaseProfile) {
+        self.as_thread().set_base_profile(profile);
+    }
+
+    /// Sets or clears the migration callback invoked when this thread migrates or exits.
+    ///
+    /// Requires clearing any existing callback with `None` before installing a new `Some`
+    /// callback to avoid racing an in-progress CPU migration.
+    pub fn set_migrate_fn(&mut self, migrate_fn: Option<MigrateFn>) {
+        assert_blockable_context("ThreadHandle::set_migrate_fn");
+        // SAFETY: `self` owns a live `Thread` in `THREAD_LIST` and context is blockable.
+        unsafe { self.as_thread().set_migrate_fn_inner(migrate_fn, true) };
+    }
+
+    /// Sets or clears the context-switch callback for this thread.
+    pub fn set_context_switch_fn(&self, context_switch_fn: Option<ContextSwitchFn>) {
+        assert_blockable_context("ThreadHandle::set_context_switch_fn");
+        self.as_thread().set_context_switch_fn(context_switch_fn);
+    }
+
+    /// Delivers a kill signal to this thread.
+    #[inline(never)]
+    pub fn kill(&self) {
+        assert_no_preemptible_spinlock("ThreadHandle::kill");
+        // SAFETY: `self` owns a live, non-idle `Thread` and reschedule context is verified above.
+        unsafe { ThreadPtr(self.raw).kill() };
+    }
+
+    /// Delivers a suspend signal to this thread (`Err(Status::BAD_STATE)` if already exited).
+    #[inline(never)]
+    pub fn suspend(&self) -> Result<(), Status> {
+        assert_no_preemptible_spinlock("ThreadHandle::suspend");
+        // SAFETY: `self` owns a live, non-idle `Thread` and reschedule context is verified above.
+        unsafe { ThreadPtr(self.raw).suspend() }
+    }
+
+    /// Resumes this thread if it was suspended with [`Self::suspend`].
+    #[inline(never)]
+    pub fn resume(&self) {
+        assert_no_preemptible_spinlock("ThreadHandle::resume");
+        // SAFETY: `self` owns a live, non-idle `Thread` and reschedule context is verified above.
+        unsafe { ThreadPtr(self.raw).resume() };
     }
 
     /// Waits indefinitely for the thread to exit, releases its resources, and returns its exit
@@ -671,10 +939,7 @@ impl Drop for ThreadHandle {
     #[cold]
     #[inline(never)]
     fn drop(&mut self) {
-        // SAFETY: By type invariant, `self.raw` points to a valid, live, non-detached `Thread`
-        // that cannot be destroyed while `self` is alive; `ThreadPtr::tid` reads `tid` via
-        // `Thread::tid_ptr` without forming a whole-struct `&Thread`.
-        let tid = unsafe { self.as_raw().tid() };
+        let tid = self.tid();
         panic!("ThreadHandle dropped without calling join(), detach(), or leak() (tid={})", tid);
     }
 }

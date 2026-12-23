@@ -5,8 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::dispatcher::{
-    Dispatcher, DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState,
-    define_peered_dispatcher, free_exposed,
+    Dispatcher, PeerHolder, PeerHolderMuClass, PeeredState, define_peered_dispatcher, free_exposed,
 };
 use super::handle::{HandleValue, KernelHandle};
 use super::io_buffer_shared_region_dispatcher::IoBufferSharedRegionDispatcher;
@@ -510,14 +509,17 @@ define_peered_dispatcher!(
     on_zero_handles_unlocked: Self::on_zero_handles_unlocked,
     dispatcher_impl: {
         #[inline]
-        fn get_name(&self, out_name: &mut [u8; ZX_MAX_NAME_LEN]) -> Result<(), Status> {
-            self.get_name_into_bytes(out_name);
+        fn get_name(
+            disp: &IoBufferDispatcher,
+            out_name: &mut [u8; ZX_MAX_NAME_LEN],
+        ) -> Result<(), Status> {
+            disp.get_name_into_bytes(out_name);
             Ok(())
         }
 
         #[inline]
-        fn set_name(&self, name: &[u8]) -> Result<(), Status> {
-            Self::set_name_from_bytes(self, name)
+        fn set_name(disp: &IoBufferDispatcher, name: &[u8]) -> Result<(), Status> {
+            disp.set_name_from_bytes(name)
         }
     },
 );
@@ -574,8 +576,8 @@ impl IoBufferDispatcher {
     /// `observer` must point to the `child_observer` field of a live [`IoBufferDispatcher`]
     /// allocated via `allocate_exposed`.
     unsafe fn on_zero_child_observer(observer: *const VmObjectChildObserver) {
-        let offset = core::mem::offset_of!(Self, state)
-            + core::mem::offset_of!(IoBufferDispatcherState, child_observer);
+        let offset =
+            Self::STATE_OFFSET + core::mem::offset_of!(IoBufferDispatcherState, child_observer);
         let disp_ptr =
             core::ptr::with_exposed_provenance::<Self>(observer.addr().wrapping_sub(offset));
         // SAFETY: Caller guarantees `observer` points to `child_observer` inside a live

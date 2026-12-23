@@ -182,14 +182,26 @@ pub enum StrategyCompressResult {
     Fail,
 }
 
+/// Compression effort level passed to [`VmCompressionStrategy::compress_with_effort`].
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+pub enum CompressionEffort {
+    /// Default fast-path effort (e.g., configured LZ4 acceleration).
+    #[default]
+    Fast,
+    /// Higher-effort compression (e.g., LZ4 acceleration 1) for cold or previously
+    /// incompressible pages. Output must remain decodable by [`VmCompressionStrategy::decompress`].
+    High,
+}
+
 /// Defines the interface for different compression algorithms.
 /// Instances of this trait may be accessed concurrently.
 ///
 /// # Safety
 ///
 /// Implementers must ensure that:
-/// 1. If [`compress`][Self::compress] returns [`StrategyCompressResult::Compressed`], the returned
-///    size is `<= dst.len()` and the first `size` bytes of `dst` have been initialized.
+/// 1. If [`compress`][Self::compress] or [`compress_with_effort`][Self::compress_with_effort]
+///    returns [`StrategyCompressResult::Compressed`], the returned size is `<= dst.len()` and the
+///    first `size` bytes of `dst` have been initialized.
 /// 2. When [`decompress`][Self::decompress] returns, all `page::SIZE` bytes of `dst` have been
 ///    initialized.
 pub unsafe trait VmCompressionStrategy: Send + Sync {
@@ -208,6 +220,18 @@ pub unsafe trait VmCompressionStrategy: Send + Sync {
     /// provide slices with arbitrary byte alignment.
     /// TODO(https://fxbug.dev/42138396): Consider requiring an alignment if needed by compressors.
     fn compress(&self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> StrategyCompressResult;
+
+    /// Attempt to compress `src` into `dst` using the requested [`CompressionEffort`].
+    /// Defaults to [`compress`][Self::compress]. Output must be decodable by
+    /// [`decompress`][Self::decompress] without out-of-band effort metadata.
+    fn compress_with_effort(
+        &self,
+        src: &[u8],
+        dst: &mut [MaybeUninit<u8>],
+        _effort: CompressionEffort,
+    ) -> StrategyCompressResult {
+        self.compress(src, dst)
+    }
 
     /// Decompress the data at `src` into `dst`. The input is assumed to have been produced by
     /// [`compress`][Self::compress] and this method cannot fail. Similar to the input of
@@ -548,6 +572,20 @@ impl VmCompression {
     /// 2. No chain lock transaction is active and the current thread's lock is not held, as this
     ///    function may block and measures the current thread's runtime.
     pub unsafe fn compress(&self, page_src: *const u8) -> CompressResult {
+        // SAFETY: Preconditions are identical to `compress_with_effort`.
+        unsafe { self.compress_with_effort(page_src, CompressionEffort::Fast) }
+    }
+
+    /// Variant of [`compress`][Self::compress] accepting an explicit [`CompressionEffort`].
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`compress`][Self::compress].
+    pub unsafe fn compress_with_effort(
+        &self,
+        page_src: *const u8,
+        effort: CompressionEffort,
+    ) -> CompressResult {
         vm_ktrace_duration!(2, "compress_page");
         // Take the compression lock so we can use the buffer_page. Bound outside `'locked` so
         // every exit releases the lock through a single inline epilogue (otherwise early returns
@@ -572,7 +610,6 @@ impl VmCompression {
                     page
                 }
             };
-
             self.compression_attempts.fetch_add(1);
 
             // Compress into the buffer page, measuring the time taken to do so.
@@ -599,9 +636,11 @@ impl VmCompression {
                         core::slice::from_raw_parts_mut(buffer_ptr, page::SIZE),
                     )
                 };
-                let result = self
-                    .strategy
-                    .compress(src_slice, &mut buffer_slice[..self.compression_threshold]);
+                let result = self.strategy.compress_with_effort(
+                    src_slice,
+                    &mut buffer_slice[..self.compression_threshold],
+                    effort,
+                );
                 // SAFETY: By this function's `# Safety` precondition, no chain lock transaction is
                 // active and the current thread's lock is not held.
                 let end_runtime = unsafe { thread::current_runtime() };

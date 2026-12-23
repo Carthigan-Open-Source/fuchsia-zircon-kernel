@@ -474,6 +474,7 @@ mod aspace_rs {
 
         // Initial accessed state is undefined, so harvest it away.
         harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        mem.aspace().arch_aspace().flush_tlb_entry_for_test(mem.mapping().base().0);
 
         // Grab the current queue for the page and then rotate the page queues. This means any
         // future, correct, access harvesting should result in a new page queue.
@@ -486,6 +487,7 @@ mod aspace_rs {
         consume_value(unwrap_ok!(mem.get::<i32>(0)));
         // Harvest it to move it in the page queue.
         harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        mem.aspace().arch_aspace().flush_tlb_entry_for_test(mem.mapping().base().0);
 
         // SAFETY: `page` is valid and attached to a VM object.
         expect_ne!(current_queue, unsafe {
@@ -498,6 +500,7 @@ mod aspace_rs {
         // accessed it.
         pmm::page_queues().rotate_reclaim_queues();
         harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        mem.aspace().arch_aspace().flush_tlb_entry_for_test(mem.mapping().base().0);
         // SAFETY: `page` is valid and attached to a VM object.
         expect_eq!(current_queue, unsafe {
             page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)
@@ -507,6 +510,7 @@ mod aspace_rs {
         pmm::page_queues().rotate_reclaim_queues();
         consume_value(unwrap_ok!(mem.get::<i32>(0)));
         harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        mem.aspace().arch_aspace().flush_tlb_entry_for_test(mem.mapping().base().0);
         // SAFETY: `page` is valid and attached to a VM object.
         expect_ne!(current_queue, unsafe {
             page.as_ref().get_page_queue_ref().load(Ordering::SeqCst)

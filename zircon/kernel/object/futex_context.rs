@@ -337,7 +337,7 @@ struct FutexState {
     pending_operation_count: AtomicU32,
 
     #[pin]
-    #[mutex(flags = lockdep::LOCK_FLAGS_MULTI_ACQUIRE)]
+    #[mutex]
     lock: KMutex<TrackedSpinlock>,
 }
 

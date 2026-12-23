@@ -4,6 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
+import("//build/bazel/bazel_inputs.gni")
 import("//build/cpp/library_headers.gni")
 import("//build/fidl/toolchain.gni")
 import("//build/zircon/c_utils.gni")
@@ -156,6 +157,13 @@ if (current_toolchain == default_toolchain) {
       # Prevent deps from propagating up to code that uses this action.
       distribution_entries_barrier = []
     }
+  }
+
+  bazel_input_file("vdso-code.h.bazel_input") {
+    generator = ":gen-vdso-code.h"
+    outputs = [ vdso_header ]
+    gn_targets_name = "vdso-code.h"
+    visibility = [ "//src/bringup/tests:*" ]
   }
 
   _vdso_gen_dir =

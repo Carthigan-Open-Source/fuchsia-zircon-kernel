@@ -9,7 +9,7 @@
 #[unittest::suite]
 mod compression_rs {
     use crate::vm::compression::{
-        MemoryUsage, StrategyCompressResult, VmCompressedStorage, VmCompression,
+        CompressionEffort, MemoryUsage, StrategyCompressResult, VmCompressedStorage, VmCompression,
         VmCompressionStrategy,
     };
     use crate::vm::compressor::{
@@ -30,7 +30,8 @@ mod compression_rs {
     use page::SIZE as PAGE_SIZE_USIZE;
     use pin_init::stack_pin_init;
     use unittest::{
-        assert_ok, assert_true, expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some,
+        assert_ok, assert_true, expect_eq, expect_false, expect_lt, expect_true, unwrap_ok,
+        unwrap_some,
     };
 
     /// # Safety
@@ -1001,5 +1002,56 @@ mod compression_rs {
             let zero = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
             expect_true!(lz4.compress(&zero, &mut compressed) == StrategyCompressResult::Zero);
         }
+    }
+
+    /// Test `CompressionEffort::Fast` vs `High` wire compatibility and ratio.
+    #[test]
+    fn lz4_compression_effort_test() {
+        let lz4 = unwrap_some!(VmLz4Compressor::create_with_acceleration(11));
+
+        let mut src = unwrap_some!(Box::<[u8]>::try_new_zeroed_init_slice(PAGE_SIZE_USIZE).ok());
+        let mut compressed = unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+        let mut uncompressed =
+            unwrap_some!(Box::<[u8]>::try_new_uninit_slice(PAGE_SIZE_USIZE).ok());
+
+        // Mix pseudo-random noise with short 8-byte repeated tokens that `acc=11` skips past.
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        let mut next_byte = || -> u8 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        };
+        let mut token = [0u8; 8];
+        for b in &mut token {
+            *b = next_byte();
+        }
+        for i in 0..(PAGE_SIZE_USIZE / 32) {
+            let chunk = &mut src[i * 32..(i + 1) * 32];
+            for b in &mut chunk[0..24] {
+                *b = next_byte();
+            }
+            chunk[24..32].copy_from_slice(&token);
+        }
+
+        let fast_res = lz4.compress_with_effort(&src, &mut compressed, CompressionEffort::Fast);
+        assert_true!(matches!(fast_res, StrategyCompressResult::Compressed(_)));
+        let StrategyCompressResult::Compressed(fast_size) = fast_res else {
+            unreachable!();
+        };
+
+        let high_res = lz4.compress_with_effort(&src, &mut compressed, CompressionEffort::High);
+        assert_true!(matches!(high_res, StrategyCompressResult::Compressed(_)));
+        let StrategyCompressResult::Compressed(high_size) = high_res else {
+            unreachable!();
+        };
+        expect_lt!(high_size, fast_size);
+
+        // Verify the High-effort output decompresses cleanly via the standard `decompress`.
+        // SAFETY: `compress_with_effort` initialized `compressed[..high_size]`.
+        let high_slice = unsafe { compressed[..high_size].assume_init_ref() };
+        lz4.decompress(high_slice, &mut uncompressed);
+        // SAFETY: `decompress` initialized all `PAGE_SIZE_USIZE` bytes.
+        expect_true!(unsafe { uncompressed.assume_init_ref() } == &*src);
     }
 }

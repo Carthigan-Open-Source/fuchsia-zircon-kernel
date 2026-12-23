@@ -37,8 +37,8 @@ Kernel ASAN is similar to userspace ASAN but has unique bootstrap and memory
 allocation requirements.
 
 Note that any function that performs memory accesses outside of the kernel
-virtual address space has to be annotated with NO_ASAN, otherwise those
-accesses will result in a system crash.
+virtual address space has to be annotated with `#[sanitize(address = "off")]`,
+otherwise those accesses will result in a system crash.
 
 # Implementation
 
@@ -62,13 +62,14 @@ for convenient access.
 The map in x86_64 looks like this:
 
 * 64 entries in pdp_hi (1GB each) point all to the same page directory
-  (kasan_shadow_tables[512..1023]), with RW, NX and global permissions.
+  (`KASAN_SHADOW_PD`), with RO and present permissions initially (upgraded to RW
+  as shadow pages are allocated).
 
 * The kasan page directory has 512 entries pointing all to the same page table
-  (kasan_shadow_tables), with RW, NX and global permissions.
+  (`KASAN_SHADOW_PT`), with RO and present permissions initially.
 
 * The kasan page table has 512 entries pointing all to the same zero page
-  (kasan_zero_page), with RO, NX and global permissions.
+  (`KASAN_ZERO_PAGE`), with RO and global permissions.
 
 With this structure, all poison checks inside the kernel address space will
 succeed, as all shadow map memory is marked as unpoisoned.

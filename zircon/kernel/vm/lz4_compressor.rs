@@ -8,7 +8,7 @@
 //! `//third_party/lz4/rust/page_codec`.
 
 use crate::ksync_kernel::TrackedMutex;
-use crate::vm::compression::{StrategyCompressResult, VmCompressionStrategy};
+use crate::vm::compression::{CompressionEffort, StrategyCompressResult, VmCompressionStrategy};
 use boot_options::BootOptions;
 use core::hint::cold_path;
 use core::mem::MaybeUninit;
@@ -67,17 +67,12 @@ impl VmLz4Compressor {
             table <- kcell_init(pin_init::init_zeroed::<HashTable>()),
         })
     }
-}
-
-// SAFETY:
-// 1. When `compress` returns `StrategyCompressResult::Compressed(size)`,
-//    `lz4_page_codec::compress_page` returned `Some(size)`, whose `# Safety-usable invariant`
-//    guarantees `0 < size <= dst.len()` and that every byte in `dst[..size]` is initialized.
-// 2. `decompress` checks `dst.len() == PAGE_SIZE == page::SIZE` via `dst.try_into().expect(...)`
-//    and panics unless `lz4_page_codec::decompress_page` returns `Ok(_)`, whose
-//    `# Safety-usable invariant` guarantees all `page::SIZE` bytes of `dst` are initialized.
-unsafe impl VmCompressionStrategy for VmLz4Compressor {
-    fn compress(&self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> StrategyCompressResult {
+    fn compress_with_acceleration(
+        &self,
+        src: &[u8],
+        dst: &mut [MaybeUninit<u8>],
+        acceleration: u32,
+    ) -> StrategyCompressResult {
         let src: &[u8; PAGE_SIZE] = src.try_into().expect("src must be PAGE_SIZE bytes");
 
         // No `PAGE_SIZE` page (even all zeroes) can compress into fewer than
@@ -93,7 +88,7 @@ unsafe impl VmCompressionStrategy for VmLz4Compressor {
 
         let compressed_size = ksync::with_lock(self.lock_compress_lock(), |mut guard| {
             let table = guard.as_mut().table_mut();
-            lz4_page_codec::compress_page(table, src, dst, self.acceleration)
+            lz4_page_codec::compress_page(table, src, dst, acceleration)
         });
         match compressed_size {
             Some(size) => {
@@ -102,6 +97,32 @@ unsafe impl VmCompressionStrategy for VmLz4Compressor {
             }
             None => StrategyCompressResult::Fail,
         }
+    }
+}
+
+// SAFETY:
+// 1. When `compress` or `compress_with_effort` returns `StrategyCompressResult::Compressed(size)`,
+//    `lz4_page_codec::compress_page` returned `Some(size)`, whose `# Safety-usable invariant`
+//    guarantees `0 < size <= dst.len()` and that every byte in `dst[..size]` is initialized.
+// 2. `decompress` checks `dst.len() == PAGE_SIZE == page::SIZE` via `dst.try_into().expect(...)`
+//    and panics unless `lz4_page_codec::decompress_page` returns `Ok(_)`, whose
+//    `# Safety-usable invariant` guarantees all `page::SIZE` bytes of `dst` are initialized.
+unsafe impl VmCompressionStrategy for VmLz4Compressor {
+    fn compress(&self, src: &[u8], dst: &mut [MaybeUninit<u8>]) -> StrategyCompressResult {
+        self.compress_with_acceleration(src, dst, self.acceleration)
+    }
+
+    fn compress_with_effort(
+        &self,
+        src: &[u8],
+        dst: &mut [MaybeUninit<u8>],
+        effort: CompressionEffort,
+    ) -> StrategyCompressResult {
+        let acceleration = match effort {
+            CompressionEffort::Fast => self.acceleration,
+            CompressionEffort::High => 1,
+        };
+        self.compress_with_acceleration(src, dst, acceleration)
     }
 
     fn decompress(&self, src: &[u8], dst: &mut [MaybeUninit<u8>]) {

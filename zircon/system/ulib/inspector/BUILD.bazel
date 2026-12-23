@@ -3,18 +3,21 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
-load("//build/bazel/rules/cc:fx_cc_shared_library_zx.bzl", "fx_cc_shared_library_zx")
+load("//build/bazel/rules/cc:fx_cc_shared_library.bzl", "fx_cc_shared_library")
 
 package(default_applicable_licenses = ["//:license"])
 
+# LINT.IfChange(inspector)
 # Compile this with frame pointers so that if we crash
-# the simplistic unwinder will work. GN conditionally swaps
-# `default_frame_pointers` for `frame_pointers`.
+# the simplistic unwinder will work.
 # Note: Fuchsia-only target matching platform-only deps via target_compatible_with.
-# TODO(https://fxbug.dev/582031294): Support the frame pointer configs directly
-# without a `raw_attribute` override.
-# @bazel2gn:raw_attribute:if (configs + [ "//build/config:default_frame_pointers" ] - [ "//build/config:default_frame_pointers" ] != configs) { configs -= [ "//build/config:default_frame_pointers" ] configs += [ "//build/config:frame_pointers" ] }
-fx_cc_shared_library_zx(
+#
+# Not converted to GN: BUILD.gn defines `bazel_shared_library("inspector")`
+# by hand above the sentinel because `bazel2gn` converts
+# `fx_cc_shared_library()` to `shared_library()` rather than
+# `bazel_shared_library()`.
+# @bazel2gn:skip
+fx_cc_shared_library(
     name = "inspector",
     srcs = [
         "backtrace.cc",
@@ -24,13 +27,13 @@ fx_cc_shared_library_zx(
         "registers.cc",
     ],
     hdrs = ["include/inspector/inspector.h"],
-    build_flags = ["//build/config/fuchsia:static_cpp_standard_library"],
-    # TODO(https://fxbug.dev/582031294): GN conditionally swaps
-    # `//build/config:default_frame_pointers` for `//build/config:frame_pointers`
-    # via the `raw_attribute` directive above; Bazel enables frame pointers
-    # directly via `copts` due to gaps in `fx_cc_shared_library_zx`.
-    # @bazel2gn:skip
-    copts = ["-fno-omit-frame-pointer"],
+    allow_use_in_gn = True,
+    build_flags = [
+        "//build/config:all_source",
+        "//build/config:frame_pointers",
+        "//build/config/fuchsia:static_cpp_standard_library",
+    ],
+    disable_build_flags = ["//build/config:default_frame_pointers"],
     implementation_deps = [
         ":gwp-asan",
         "//src/lib/debug:backtrace-request-utils",
@@ -51,6 +54,7 @@ fx_cc_shared_library_zx(
         "//zircon/system:__subpackages__",
     ],
 )
+# LINT.ThenChange(BUILD.gn:inspector)
 
 # GWP-ASan crash handling utility that wraps //sdk/lib/c/scudo:gwp-asan-common.
 # Note: Fuchsia-only target matching platform-only deps via target_compatible_with.

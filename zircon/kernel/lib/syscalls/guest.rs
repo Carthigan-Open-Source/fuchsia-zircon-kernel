@@ -18,9 +18,7 @@ use zx_types::{
 pub fn sys_guest_create(
     resource: HandleValue,
     options: u32,
-    guest_handle: &mut HandleValue,
-    vmar_handle: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<(HandleValue, HandleValue), Status> {
     validate_ranged_resource(resource, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_HYPERVISOR_BASE, 1)?;
 
     let (new_guest_handle, guest_rights, new_vmar_handle, vmar_rights) =
@@ -32,9 +30,7 @@ pub fn sys_guest_create(
         Ok((g, v))
     })?;
 
-    *guest_handle = g_handle;
-    *vmar_handle = v_handle;
-    Ok(())
+    Ok((g_handle, v_handle))
 }
 
 #[syscall]

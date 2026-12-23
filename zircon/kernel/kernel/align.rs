@@ -133,25 +133,15 @@ mod tests {
 
     static TEST_NON_EXCLUSIVE_C: AtomicU64 = AtomicU64::new(3);
 
-    // SAFETY: `concurrent_chainlock_transaction_token_generator` is a static-storage-duration
-    // C++ variable defined with C linkage (`extern "C"`) in `chainlock_transaction_common.cc`.
-    // Typing it as a 1-byte-aligned zero-sized `[u8; 0]` static and observing only its address
-    // via `&raw const` cannot violate alignment, size, or aliasing requirements.
-    unsafe extern "C" {
-        static concurrent_chainlock_transaction_token_generator: [u8; 0];
-    }
-
     /// Verifies that `.data.cpu_align_exclusive` statics are cache-line aligned and isolated.
     #[test]
     fn cpu_align_exclusive_isolation() {
         let ptr_a = ptr::from_ref(TEST_EXCLUSIVE_A.get());
         let ptr_b = ptr::from_ref(TEST_EXCLUSIVE_B.get());
         let ptr_c = ptr::from_ref(&TEST_NON_EXCLUSIVE_C);
-        let ptr_clt = &raw const concurrent_chainlock_transaction_token_generator;
 
         expect_true!(is_in_cpu_align_exclusive(ptr_a));
         expect_true!(is_in_cpu_align_exclusive(ptr_b));
-        expect_true!(is_in_cpu_align_exclusive(ptr_clt));
         expect_false!(is_in_cpu_align_exclusive(ptr_c));
 
         // Pass each address through `black_box` so LLVM cannot fold pairwise cache-line checks
@@ -159,13 +149,9 @@ mod tests {
         let addr_a = black_box(ptr_a.addr());
         let addr_b = black_box(ptr_b.addr());
         let addr_c = black_box(ptr_c.addr());
-        let addr_clt = black_box(ptr_clt.addr());
 
         expect_ne!(addr_a / MAX_CACHE_LINE, addr_b / MAX_CACHE_LINE);
         expect_ne!(addr_a / MAX_CACHE_LINE, addr_c / MAX_CACHE_LINE);
-        expect_ne!(addr_a / MAX_CACHE_LINE, addr_clt / MAX_CACHE_LINE);
         expect_ne!(addr_b / MAX_CACHE_LINE, addr_c / MAX_CACHE_LINE);
-        expect_ne!(addr_b / MAX_CACHE_LINE, addr_clt / MAX_CACHE_LINE);
-        expect_ne!(addr_clt / MAX_CACHE_LINE, addr_c / MAX_CACHE_LINE);
     }
 }

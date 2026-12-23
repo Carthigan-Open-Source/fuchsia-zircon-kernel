@@ -118,6 +118,7 @@
 
 #define MMU_RGN_WRITE_BACK_ALLOCATE             (1)
 
+#define MMU_TCR_HA                              BM(39, 1, 1)
 #define MMU_TCR_TBI0                            BM(37, 1, 1)
 #define MMU_TCR_AS                              BM(36, 1, 1)
 #define MMU_TCR_IPS(size)                       BM(32, 3, (size))

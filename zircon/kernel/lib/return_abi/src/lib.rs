@@ -9,6 +9,11 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate self as return_abi;
+
+pub use return_abi_macro::in_regs;
+
 use core::ffi::CStr;
 use core::mem::ManuallyDrop;
 use core::num::NonZero;
@@ -1880,5 +1885,176 @@ mod in_regs_tests {
         }
         let local = std::string::String::from("short");
         check_short(&local);
+    }
+
+    #[test]
+    fn in_regs_attribute_round_trip() {
+        use return_abi::in_regs;
+
+        struct S {
+            base: u32,
+        }
+
+        #[warn(clippy::too_many_arguments)]
+        impl S {
+            #[in_regs]
+            fn assoc(
+                drops: &AtomicUsize,
+                mut add: u32,
+                _ignored: u32,
+                (a, b): (u32, u32),
+            ) -> Result<(DropCounter<'_>, u32), Status> {
+                if add == 0 {
+                    return Err(Status::INVALID_ARGS);
+                }
+                add += a + b;
+                Ok((DropCounter(drops), add))
+            }
+
+            #[in_regs]
+            fn with_ref<'a>(&self, buf: &'a [u8]) -> Result<&'a [u8], Status> {
+                let _ = self.base;
+                if buf.is_empty() { Err(Status::OUT_OF_RANGE) } else { Ok(buf) }
+            }
+
+            #[in_regs]
+            fn with_self_ref(&self) -> Result<(&u32, u32), Status> {
+                Ok((&self.base, 1))
+            }
+
+            #[in_regs]
+            fn with_mut_ref(&mut self, delta: u32) -> Result<Option<u32>, Status> {
+                self.base += delta;
+                Ok(Some(self.base))
+            }
+
+            #[in_regs]
+            fn with_owned_mut(mut self) -> Result<Option<u32>, Status> {
+                self.base += 1;
+                Ok(Some(self.base))
+            }
+
+            #[in_regs]
+            fn with_drop_pair<'a>(
+                a: &'a AtomicUsize,
+                b: &'a AtomicUsize,
+            ) -> Result<(DropCounter<'a>, DropCounter<'a>), Status> {
+                Ok((DropCounter(a), DropCounter(b)))
+            }
+
+            #[in_regs]
+            #[inline(never)]
+            #[cold]
+            #[track_caller]
+            fn caller_line(&self) -> Result<Option<u32>, Status> {
+                let _ = self.base;
+                Ok(Some(core::panic::Location::caller().line()))
+            }
+
+            #[in_regs]
+            fn with_cfg_param(
+                &self,
+                #[cfg(any())] _disabled: u32,
+                #[cfg(test)] add: u32,
+            ) -> Result<Option<u32>, Status> {
+                Ok(Some(self.base + add))
+            }
+
+            #[in_regs]
+            fn with_disabled_receiver(#[cfg(any())] &self, x: u32) -> Result<Option<u32>, Status> {
+                Ok(Some(x))
+            }
+
+            #[in_regs]
+            fn non_inferable_generic<T, const N: usize>(&self) -> Result<Option<usize>, Status> {
+                Ok(Some(self.base as usize + core::mem::size_of::<T>() + N))
+            }
+
+            #[in_regs]
+            fn early_bound_generic<'a, 'b: 'a, T, const N: usize>(
+                &'a self,
+                buf: &'b [u8],
+            ) -> Result<&'a [u8], Status> {
+                let _ = self.base;
+                let min_len = core::mem::size_of::<T>() + N;
+                if buf.len() < min_len {
+                    Err(Status::BUFFER_TOO_SMALL)
+                } else {
+                    Ok(&buf[..min_len])
+                }
+            }
+
+            #[in_regs]
+            #[expect(non_snake_case)]
+            fn NonSnakeCase(&self) -> Result<Option<u32>, Status> {
+                Ok(Some(self.base))
+            }
+
+            #[in_regs]
+            #[expect(clippy::too_many_arguments)]
+            #[expect(unused_variables)]
+            fn many_args(
+                &self,
+                a: u32,
+                b: u32,
+                c: u32,
+                d: u32,
+                e: u32,
+                f: u32,
+                g: u32,
+            ) -> Result<Option<u32>, Status> {
+                let unused_local = 0u32;
+                Ok(Some(self.base + a + b + c + d + e + f + g))
+            }
+        }
+
+        #[in_regs(free)]
+        fn free_slice(buf: &[u8]) -> Result<&[u8], Status> {
+            if buf.len() < 2 { Err(Status::BUFFER_TOO_SMALL) } else { Ok(&buf[1..]) }
+        }
+
+        #[in_regs(free)]
+        #[track_caller]
+        fn free_generic<T, const N: usize>(
+            #[cfg(any())] _disabled: u32,
+        ) -> Result<Option<usize>, Status> {
+            let _ = core::panic::Location::caller();
+            Ok(Some(core::mem::size_of::<T>() + N))
+        }
+
+        let drops = AtomicUsize::new(0);
+        let (counter, sum) = S::assoc(&drops, 10, 99, (2, 3)).unwrap();
+        assert_eq!(sum, 15);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(counter);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(S::assoc(&drops, 0, 0, (0, 0)).err(), Some(Status::INVALID_ARGS));
+
+        // Verify the generated shim carries `InRegs`.
+        let raw: InRegs<Result<Option<u32>, Status>> = S::__with_owned_mut_in_regs(S { base: 4 });
+        assert_eq!(raw.into_inner(), Ok(Some(5)));
+
+        let mut s = S { base: 7 };
+        assert_eq!(s.with_self_ref(), Ok((&7, 1)));
+        assert_eq!(s.with_ref(&[1, 2, 3]), Ok(&[1, 2, 3][..]));
+        assert_eq!(s.with_ref(&[]), Err(Status::OUT_OF_RANGE));
+        assert_eq!(s.with_mut_ref(5), Ok(Some(12)));
+        assert_eq!(s.caller_line(), Ok(Some(line!())));
+        assert_eq!(s.with_cfg_param(3), Ok(Some(15)));
+        assert_eq!(S::with_disabled_receiver(42), Ok(Some(42)));
+        assert_eq!(s.non_inferable_generic::<u64, 5>(), Ok(Some(12 + 8 + 5)));
+        assert_eq!(s.early_bound_generic::<u16, 1>(&[1, 2, 3, 4]), Ok(&[1, 2, 3][..]),);
+        assert_eq!(s.NonSnakeCase(), Ok(Some(12)));
+        assert_eq!(s.many_args(1, 2, 3, 4, 5, 6, 7), Ok(Some(12 + 28)));
+        assert_eq!(s.with_owned_mut(), Ok(Some(13)));
+
+        assert_eq!(free_slice(&[10, 20, 30]), Ok(&[20, 30][..]));
+        assert_eq!(free_slice(&[10]), Err(Status::BUFFER_TOO_SMALL));
+        assert_eq!(free_generic::<u32, 9>(), Ok(Some(4 + 9)));
+
+        let d0 = AtomicUsize::new(0);
+        let d1 = AtomicUsize::new(0);
+        assert!(S::with_drop_pair(&d0, &d1).is_ok());
+        assert_eq!((d0.load(Ordering::Relaxed), d1.load(Ordering::Relaxed)), (1, 1));
     }
 }

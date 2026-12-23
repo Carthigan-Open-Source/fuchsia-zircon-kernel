@@ -25,8 +25,7 @@ pub fn sys_interrupt_create(
     src_obj: HandleValue,
     src_num: u32,
     options: u32,
-    out_handle: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("options {:#x}\n", options);
 
     // The IRQ resource is required for all non-virtual interrupts, and virtual
@@ -41,8 +40,7 @@ pub fn sys_interrupt_create(
         InterruptEventDispatcher::create(src_num, options, false)?
     };
 
-    *out_handle = handle.make_and_add_handle(rights)?;
-    Ok(())
+    handle.make_and_add_handle(rights)
 }
 
 // zx_status_t zx_interrupt_bind

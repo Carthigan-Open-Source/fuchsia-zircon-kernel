@@ -17,7 +17,7 @@ use crate::arch_rs::ops::zero_page;
 use crate::arch_rs::x86::mmu::{
     ADDR_OFFSET, NO_OF_PT_ENTRIES, PD_SHIFT, PDP_SHIFT, PT_SHIFT, X86_FLAGS_MASK,
     X86_KERNEL_KASAN_PD_FLAGS, X86_KERNEL_KASAN_RW_PT_FLAGS, X86_MMU_PG_NX, X86_MMU_PG_RW,
-    x86_upper_512gib_page_table,
+    kasan_shadow_pd, kasan_shadow_pt, x86_upper_512gib_page_table,
 };
 use crate::counters::define_kcounter;
 use crate::kernel::types::{PAddr, VAddr};
@@ -40,9 +40,6 @@ define_kcounter!(ASAN_ALLOCATED_SHADOW_PAGES, "asan.allocated_shadow_pages", Sum
 define_kcounter!(ASAN_ALLOCATED_SHADOW_PAGE_TABLES, "asan.allocated_shadow_page_tables", Sum);
 
 unsafe extern "C" {
-    static kasan_shadow_pt: [u64; NO_OF_PT_ENTRIES];
-    static kasan_shadow_pd: [u64; NO_OF_PT_ENTRIES];
-
     fn __unsanitized_memcpy(dst: *mut c_void, src: *const c_void, n: usize) -> *mut c_void;
 }
 
@@ -149,15 +146,15 @@ unsafe fn asan_remap_shadow_internal(pdp: *mut u64, start: usize, size: usize) {
     let pt_map_start = vaddr_to_pt_index(start_shadow);
     let pt_map_end = vaddr_to_pt_index(end_shadow);
 
-    let shadow_pd_ptr = (&raw const kasan_shadow_pd).cast::<u64>();
-    let shadow_pt_ptr = (&raw const kasan_shadow_pt).cast::<u64>();
+    let shadow_pd_ptr = kasan_shadow_pd();
+    let shadow_pt_ptr = kasan_shadow_pt();
 
     // TODO(https://fxbug.dev/42127444): When pmm_alloc_page allows getting high memory, use high
     // pages where possible for page tables and asan shadow pages.
     let mut i = pdp_map_start;
     while i <= pdp_map_end {
         // SAFETY: `pdp` points to the 512-entry upper 512 GiB PDP table and `shadow_pd_ptr`
-        // points to `kasan_shadow_pd`.
+        // points to `KASAN_SHADOW_PD`.
         let new_pdp_paddr = unsafe { get_or_allocate_page_table(pdp, i, shadow_pd_ptr) };
         let pd = ptr::with_exposed_provenance_mut::<u64>(paddr_to_physmap(new_pdp_paddr).0);
         let new_pdp_entry = (new_pdp_paddr.0 as u64) | X86_KERNEL_KASAN_PD_FLAGS;
@@ -172,7 +169,7 @@ unsafe fn asan_remap_shadow_internal(pdp: *mut u64, start: usize, size: usize) {
             }
 
             // SAFETY: `pd` points to a 512-entry page directory in the physmap and `shadow_pt_ptr`
-            // points to `kasan_shadow_pt`.
+            // points to `KASAN_SHADOW_PT`.
             let new_pd_paddr = unsafe { get_or_allocate_page_table(pd, j, shadow_pt_ptr) };
             let pt = ptr::with_exposed_provenance_mut::<u64>(paddr_to_physmap(new_pd_paddr).0);
             let new_pd_entry = (new_pd_paddr.0 as u64) | X86_KERNEL_KASAN_PD_FLAGS;

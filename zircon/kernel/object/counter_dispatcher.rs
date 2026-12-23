@@ -11,11 +11,11 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_COUNTER_NON_POSITIVE, ZX_COUNTER_POSITIVE, ZX_DEFAULT_COUNTER_RIGHTS, ZX_OBJ_TYPE_COUNTER,
-    zx_rights_t,
+    ZX_COUNTER_NON_POSITIVE, ZX_COUNTER_POSITIVE, ZX_DEFAULT_COUNTER_RIGHTS, zx_rights_t,
 };
 
-use super::{DispatcherOps, KernelHandle};
+use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 
 define_kcounter!(DISPATCHER_COUNTER_CREATE_COUNT, "dispatcher.counter.create", Sum);
 define_kcounter!(DISPATCHER_COUNTER_DESTROY_COUNT, "dispatcher.counter.destroy", Sum);
@@ -33,6 +33,7 @@ pub struct CounterDispatcherState {
 }
 
 impl CounterDispatcherState {
+    #[inline]
     fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_COUNTER_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -50,22 +51,22 @@ impl PinnedDrop for CounterDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct CounterDispatcher,
-    CounterDispatcherState,
-    ZX_OBJ_TYPE_COUNTER
-);
+pub type CounterDispatcher = TypedDispatcher<CounterDispatcherState>;
 
-impl CounterDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_COUNTER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `CounterDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_COUNTER` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for CounterDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Counter;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_COUNTER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = CounterDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for CounterDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
     fn extra_user_signals(&self) -> zx_types::zx_signals_t {
         zx_types::ZX_COUNTER_SIGNALED

@@ -30,7 +30,7 @@ fx_cc_library_headers(
         "include/lib/concurrent/seqlock.inc.h",
         "include/lib/concurrent/seqlock_payload.h",
     ],
-    visibility = ["//zircon/kernel/lib/kconcurrent:__pkg__"],
+    visibility = ["//visibility:private"],
     deps = [
         "//sdk/lib/stdcompat",
         # Needed when building for Linux (e.g. the Starnix vDSO), whose sysroot
@@ -40,25 +40,16 @@ fx_cc_library_headers(
     ],
 )
 
-# seqlock_usermode_fuchsia.cc must not be built into the kernel, which also
-# uses this library. bazel2gn can't express GN's `is_kernel`, so the GN
-# condition for it is written out by hand in the raw_attribute below, and the
-# matching select() entry is skipped by bazel2gn. Keep the two in sync.
-# @bazel2gn:raw_attribute:if (is_fuchsia && !is_kernel) { sources += [ "seqlock_usermode_fuchsia.cc" ] }
 fx_cc_library(
     name = "concurrent",
     srcs = [
-        "chainlock_transaction_common.cc",
         "copy.cc",
     ] + select({
-        "@platforms//os:fuchsia": [
-            "seqlock_usermode_fuchsia.cc",  # @bazel2gn:skip
-        ],
+        "@platforms//os:fuchsia": ["seqlock_usermode_fuchsia.cc"],
         "//build/bazel/platforms:is_host_os": ["seqlock_usermode_posix.cc"],
     }),
     implementation_deps = ["//sdk/lib/stdcompat"],
     visibility = [
-        "//zircon/system/ulib/concurrent/rust:__pkg__",
         "//zircon/system/ulib/concurrent/tests:__pkg__",
     ],
     deps = [":headers"],

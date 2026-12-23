@@ -15,11 +15,12 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_OBJ_TYPE_VCPU, ZX_RIGHT_DUPLICATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_INSPECT, ZX_RIGHT_READ,
-    ZX_RIGHT_SIGNAL, ZX_RIGHT_TRANSFER, ZX_RIGHT_WAIT, ZX_RIGHT_WRITE, zx_info_vcpu_t,
-    zx_port_packet_t, zx_rights_t, zx_vaddr_t, zx_vcpu_io_t, zx_vcpu_state_t,
+    ZX_RIGHT_DUPLICATE, ZX_RIGHT_EXECUTE, ZX_RIGHT_INSPECT, ZX_RIGHT_READ, ZX_RIGHT_SIGNAL,
+    ZX_RIGHT_TRANSFER, ZX_RIGHT_WAIT, ZX_RIGHT_WRITE, zx_info_vcpu_t, zx_port_packet_t,
+    zx_rights_t, zx_vaddr_t, zx_vcpu_io_t, zx_vcpu_state_t,
 };
 
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::guest_dispatcher::GuestDispatcher;
 use super::{KernelHandle, Vcpu};
 
@@ -58,6 +59,7 @@ pub struct VcpuDispatcherState {
 
 impl VcpuDispatcherState {
     /// Initializes the `VcpuDispatcherState`.
+    #[inline]
     fn init(
         vcpu: Pin<UniquePtr<Vcpu>>,
         guest_dispatcher: RefPtr<GuestDispatcher>,
@@ -79,21 +81,21 @@ impl PinnedDrop for VcpuDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Dispatcher for hypervisor VCPU objects.
-    pub struct VcpuDispatcher,
-    VcpuDispatcherState,
-    ZX_OBJ_TYPE_VCPU
-);
+/// Dispatcher for hypervisor VCPU objects.
+pub type VcpuDispatcher = TypedDispatcher<VcpuDispatcherState>;
 
-impl VcpuDispatcher {
-    pub(crate) const IS_WAITABLE: bool = true;
-}
+// SAFETY: `VcpuDispatcher` is the unique concrete dispatcher type registered for `ZX_OBJ_TYPE_VCPU`
+// (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently returns `&self.lock`,
+// the single mutex exclusively guarding signal/observer state, without acquiring locks or
+// blocking.
+unsafe impl DispatcherState for VcpuDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Vcpu;
+    const IS_WAITABLE: bool = true;
+    type LockClass = VcpuDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for VcpuDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

@@ -28,7 +28,7 @@ pub use energy_model::{
     ProcessorPowerLevelTransition, TransitionMatrix,
 };
 #[cfg(not(feature = "userspace"))]
-pub use energy_model::{boot_boost_enabled, register_domains, set_rate_limits};
+pub use energy_model::{boot_boost_enabled, power_domain_set, register_domains, set_rate_limits};
 pub use idle_governor::{
     IdleAttemptOutcome, IdleSelection, IdleWakeupPredictor, IdleWakeupResolution,
     MAX_IDLE_SELECTION_CANDIDATES, SelectedIdleStates, TimerStopSupport, compute_idle_energy_nj,
@@ -38,7 +38,6 @@ pub use idle_governor::{
 #[cfg(not(feature = "userspace"))]
 pub use pdev_power_level_controller::PDevPowerLevelController;
 pub use power_level_controller::{
-    ControlInterface, PowerLevelController, PowerLevelControllerBase, PowerLevelControllerHandle,
-    PowerLevelUpdateRequest,
+    ControlInterface, PowerLevelController, PowerLevelControllerHandle, PowerLevelUpdateRequest,
 };
 pub use power_state::PowerState;

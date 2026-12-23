@@ -18,7 +18,6 @@ use super::feature::Arm64AsidWidth;
 use super::hypervisor::{arm64_el2_tlbi_ipa, arm64_el2_tlbi_vmid};
 use super::vm::is_kernel_address;
 use crate::counters;
-#[cfg(debug_assertions)]
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::TrackedCriticalMutex;
@@ -93,6 +92,8 @@ zr::static_assert!(page::TABLE_LEVEL_SHIFT as u32 == MMU_GUEST_PAGE_SIZE_SHIFT -
 
 const MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT: u32 = bindings::MMU_PTE_DESCRIPTOR_BLOCK_MAX_SHIFT;
 
+const MMU_TCR_HA: u64 = bindings::kMmuTcrHa;
+zr::static_assert!(MMU_TCR_HA == (1u64 << MMU_TCR_HA.trailing_zeros()));
 const MMU_TCR_TBI0: u64 = bindings::kMmuTcrTbi0;
 const MMU_TCR_FLAGS_KERNEL: u64 = bindings::kMmuTcrFlagsKernel;
 const MMU_TCR_FLAGS_USER: u64 = bindings::kMmuTcrFlagsUser;
@@ -139,10 +140,10 @@ const MMU_ARM64_UNUSED_ASID: u16 = bindings::MMU_ARM64_UNUSED_ASID;
 const MMU_ARM64_GLOBAL_ASID: u16 = bindings::MMU_ARM64_GLOBAL_ASID;
 const MMU_ARM64_FIRST_USER_ASID: u16 = bindings::MMU_ARM64_FIRST_USER_ASID;
 
-/// Use one of the ignored bits for a software simulated accessed flag for non-terminal entries.
-/// TODO: Once the hardware setting of the terminal AF is supported usage of this for non-terminal
-/// AF will have to become optional as we rely on the software terminal fault to set the
-/// non-terminal bits.
+/// Software-managed accessed flag for non-terminal page table entries. Under software AF it is set
+/// on mapping and access faults to prune unaccessed subtrees. Under hardware AF (`FEAT_HAFDBS`
+/// without `FEAT_HAFT`) it is maintained bottom-up during harvesting so `Retain` scans remember
+/// recent subtree activity until a subsequent `FreeUnaccessed` scan clears or reclaims the table.
 const MMU_PTE_ATTR_RES_SOFTWARE_AF: u64 = 1u64 << 55;
 // Ensure we picked a bit that is actually part of the software controlled bits.
 zr::static_assert!(
@@ -207,10 +208,30 @@ pub static root_lower_page_table_phys: AtomicU64 = AtomicU64::new(0);
 ///
 const HARVEST_ENTRIES_BETWEEN_UNLOCKS: usize = 32;
 
-// `FEAT_ASID_ENABLED` and `ALLOW_BBM` are independent configuration flags initialized during early
-// boot without publishing dependent memory state, so `Ordering::Relaxed` is sufficient.
+// `FEAT_ASID_ENABLED`, `FEAT_HW_AF_ENABLED`, and `ALLOW_BBM` are independent configuration flags
+// initialized during early boot without publishing dependent memory state, so `Ordering::Relaxed`
+// is sufficient.
 /// Whether ASID use is enabled.
 static FEAT_ASID_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether hardware Access Flag management (`FEAT_HAFDBS`, `TCR_EL1.HA`) is enabled for user
+/// address spaces.
+static FEAT_HW_AF_ENABLED: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+fn hw_af_enabled() -> bool {
+    FEAT_HW_AF_ENABLED.load(Ordering::Relaxed)
+}
+
+#[inline(always)]
+const fn tcr_flags_user_for(hw_af: bool) -> u64 {
+    MMU_TCR_FLAGS_USER | ((hw_af as u64) << MMU_TCR_HA.trailing_zeros())
+}
+
+#[inline(always)]
+fn tcr_flags_user() -> u64 {
+    tcr_flags_user_for(hw_af_enabled())
+}
 
 /// Whether or not we allow break-before-make. Used in very early boot.
 static ALLOW_BBM: AtomicBool = AtomicBool::new(false);
@@ -436,11 +457,12 @@ const fn is_rounded(val: usize, align: usize) -> bool {
     (val & (align - 1)) == 0
 }
 
-/// Calculates the parity of the given pte. Return value of true indicates it has odd parity, which
-/// is the goal.
+/// Calculates the parity of the given pte, ignoring `MMU_PTE_ATTR_AF` so concurrent hardware
+/// access-flag updates (`0 -> 1`) and atomic clears (`1 -> 0`) preserve parity. Return value of
+/// true indicates even parity (excluding `AF`), which is the goal.
 #[inline(always)]
 const fn compute_parity(pte: u64) -> bool {
-    pte.count_ones().is_multiple_of(2)
+    (pte & !MMU_PTE_ATTR_AF).count_ones().is_multiple_of(2)
 }
 
 #[inline(always)]
@@ -450,6 +472,11 @@ const fn add_parity(mut pte: u64) -> u64 {
     }
     pte
 }
+
+zr::static_assert!(MMU_PTE_ATTR_AF != MMU_PTE_RES_PARITY);
+zr::static_assert!(add_parity(0) == 0);
+zr::static_assert!(compute_parity(MMU_PTE_ATTR_AF));
+zr::static_assert!(add_parity(MMU_PTE_ATTR_AF) == MMU_PTE_ATTR_AF);
 
 #[cold]
 #[inline(never)]
@@ -642,6 +669,20 @@ const fn is_pte_valid(pte: u64) -> bool {
 #[inline(always)]
 fn update_pte(pte: &Pte, newval: u64, order: Ordering) {
     pte.store(add_parity(newval), order);
+}
+
+#[inline(always)]
+fn clear_pte_af(pte: &Pte, order: Ordering) {
+    // `MMU_PTE_ATTR_AF` is excluded from `compute_parity`, so clearing only bit 10 atomically
+    // preserves parity and cannot clobber adjacent bits under concurrent hardware updates.
+    pte.fetch_and(!MMU_PTE_ATTR_AF, order);
+}
+
+#[inline(always)]
+fn swap_pte(pte: &Pte, newval: u64, order: Ordering) -> u64 {
+    let old = pte.swap(add_parity(newval), order);
+    check_parity(old);
+    old
 }
 
 /// Returns a slice over `page_table` whose lifetime is tied to an active RCU read-side guard.
@@ -1002,10 +1043,11 @@ struct AspaceLockedState {
 ///
 /// Metadata fields stored as atomics (`role`, `asid`, `top_size_shift`, `top_index_shift`,
 /// `page_size_shift`, `vaddr_base`, `tt_phys`, `tt_virt`, `tt_page`, `shared_aspace`,
-/// `restricted_aspace`, `accessed_since_last_check`, `num_active_cpus`, and `pt_pages`) are
-/// initialized during `init*` (or updated under `lock` / on context switch) and read as independent
-/// scalar values without publishing non-atomic memory through those fields, so `Ordering::Relaxed`
-/// is sufficient on their loads and stores.
+/// `restricted_aspace`, and `pt_pages`) are initialized during `init*` (or updated under `lock`)
+/// and read as independent scalar values without publishing non-atomic memory through those
+/// fields, so `Ordering::Relaxed` is sufficient on their loads and stores. `num_active_cpus` and
+/// `accessed_since_last_check` additionally participate in `SeqCst`/`Release` Dekker pairing under
+/// hardware AF (see their field comments).
 #[ksync::guarded]
 #[pin_data(PinnedDrop)]
 pub struct ArmArchVmAspace {
@@ -1076,18 +1118,24 @@ pub struct ArmArchVmAspace {
     /// Pointers to the shared and restricted aspaces referenced by this aspace if it is unified.
     /// These fields are set by `init_unified` and should not be modified anywhere else except
     /// `destroy_unified`.
+    // Safety invariant: When non-null, each pointer points to an initialized, properly aligned,
+    // non-unified `ArmArchVmAspace` created from `&ArmArchVmAspace` with no aliasing `&mut`, kept
+    // live by the unified aspace's caller contract until `destroy_unified` clears it.
     shared_aspace: AtomicPtr<ArmArchVmAspace>,
     restricted_aspace: AtomicPtr<ArmArchVmAspace>,
 
     /// Page allocate function, if set will be used instead of the default allocator.
     test_page_alloc_func: Option<PageAllocFn>,
 
-    /// Whether or not this has been accessed since `accessed_since_last_check` was called. This is
-    /// updated by `mark_accessed`, and anywhere a mapping is installed with the AF flag set.
+    /// Whether or not this has been accessed since `accessed_since_last_check` was called. Under
+    /// software AF this is updated by `mark_accessed` and when installing mappings with `AF` set.
+    /// Under hardware AF it is also updated on context switch alongside `num_active_cpus` (with
+    /// `Ordering::SeqCst` Dekker pairing in `accessed_since_last_check`).
     accessed_since_last_check: AtomicBool,
 
-    /// Number of CPUs this aspace is currently active on (debug assertions only).
-    #[cfg(debug_assertions)]
+    /// Number of CPUs this aspace is currently active on (tracked on the reachable non-unified
+    /// aspaces: for a unified aspace, both its `shared` and `restricted` constituents). Used for
+    /// `accessed_since_last_check` under hardware AF and context-switch debug assertions.
     num_active_cpus: AtomicU32,
 
     /// Upper bound of the number of pages allocated to back the translation table.
@@ -1114,6 +1162,20 @@ impl PinnedDrop for ArmArchVmAspace {
 struct LockedAspace<'a, 'g> {
     aspace: &'a ArmArchVmAspace,
     guard: &'a ArmArchVmAspaceLockGuard<'g>,
+}
+
+/// Recursion-invariant state threaded by mutable reference through
+/// [`LockedAspace::harvest_accessed_page_table`] to keep its recursive stack frame compact.
+struct HarvestContext<'a, 'b, 'g> {
+    entry_limit: usize,
+    orig_start_rel: usize,
+    orig_end_rel: usize,
+    aspace_base_rel: usize,
+    aspace_end_rel: usize,
+    non_terminal_action: NonTerminalAction,
+    terminal_action: TerminalAction,
+    use_hw_af: bool,
+    cm: Pin<&'a mut ConsistencyManager<'b, 'g>>,
 }
 
 impl<'a, 'g> LockedAspace<'a, 'g> {
@@ -1645,6 +1707,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         let index_mask = num_entries - 1;
         let mut index = (cursor.vaddr_rel().0 >> index_shift) & index_mask;
         let mut unmapped: u32 = 0;
+        let harvest = (unmap_options & ARCH_UNMAP_OPTION_HARVEST) != 0;
+        let harvest_hw_af = harvest && self.aspace.uses_hw_af();
 
         // SAFETY: Caller guarantees `self.aspace` is initialized and `page_table` points to a valid
         // page table of `num_entries` under `self.aspace.lock`.
@@ -1780,15 +1844,23 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                     "pte {page_table:p}[{index:#x}] = 0 (was phys {:#x})\n",
                     pte & MMU_PTE_OUTPUT_ADDR_MASK
                 );
-                update_pte(&table[index], MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
+                let pte = if harvest_hw_af && (pte & MMU_PTE_ATTR_AF) == 0 {
+                    // Atomically swap with `INVALID` so a concurrent hardware `AF` 0 -> 1 update
+                    // is observed rather than lost between loading and clearing the PTE. When `AF`
+                    // is already set, hardware (`HA = 1, HD = 0`) never clears `AF` or mutates
+                    // other bits under `self.aspace.lock`, so a plain store suffices.
+                    swap_pte(&table[index], MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed)
+                } else {
+                    update_pte(&table[index], MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
+                    pte
+                };
 
-                if (unmap_options & ARCH_UNMAP_OPTION_HARVEST) != 0 {
+                if harvest && (pte & MMU_PTE_ATTR_AF) != 0 {
                     let pte_addr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
                     let paddr = pte_addr + ((cursor.vaddr_rel().0 & (block_size - 1)) as u64);
-                    if let Some(page) = pmm::paddr_to_vm_page(PAddr(paddr as usize))
-                        && (pte & MMU_PTE_ATTR_AF) != 0
-                    {
-                        // SAFETY: `page` is a valid `VmPagePtr` returned by `paddr_to_vm_page`.
+                    if let Some(page) = pmm::paddr_to_vm_page(PAddr(paddr as usize)) {
+                        // SAFETY: `page` is a valid `VmPagePtr` returned by `paddr_to_vm_page` for
+                        // a mapped RAM page in `VmPageState::OBJECT` state per caller contract.
                         unsafe { pmm::page_queues().mark_accessed(page) };
                     }
                 }
@@ -2199,21 +2271,32 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         Ok(())
     }
 
+    /// Walks `page_table` at level `index_shift` to harvest accessed bits across
+    /// `[vaddr, vaddr + size)`.
+    ///
+    /// Returns `(harvested_size, any_accessed)`, where `any_accessed` is `true` if any visited
+    /// descendant or terminal mapping was observed accessed (or retained via software AF).
+    ///
     /// # Safety
-    /// `self.aspace` must be initialized and `page_table` must point to a valid page table
-    /// allocation protected by `self.aspace.lock`.
+    /// - `self.aspace` must be an initialized, non-unified `ArmArchVmAspace`, and `page_table`
+    ///   must point to a valid page table allocation owned by `self.aspace` and protected by
+    ///   `self.aspace.lock`.
+    /// - `page_size_shift <= index_shift <= top_index_shift`, and `vaddr` / `vaddr_rel_in` /
+    ///   `size` must be page-aligned and lie within the aspace range (`vaddr_rel_in` matching the
+    ///   low bits of `vaddr.wrapping_sub(vaddr_base)` at this level).
+    /// - Every mapped RAM `VmPage` in the walked range must be owned by a VMO
+    ///   (`VmPageState::OBJECT`) and eligible for `PageQueues::mark_accessed`, and unmapping
+    ///   unaccessed tables must preserve memory safety without invalidating active kernel
+    ///   mappings.
     unsafe fn harvest_accessed_page_table(
         &self,
-        entry_limit: &mut usize,
+        ctx: &mut HarvestContext<'_, '_, '_>,
         mut vaddr: usize,
         vaddr_rel_in: usize,
         mut size: usize,
         index_shift: u32,
-        non_terminal_action: NonTerminalAction,
-        terminal_action: TerminalAction,
         page_table: *mut Pte,
-        mut cm: Pin<&mut ConsistencyManager<'_, '_>>,
-    ) -> usize {
+    ) -> (usize, bool) {
         let page_size_shift = self.aspace.page_size_shift.load(Ordering::Relaxed);
         let top_index_shift = self.aspace.top_index_shift.load(Ordering::Relaxed);
         let top_size_shift = self.aspace.top_size_shift.load(Ordering::Relaxed);
@@ -2226,13 +2309,11 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // level entries copied into unified aspaces, these page tables can never be unmapped,
         // because the copied entries cannot change.
         //
-        // Because of this, we cannot clear the AF bit at the top level too, otherwise we lose
+        // Under software AF, we cannot clear the AF bit at the top level too, otherwise we lose
         // information about whether we should recurse further down to potentially reclaim lower
         // level page tables in the next harvest. (Unmapping would have taken care of recursion if
-        // we could unmap.) The alternative to this would be to always recurse down irrespective of
-        // whether the AF bit is set. Experiments show that this is wasteful as majority of the top
-        // level page tables remain unaccessed. Instead we choose to have the AF bit sticky at the
-        // top level in shared aspaces.
+        // we could unmap.) Instead we keep the AF bit sticky at the top level in shared aspaces.
+        // Under hardware AF, we skip empty child tables via `num_mappings == 0` instead.
         let retain_shared_entries = index_shift == top_index_shift && self.aspace.is_shared();
 
         let mut vaddr_rel = vaddr_rel_in;
@@ -2241,6 +2322,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         debug_assert_eq!((vaddr_rel | size) & ((1usize << page_size_shift) - 1), 0);
 
         let mut harvested_size = 0usize;
+        let mut any_accessed = false;
 
         let table_page = pmm::paddr_to_vm_page(physmap_to_paddr(VAddr(page_table.addr())))
             .expect("page table physmap address must have VmPage");
@@ -2248,7 +2330,7 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
         // page table under `self.aspace.lock`.
         let table = unsafe { self.page_table_slice(page_table, page_size_shift) };
 
-        while size > 0 && *entry_limit > 0 {
+        while size > 0 && ctx.entry_limit > 0 {
             let _trace = crate::ktrace::begin_scope_cond!(
                 LOCAL_KTRACE_ENABLE,
                 "kernel:vm",
@@ -2281,79 +2363,147 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 );
                 let next_page_table = paddr_to_pte_ptr(page_table_paddr);
 
-                // Start with the assumption that we will unmap if we can.
-                let mut do_unmap = non_terminal_action == NonTerminalAction::FreeUnaccessed;
-                // Check for our emulated non-terminal AF so we can potentially skip the recursion.
-                // TODO: make this optional when hardware AF is supported (see todo on
-                // MMU_PTE_ATTR_RES_SOFTWARE_AF for details)
-                let should_recurse = (pte & MMU_PTE_ATTR_RES_SOFTWARE_AF) != 0;
                 let mut lower_page: Option<VmPagePtr> = None;
-                if should_recurse {
-                    // SAFETY: Caller guarantees `self.aspace` is initialized, and `next_page_table`
-                    // is a valid child page table under `self.aspace.lock`.
-                    chunk_size = unsafe {
+                let should_recurse = if ctx.use_hw_af {
+                    // `FEAT_HAFDBS` sets terminal `AF` without updating intermediate descriptors,
+                    // so we skip only empty child tables and propagate liveness bottom-up using
+                    // `MMU_PTE_ATTR_RES_SOFTWARE_AF`.
+                    let lp =
+                        pmm::paddr_to_vm_page(pt_pa).expect("page table paddr must have VmPage");
+                    lower_page = Some(lp);
+                    // SAFETY: `lp` is a live `VmPage` in `VmPageState::MMU` backing a child table
+                    // of non-unified `self.aspace`, whose mapping count is protected by
+                    // `self.aspace.lock`.
+                    unsafe { lp.get_num_mappings() != 0 }
+                } else {
+                    // Check for our emulated non-terminal AF so we can potentially skip recursion.
+                    (pte & MMU_PTE_ATTR_RES_SOFTWARE_AF) != 0
+                };
+
+                let do_unmap = if should_recurse {
+                    // SAFETY: Caller guarantees `self.aspace` is initialized and non-unified,
+                    // mapped RAM pages are in `VmPageState::OBJECT`, and `next_page_table` is a
+                    // valid child page table at `index_shift - (page_size_shift - 3)` protected by
+                    // `self.aspace.lock`.
+                    let (sub_size, child_accessed) = unsafe {
                         self.harvest_accessed_page_table(
-                            entry_limit,
+                            ctx,
                             vaddr,
                             vaddr_rem,
                             chunk_size,
                             index_shift - (page_size_shift - 3),
-                            non_terminal_action,
-                            terminal_action,
                             next_page_table,
-                            cm.as_mut(),
                         )
                     };
-                    // This was accessed so we don't necessarily want to unmap it, unless our
-                    // recursive call caused the page table to be empty, in which case we are
-                    // obligated to.
-                    let lp =
-                        pmm::paddr_to_vm_page(pt_pa).expect("page table paddr must have VmPage");
+                    chunk_size = sub_size;
+                    any_accessed |= child_accessed;
+                    let lp = *lower_page.get_or_insert_with(|| {
+                        pmm::paddr_to_vm_page(pt_pa).expect("page table paddr must have VmPage")
+                    });
+                    // SAFETY: `lp` is a live `VmPage` in `VmPageState::MMU` backing a child table
+                    // of non-unified `self.aspace`, whose mapping count is protected by
+                    // `self.aspace.lock`.
+                    let lower_empty = unsafe { lp.get_num_mappings() == 0 };
 
-                    // SAFETY: `self.aspace.lock` protects `lp`'s MMU mapping count.
-                    do_unmap = unsafe { lp.get_num_mappings() } == 0;
-                    lower_page = Some(lp);
-
-                    // We cannot clear the AF bit for top level page table entries in shared
-                    // aspaces.
-                    if !retain_shared_entries {
+                    if retain_shared_entries {
+                        false
+                    } else if lower_empty {
+                        true
+                    } else if ctx.use_hw_af {
+                        let vaddr_rel_full = vaddr.wrapping_sub(vaddr_base);
+                        let slot_rel_full = vaddr_rel_full & !block_mask;
+                        let clamped_start_rel = slot_rel_full.max(ctx.aspace_base_rel);
+                        let clamped_end_rel = (slot_rel_full + block_size).min(ctx.aspace_end_rel);
+                        let covers_full_slot = clamped_start_rel >= ctx.orig_start_rel
+                            && clamped_end_rel <= ctx.orig_end_rel;
+                        let reached_slot_end = vaddr_rel_full + chunk_size >= clamped_end_rel;
+                        let had_sw_af = (pte & MMU_PTE_ATTR_RES_SOFTWARE_AF) != 0;
+                        if ctx.non_terminal_action == NonTerminalAction::FreeUnaccessed
+                            && reached_slot_end
+                            && covers_full_slot
+                        {
+                            if child_accessed || had_sw_af {
+                                any_accessed = true;
+                                if had_sw_af {
+                                    pte &= !MMU_PTE_ATTR_RES_SOFTWARE_AF;
+                                    update_pte(&table[index], pte, Ordering::Relaxed);
+                                }
+                                false
+                            } else {
+                                // Use the full clamped slot range below so reclamation stays valid
+                                // even if a prior iteration yielded `self.aspace.lock` mid-slot.
+                                true
+                            }
+                        } else {
+                            if child_accessed && !had_sw_af {
+                                // Record subtree activity on `Retain` scans and mid-slot lock
+                                // yields so a subsequent `FreeUnaccessed` pass preserves the table.
+                                pte |= MMU_PTE_ATTR_RES_SOFTWARE_AF;
+                                update_pte(&table[index], pte, Ordering::Relaxed);
+                            }
+                            false
+                        }
+                    } else {
                         // If we processed till the end of sub page table, and we are not retaining
                         // page tables, then we can clear the AF as we know we will not have to
                         // process entries from this one again.
-                        if !do_unmap
-                            && ((vaddr_rel + chunk_size) >> index_shift) != index
-                            && non_terminal_action != NonTerminalAction::Retain
+                        if ((vaddr_rel + chunk_size) >> index_shift) != index
+                            && ctx.non_terminal_action != NonTerminalAction::Retain
                         {
                             pte &= !MMU_PTE_ATTR_RES_SOFTWARE_AF;
                             update_pte(&table[index], pte, Ordering::Relaxed);
                         }
+                        false
                     }
-                }
-                // We can't unmap any top level page table entries in an address space with a
-                // prepopulated top level page.
-                if retain_shared_entries {
-                    do_unmap = false;
-                }
+                } else if retain_shared_entries {
+                    false
+                } else if ctx.use_hw_af {
+                    // Empty child table (`lower_mappings == 0`): reclaim the full clamped slot.
+                    true
+                } else {
+                    ctx.non_terminal_action == NonTerminalAction::FreeUnaccessed
+                };
+
                 if do_unmap {
+                    let (unmap_vaddr, unmap_size) = if ctx.use_hw_af {
+                        let slot_rel_full = vaddr.wrapping_sub(vaddr_base) & !block_mask;
+                        let clamped_start_rel = slot_rel_full.max(ctx.aspace_base_rel);
+                        let clamped_end_rel = (slot_rel_full + block_size).min(ctx.aspace_end_rel);
+                        (
+                            vaddr_base.wrapping_add(clamped_start_rel),
+                            clamped_end_rel - clamped_start_rel,
+                        )
+                    } else {
+                        (vaddr, chunk_size)
+                    };
                     // Unmapping an exact block, which should not need enlarging and hence should
                     // never be able to fail.
-                    let mut unmap_cursor = VirtualAddressCursor::new(VAddr(vaddr), chunk_size);
+                    let mut unmap_cursor =
+                        VirtualAddressCursor::new(VAddr(unmap_vaddr), unmap_size);
                     let ok = unmap_cursor
                         .set_vaddr_relative_offset(VAddr(vaddr_base), 1usize << top_size_shift);
                     // This should never fail as the cursor we are building is a subset of the
-                    // range we have already processed, which by definition must have been valid.
+                    // valid aspace range covering the slot we are reclaiming.
                     debug_assert!(ok);
 
-                    // SAFETY: Caller guarantees `self.aspace` is initialized, and `next_page_table`
-                    // points to a valid child page table under `self.aspace.lock`.
+                    // Under hardware AF, harvest any concurrent `AF` 0 -> 1 updates that landed
+                    // between scanning this table and reclaiming it.
+                    let unmap_options = if ctx.use_hw_af {
+                        ARCH_UNMAP_OPTION_HARVEST
+                    } else {
+                        ARCH_UNMAP_OPTION_NONE
+                    };
+                    // SAFETY: Caller guarantees `self.aspace` is initialized and non-unified,
+                    // mapped RAM pages are in `VmPageState::OBJECT`, and `next_page_table` points
+                    // to a valid child page table under `self.aspace.lock`.
                     let (result, lower_unmapped) = unsafe {
                         self.unmap_page_table(
                             &mut unmap_cursor,
-                            ARCH_UNMAP_OPTION_NONE,
+                            unmap_options,
                             CheckForEmptyPt::No,
                             index_shift - (page_size_shift - 3),
                             next_page_table,
-                            cm.as_mut(),
+                            ctx.cm.as_mut(),
                             Reclaim::Yes,
                         )
                     };
@@ -2378,8 +2528,8 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
 
                     // We can safely defer TLB flushing as the consistency manager will not return
                     // the backing page to the PMM until after the tlb is flushed.
-                    cm.as_mut().flush_entry(vaddr, false);
-                    self.free_page_table(next_page_table, lp, cm.as_mut(), Reclaim::Yes);
+                    ctx.cm.as_mut().flush_entry(unmap_vaddr, false);
+                    self.free_page_table(next_page_table, lp, ctx.cm.as_mut(), Reclaim::Yes);
                 }
             } else if is_pte_valid(pte) && (pte & MMU_PTE_ATTR_AF) != 0 {
                 let pte_addr = pte & MMU_PTE_OUTPUT_ADDR_MASK;
@@ -2388,18 +2538,26 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
                 // Mappings for physical VMOs do not have pages associated with them and so there's
                 // no state to update on an access.
                 if let Some(page) = pmm::paddr_to_vm_page(PAddr(paddr as usize)) {
-                    // SAFETY: `page` is a valid `VmPagePtr` returned by `paddr_to_vm_page`.
+                    any_accessed = true;
+                    // SAFETY: `page` is a valid `VmPagePtr` returned by `paddr_to_vm_page` for a
+                    // mapped RAM page in `VmPageState::OBJECT` state per caller contract.
                     unsafe { pmm::page_queues().mark_accessed(page) };
 
-                    if terminal_action == TerminalAction::UpdateAgeAndHarvest {
-                        // Modifying the access flag does not require break-before-make for
-                        // correctness and as we do not support hardware access flag setting at the
-                        // moment we do not have to deal with potential concurrent modifications.
-                        pte &= !MMU_PTE_ATTR_AF;
-                        ltracef!("pte {page_table:p}[{index:#x}] = {pte:#x}\n");
-                        update_pte(&table[index], pte, Ordering::Relaxed);
+                    if ctx.terminal_action == TerminalAction::UpdateAgeAndHarvest {
+                        if ctx.use_hw_af {
+                            // Clear `AF` atomically without a TLB invalidation. Modifying `AF` does
+                            // not require break-before-make; a stale TLB entry with `AF = 1` at
+                            // most delays observing a repeat access until natural TLB eviction.
+                            clear_pte_af(&table[index], Ordering::Relaxed);
+                        } else {
+                            // Modifying the access flag does not require break-before-make, and
+                            // without hardware AF no walker concurrently modifies the PTE.
+                            pte &= !MMU_PTE_ATTR_AF;
+                            ltracef!("pte {page_table:p}[{index:#x}] = {pte:#x}\n");
+                            update_pte(&table[index], pte, Ordering::Relaxed);
 
-                        cm.as_mut().flush_entry(vaddr, true);
+                            ctx.cm.as_mut().flush_entry(vaddr, true);
+                        }
                     }
                 }
             }
@@ -2414,22 +2572,22 @@ impl<'a, 'g> LockedAspace<'a, 'g> {
             // for too long. However, the remaining limit balance is updated at the end
             // of the loop to ensure that harvesting makes progress, even if the initial
             // limit is too small to reach a terminal PTE.
-            if *entry_limit > 1 {
-                *entry_limit -= 1;
+            if ctx.entry_limit > 1 {
+                ctx.entry_limit -= 1;
             } else if !self.aspace.lock.raw_mutex().is_contested() {
                 // The entry_limit is either about to be, or already is, 0, but since the lock is
                 // not contended we can reset the counter and perform another block of work before
                 // checking again.
-                *entry_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
+                ctx.entry_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
             } else {
                 // This either changes entry_limit from 1->0, or is a no-op if it was already 0. As
                 // the lock is contested this ensures we break out to the parent scope where the
                 // lock can be dropped.
-                *entry_limit = 0;
+                ctx.entry_limit = 0;
             }
         }
 
-        harvested_size
+        (harvested_size, any_accessed)
     }
 
     fn protect_pages(
@@ -2689,7 +2847,6 @@ impl ArmArchVmAspace {
             restricted_aspace: AtomicPtr::new(core::ptr::null_mut()),
             test_page_alloc_func: paf,
             accessed_since_last_check: AtomicBool::new(false),
-            #[cfg(debug_assertions)]
             num_active_cpus: AtomicU32::new(0),
             pt_pages: AtomicUsize::new(0),
             rcu: SimpleGenerational::new(),
@@ -2761,6 +2918,13 @@ impl ArmArchVmAspace {
     #[inline(always)]
     fn is_unified(&self) -> bool {
         self.role_val() == (ArmAspaceRole::Unified as u8)
+    }
+
+    /// Returns whether this address space uses hardware Access Flag management (`TCR_EL1.HA`).
+    /// Guest stage-2 tables use `VTCR_EL2` and remain on software AF management.
+    #[inline(always)]
+    fn uses_hw_af(&self) -> bool {
+        self.aspace_type == ArmAspaceType::User && hw_af_enabled()
     }
 
     #[inline(always)]
@@ -3394,10 +3558,11 @@ impl ArmArchVmAspace {
     /// Harvests accessed bits across `count` pages starting at `vaddr`.
     ///
     /// # Safety
-    /// `self` must be an initialized non-unified `ArmArchVmAspace`, and harvesting or unmapping
-    /// mappings in `[vaddr, vaddr + count * page::SIZE)` with `non_terminal_action` and
-    /// `terminal_action` must preserve memory safety and valid physical page ownership without
-    /// invalidating active kernel virtual mappings.
+    /// `self` must be an initialized non-unified `ArmArchVmAspace`, every mapped RAM `VmPage` in
+    /// `[vaddr, vaddr + count * page::SIZE)` must be owned by a VMO (`VmPageState::OBJECT`) and
+    /// eligible for `PageQueues::mark_accessed`, and harvesting or unmapping mappings with
+    /// `non_terminal_action` and `terminal_action` must preserve memory safety and valid physical
+    /// page ownership without invalidating active kernel virtual mappings.
     pub unsafe fn harvest_accessed(
         &self,
         vaddr: usize,
@@ -3442,6 +3607,11 @@ impl ArmArchVmAspace {
 
         local_ktrace!("mmu harvest accessed", "vaddr" => vaddr as u64, "size" => size as u64);
 
+        let orig_start_rel = vaddr_rel;
+        let orig_end_rel = vaddr_rel + size;
+        let aspace_base_rel = self.base.wrapping_sub(vaddr_base);
+        let aspace_end_rel = aspace_base_rel + self.size;
+        let use_hw_af = self.uses_hw_af();
         let mut remaining_size = size;
         let mut current_vaddr = vaddr;
         let mut current_vaddr_rel = vaddr_rel;
@@ -3456,25 +3626,32 @@ impl ArmArchVmAspace {
                 "harvest_loop",
                 "remaining_size" => remaining_size as u64
             );
-            let mut entry_limit = HARVEST_ENTRIES_BETWEEN_UNLOCKS;
             let locked = LockedAspace::new(self, &guard);
             stack_pin_init!(let cm = ConsistencyManager::new(&locked));
+            let mut ctx = HarvestContext {
+                entry_limit: HARVEST_ENTRIES_BETWEEN_UNLOCKS,
+                orig_start_rel,
+                orig_end_rel,
+                aspace_base_rel,
+                aspace_end_rel,
+                non_terminal_action,
+                terminal_action,
+                use_hw_af,
+                cm,
+            };
             let top_index_shift = self.top_index_shift.load(Ordering::Relaxed);
             let tt_virt = self.tt_virt.load(Ordering::Relaxed);
             assert!(!tt_virt.is_null());
-            // SAFETY: Caller guarantees `self` is initialized, and `tt_virt` is non-null and
-            // protected by `self.lock`.
-            let harvested_size = unsafe {
+            // SAFETY: Caller guarantees `self` is initialized and non-unified, mapped RAM pages
+            // are in `VmPageState::OBJECT`, and `tt_virt` is non-null and protected by `self.lock`.
+            let (harvested_size, _) = unsafe {
                 locked.harvest_accessed_page_table(
-                    &mut entry_limit,
+                    &mut ctx,
                     current_vaddr,
                     current_vaddr_rel,
                     remaining_size,
                     top_index_shift,
-                    non_terminal_action,
-                    terminal_action,
                     tt_virt,
-                    cm,
                 )
             };
             debug_assert!(harvested_size > 0);
@@ -3555,9 +3732,57 @@ impl ArmArchVmAspace {
         Ok(())
     }
 
+    /// Flushes a single terminal TLB entry for `vaddr` when hardware AF TLBI elision is active.
+    #[cfg(ktest)]
+    pub fn flush_tlb_entry_for_test(&self, vaddr: usize) {
+        self.canary.assert();
+        debug_assert!(!self.is_unified());
+        if !self.uses_hw_af() || !self.is_valid_vaddr(vaddr) {
+            return;
+        }
+        let vaddr = page::round_down(vaddr);
+        lock!(let guard = self.lock_lock());
+        if self.tt_virt.load(Ordering::Relaxed).is_null() {
+            return;
+        }
+        let locked = LockedAspace::new(self, &guard);
+        stack_pin_init!(let cm = ConsistencyManager::new(&locked));
+        cm.as_mut().flush_entry(vaddr, true);
+        cm.flush();
+        // `ConsistencyManager::flush` omits a trailing `isb()` for `ArmAspaceType::User`,
+        // relying on `eret` to EL0. Tests immediately access the mapping from EL1 via `user_copy`,
+        // which needs a context synchronization event after `dsb_ish()` (Arm ARM D8.17.8).
+        isb();
+    }
+
     /// Returns whether any mappings in this aspace have been accessed since the previous check,
     /// optionally clearing the flag.
     pub fn accessed_since_last_check(&self, clear: bool) -> bool {
+        if self.uses_hw_af() {
+            if clear {
+                // `SeqCst` pairs with `context_switch`, which increments `num_active_cpus` and
+                // stores `true` to `accessed_since_last_check` with `SeqCst` before loading
+                // `TTBR0_EL1`. Fast-path `false` with a read-only `SeqCst` load to avoid dirtying
+                // idle aspaces' cache lines with an unconditional swap.
+                let prev = if self.accessed_since_last_check.load(Ordering::SeqCst) {
+                    self.accessed_since_last_check.swap(false, Ordering::SeqCst)
+                } else {
+                    false
+                };
+                let active = self.num_active_cpus.load(Ordering::SeqCst) != 0;
+                if active {
+                    // Relaxed: restores the advisory `true` hint while a CPU remains active so a
+                    // subsequent check still scans an aspace that stays scheduled without
+                    // switching; switch-out is ordered via `Release` on `num_active_cpus`.
+                    self.accessed_since_last_check.store(true, Ordering::Relaxed);
+                }
+                return prev || active;
+            }
+            // Relaxed: non-clearing callers only sample the advisory hint without establishing a
+            // Dekker ordering barrier.
+            return self.accessed_since_last_check.load(Ordering::Relaxed)
+                || self.num_active_cpus.load(Ordering::Relaxed) != 0;
+        }
         // `Ordering::Relaxed` is sufficient for this standalone advisory flag.
         let accessed = self.accessed_since_last_check.load(Ordering::Relaxed);
         if clear && accessed {
@@ -4204,31 +4429,49 @@ impl ArmArchVmAspace {
 
         // Re-enable EL0 table walks (`EPD0 = 0`) now that `TTBR0_EL1` holds the new root and the
         // shared ASID has been flushed.
-        // SAFETY: `TTBR0_EL1` and the ASID flush are synchronized above; `MMU_TCR_FLAGS_USER`
-        // enables EL0 walks while preserving `TTBR1_EL1` kernel translation settings.
-        unsafe { arm_wsr64!("tcr_el1", MMU_TCR_FLAGS_USER) };
+        // SAFETY: `TTBR0_EL1` and the ASID flush are synchronized above; `tcr_flags_user()`
+        // enables EL0 walks (and `HA` when enabled) while preserving `TTBR1_EL1` settings.
+        unsafe { arm_wsr64!("tcr_el1", tcr_flags_user()) };
         isb();
     }
 
-    /// Swaps the user MMU hardware context (`TTBR0_EL1` and `TCR_EL1`) during a thread context
-    /// switch. Assumes `old_aspace != aspace` and optimizes as such.
+    /// Returns up to two non-unified aspaces reachable through `aspace` (`[Some(shared),
+    /// Some(restricted)]` for a unified aspace, `[Some(aspace), None]` otherwise, or
+    /// `[None, None]` for `None`).
     ///
-    /// Every user address space (including restricted and unified aspaces) runs with
-    /// `MMU_TCR_FLAGS_USER`. When ASIDs are enabled, switching between two user address spaces
-    /// therefore only updates `TTBR0_EL1`, while switching to or from a kernel-only context updates
-    /// `TCR_EL1` to enable or disable user table walks (`EPD0`). When ASIDs are disabled, switching
-    /// to a user address space uses break-before-make ordering with `EPD0 = 1` around updating
-    /// `TTBR0_EL1` and flushing the shared ASID before enabling `MMU_TCR_FLAGS_USER`.
+    /// # Safety-usable invariant
+    /// Every `Some(ptr)` returned points to a non-null, properly aligned, initialized non-unified
+    /// `ArmArchVmAspace` (either `aspace` itself or one of its `shared_aspace`/`restricted_aspace`
+    /// constituents per their field safety invariant), with no aliasing `&mut` for as long as the
+    /// caller keeps `aspace` and any unified constituents live.
+    #[inline(always)]
+    fn active_constituents(
+        aspace: Option<&ArmArchVmAspace>,
+    ) -> [Option<core::ptr::NonNull<ArmArchVmAspace>>; 2] {
+        let Some(aspace) = aspace else {
+            return [None, None];
+        };
+        if aspace.is_unified() {
+            let shared = core::ptr::NonNull::new(aspace.shared_aspace.load(Ordering::Relaxed));
+            let restricted =
+                core::ptr::NonNull::new(aspace.restricted_aspace.load(Ordering::Relaxed));
+            debug_assert!(shared.is_some() && restricted.is_some() && shared != restricted);
+            [shared, restricted]
+        } else {
+            [Some(core::ptr::NonNull::from_ref(aspace)), None]
+        }
+    }
+
+    /// Writes `TTBR0_EL1` and `TCR_EL1` for a context switch from `old_aspace` to `aspace`.
     ///
     /// # Safety
-    /// `old_aspace` must match the user address space active on the current CPU (or `None` for
-    /// kernel-only), `aspace` must be an initialized user `ArmArchVmAspace` (or `None`), and local
-    /// interrupts/scheduler state must prevent migration across the switch.
-    pub unsafe fn context_switch(
+    /// Same preconditions as [`Self::context_switch`], with `hw_af == hw_af_enabled()`.
+    #[inline(always)]
+    unsafe fn switch_hw_context(
         old_aspace: Option<&ArmArchVmAspace>,
         aspace: Option<&ArmArchVmAspace>,
+        hw_af: bool,
     ) {
-        let tcr: u64;
         let ttbr: u64;
         if let Some(aspace) = aspace {
             aspace.canary.assert();
@@ -4243,7 +4486,6 @@ impl ArmArchVmAspace {
 
             // Compute the user space TTBR with the translation table and user space ASID.
             ttbr = ((asid as u64) << 48) | aspace.tt_phys.load(Ordering::Relaxed);
-            tcr = MMU_TCR_FLAGS_USER;
 
             // Relaxed: `FEAT_ASID_ENABLED` is written once during early boot in
             // `arm64_mmu_early_init` before secondary CPUs start or user aspaces exist.
@@ -4258,8 +4500,9 @@ impl ArmArchVmAspace {
                 unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
                 isb();
                 if old_aspace.is_none() {
+                    let tcr = tcr_flags_user_for(hw_af);
                     // SAFETY: `TTBR0_EL1` is synchronized by `isb()` above; `tcr` enables EL0 walks
-                    // while preserving `TTBR1_EL1` kernel translation settings.
+                    // (and `HA` when `hw_af` is set) while preserving `TTBR1_EL1` settings.
                     unsafe { arm_wsr64!("tcr_el1", tcr) };
                     isb();
                 }
@@ -4271,28 +4514,14 @@ impl ArmArchVmAspace {
                 // kernel-only (`EPD0 = 1`) is currently active.
                 unsafe { Self::switch_user_no_asid(ttbr, asid, old_aspace.is_some()) };
             }
-
-            #[cfg(debug_assertions)]
-            {
-                if let Some(old_aspace) = old_aspace {
-                    // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by the
-                    // adjacent `debug_assert!`s, so nothing is decided from its value and nothing
-                    // is published through it.
-                    let prev = old_aspace.num_active_cpus.fetch_sub(1, Ordering::Relaxed);
-                    debug_assert!(prev > 0);
-                }
-                let prev = aspace.num_active_cpus.fetch_add(1, Ordering::Relaxed);
-                debug_assert!(prev < SMP_MAX_CPUS as u32);
-            }
         } else {
             // Switching to the null aspace, which means kernel address space only.
             // Load a null TTBR0 and disable page table walking for user space.
             // No TLB flush is needed when ASIDs are disabled: kernel mappings are global, and the
             // next switch into a user aspace flushes the shared ASID while `EPD0 = 1`.
-            tcr = MMU_TCR_FLAGS_KERNEL;
             // SAFETY: Disables `TTBR0_EL1` user walks (`EPD0 = 1`) while preserving `TTBR1_EL1`
             // kernel mappings on the context-switch path.
-            unsafe { arm_wsr64!("tcr_el1", tcr) };
+            unsafe { arm_wsr64!("tcr_el1", MMU_TCR_FLAGS_KERNEL) };
             isb();
 
             ttbr = 0; // MMU_ARM64_UNUSED_ASID
@@ -4300,22 +4529,129 @@ impl ArmArchVmAspace {
             // clearing `ttbr0_el1` performs no table walks and touches no Rust memory.
             unsafe { arm_wsr64!("ttbr0_el1", ttbr) };
             isb();
-
-            #[cfg(debug_assertions)]
-            if let Some(old_aspace) = old_aspace {
-                // `Ordering::Relaxed` is sufficient: `num_active_cpus` is only consulted by the
-                // adjacent `debug_assert!`s, so nothing is decided from its value and nothing is
-                // published through it.
-                let prev = old_aspace.num_active_cpus.fetch_sub(1, Ordering::Relaxed);
-                debug_assert!(prev > 0);
-            }
         }
         if TRACE_CONTEXT_SWITCH {
+            let tcr =
+                if aspace.is_some() { tcr_flags_user_for(hw_af) } else { MMU_TCR_FLAGS_KERNEL };
             tracef!(
                 "old aspace {:p} aspace {:p} ttbr {ttbr:#x}, tcr {tcr:#x}\n",
                 old_aspace.map_or(core::ptr::null(), core::ptr::from_ref),
                 aspace.map_or(core::ptr::null(), core::ptr::from_ref)
             );
+        }
+    }
+
+    /// Out-of-line [`Self::context_switch`] path used when either `old_aspace` or `aspace` is a
+    /// unified aspace and active-CPU tracking is enabled.
+    ///
+    /// Not marked `#[cold]` because Starnix workloads switch unified aspaces frequently; keeping
+    /// it `#[inline(never)]` avoids spilling constituent deduplication sets in the non-unified
+    /// fast path.
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::context_switch`], with `hw_af == hw_af_enabled()`.
+    #[inline(never)]
+    unsafe fn context_switch_unified(
+        old_aspace: Option<&ArmArchVmAspace>,
+        aspace: Option<&ArmArchVmAspace>,
+        hw_af: bool,
+    ) {
+        let old_set = Self::active_constituents(old_aspace);
+        let new_set = Self::active_constituents(aspace);
+        for ptr in new_set.into_iter().flatten() {
+            if Some(ptr) != old_set[0] && Some(ptr) != old_set[1] {
+                // SAFETY: Per `active_constituents`'s safety-usable invariant and the caller's
+                // liveness precondition, `ptr` is non-null, aligned, initialized, live across the
+                // switch and while loaded on this CPU, and has no aliasing `&mut`.
+                let target = unsafe { ptr.as_ref() };
+                if hw_af {
+                    // `SeqCst` pairs with `accessed_since_last_check(true)` before exposing
+                    // `target`'s page tables to this CPU's hardware walker.
+                    let _prev = target.num_active_cpus.fetch_add(1, Ordering::SeqCst);
+                    debug_assert!(_prev < SMP_MAX_CPUS as u32);
+                    target.accessed_since_last_check.store(true, Ordering::SeqCst);
+                } else {
+                    // Relaxed: only observed by the adjacent debug assertion when HW AF is off.
+                    let _prev = target.num_active_cpus.fetch_add(1, Ordering::Relaxed);
+                    debug_assert!(_prev < SMP_MAX_CPUS as u32);
+                }
+            }
+        }
+
+        // SAFETY: Forwarded from caller; `hw_af` equals `hw_af_enabled()`.
+        unsafe { Self::switch_hw_context(old_aspace, aspace, hw_af) };
+
+        // Release under HW AF synchronizes with `accessed_since_last_check(true)`'s `SeqCst` load
+        // of `num_active_cpus` after `TTBR0_EL1`/`TCR_EL1` + `isb()` stops walks on `old_aspace`;
+        // Relaxed suffices when HW AF is off because `num_active_cpus` only feeds debug asserts.
+        let order = if hw_af { Ordering::Release } else { Ordering::Relaxed };
+        for ptr in old_set.into_iter().flatten() {
+            if Some(ptr) != new_set[0] && Some(ptr) != new_set[1] {
+                // SAFETY: Per `active_constituents`'s safety-usable invariant and the caller's
+                // liveness precondition, `ptr` is non-null, aligned, initialized, live across the
+                // switch, and has no aliasing `&mut`.
+                let target = unsafe { ptr.as_ref() };
+                let _prev = target.num_active_cpus.fetch_sub(1, order);
+                debug_assert!(_prev > 0);
+            }
+        }
+    }
+
+    /// Swaps the user MMU hardware context (`TTBR0_EL1` and `TCR_EL1`) during a thread context
+    /// switch. Assumes `old_aspace != aspace` and optimizes as such.
+    ///
+    /// Every user address space (including restricted and unified aspaces) runs with
+    /// `tcr_flags_user()`. When ASIDs are enabled, switching between two user address spaces
+    /// therefore only updates `TTBR0_EL1`, while switching to or from a kernel-only context updates
+    /// `TCR_EL1` to enable or disable user table walks (`EPD0`). When ASIDs are disabled, switching
+    /// to a user address space uses break-before-make ordering with `EPD0 = 1` around updating
+    /// `TTBR0_EL1` and flushing the shared ASID before enabling `tcr_flags_user()`.
+    ///
+    /// # Safety
+    /// `old_aspace` must match the user address space active on the current CPU (or `None` for
+    /// kernel-only), `aspace` must be an initialized user `ArmArchVmAspace` (or `None`), if either
+    /// is unified its constituent `shared` and `restricted` aspaces must remain live for the
+    /// duration of the call (and while loaded on the CPU), and local interrupts/scheduler state
+    /// must prevent migration across the switch.
+    pub unsafe fn context_switch(
+        old_aspace: Option<&ArmArchVmAspace>,
+        aspace: Option<&ArmArchVmAspace>,
+    ) {
+        let hw_af = hw_af_enabled();
+        let track_active = hw_af || cfg!(debug_assertions);
+        if track_active
+            && (old_aspace.is_some_and(Self::is_unified) || aspace.is_some_and(Self::is_unified))
+        {
+            // SAFETY: Forwarded from caller; `hw_af` equals `hw_af_enabled()`.
+            unsafe { Self::context_switch_unified(old_aspace, aspace, hw_af) };
+            return;
+        }
+
+        if track_active && let Some(target) = aspace {
+            if hw_af {
+                // `SeqCst` pairs with `accessed_since_last_check(true)` before exposing
+                // `target`'s page tables to this CPU's hardware walker.
+                let _prev = target.num_active_cpus.fetch_add(1, Ordering::SeqCst);
+                debug_assert!(_prev < SMP_MAX_CPUS as u32);
+                target.accessed_since_last_check.store(true, Ordering::SeqCst);
+            } else {
+                // Relaxed: only observed by the adjacent debug assertion when HW AF is off.
+                let _prev = target.num_active_cpus.fetch_add(1, Ordering::Relaxed);
+                debug_assert!(_prev < SMP_MAX_CPUS as u32);
+            }
+        }
+
+        // SAFETY: Forwarded from caller; `hw_af` equals `hw_af_enabled()`.
+        unsafe { Self::switch_hw_context(old_aspace, aspace, hw_af) };
+
+        if track_active && let Some(target) = old_aspace {
+            // Release under HW AF synchronizes with `accessed_since_last_check(true)`'s
+            // `SeqCst` load of `num_active_cpus` after `TTBR0_EL1`/`TCR_EL1` + `isb()` stops
+            // walks on `old_aspace`; Relaxed suffices when HW AF is off because
+            // `num_active_cpus` only feeds debug asserts.
+            let order = if hw_af { Ordering::Release } else { Ordering::Relaxed };
+            let _prev = target.num_active_cpus.fetch_sub(1, order);
+            debug_assert!(_prev > 0);
         }
     }
 
@@ -4652,14 +4988,22 @@ pub unsafe fn arm64_mmu_early_init() {
 
     // SAFETY: Only the boot CPU's `arm64_feature_init` writes `ARM64_MMU_FEATURES`, before any
     // other CPU starts and before `arm64_mmu_early_init` runs, so no write races with this read.
-    let asid_width = unsafe { super::feature::ARM64_MMU_FEATURES.asid_width };
-    debug_assert_ne!(asid_width, Arm64AsidWidth::Unknown);
+    let mmu_features = unsafe { super::feature::ARM64_MMU_FEATURES };
+    debug_assert_ne!(mmu_features.asid_width, Arm64AsidWidth::Unknown);
+
+    let hw_af = boot_options::BootOptions::get().arm64_enable_hw_af && mmu_features.accessed_bit;
+    FEAT_HW_AF_ENABLED.store(hw_af, Ordering::Relaxed);
+    if hw_af {
+        dprintf!(INFO, "mmu: hardware access flag enabled\n");
+    } else {
+        dprintf!(INFO, "mmu: hardware access flag disabled\n");
+    }
 
     // Our current ASID allocation scheme is very naive and allocates a unique ASID to every
     // address space, which means that there are often not enough ASIDs when the machine uses 8-bit
     // ASIDs. Therefore, if we detect that we are only given 8-bit ASIDs, disable their use.
-    let enabled =
-        boot_options::BootOptions::get().arm64_enable_asid && asid_width != Arm64AsidWidth::Asid8;
+    let enabled = boot_options::BootOptions::get().arm64_enable_asid
+        && mmu_features.asid_width != Arm64AsidWidth::Asid8;
     FEAT_ASID_ENABLED.store(enabled, Ordering::Relaxed);
 
     // After we've probed the feature set and parsed the boot options, initialize the asid
@@ -4689,10 +5033,12 @@ mod tests {
         USER_RESTRICTED_ASPACE_SIZE,
     };
     use crate::vm::physmap::physmap_size;
+    use crate::vm::vm_object::VmObjectInterface;
+    use crate::vm::vm_object_paged::VmObjectPaged;
     use regio::arm64::{SysReg, spec};
     use unittest::{
-        assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_ne, expect_ok,
-        expect_true, subtest, test_helper,
+        assert_eq, assert_false, assert_ne, assert_ok, assert_true, expect_eq, expect_false,
+        expect_ne, expect_ok, expect_true, subtest, test_helper, unwrap_ok,
     };
 
     const TEST_VIRTUAL_ADDRESS: usize = 1usize << 30; // arbitrary address
@@ -5278,14 +5624,15 @@ mod tests {
             #[test_helper]
             fn switch(from: Option<&ArmArchVmAspace>, to: Option<&ArmArchVmAspace>) -> bool {
                 // SAFETY: Interrupts are disabled, `from` is what the previous switch left
-                // active on this CPU (kernel-only at first), and nothing accesses user memory
-                // while one of the test aspaces is active.
+                // active on this CPU (kernel-only at first), all test aspaces (including
+                // `unified`'s constituents) stay live while loaded, and nothing accesses user
+                // memory.
                 unsafe { ArmArchVmAspace::context_switch(from, to) };
 
                 let (expected_ttbr, expected_tcr) = match to {
                     Some(aspace) => (
                         (u64::from(aspace.arch_asid()) << 48) | aspace.arch_table_phys(),
-                        MMU_TCR_FLAGS_USER,
+                        tcr_flags_user(),
                     ),
                     None => (0, MMU_TCR_FLAGS_KERNEL),
                 };
@@ -5328,6 +5675,257 @@ mod tests {
         // SAFETY: `restricted` is no longer active on any CPU, is empty, and `unified` is gone.
         expect_ok!(unsafe { restricted.destroy() });
         // SAFETY: `shared` is no longer active on any CPU, is empty, and `unified` is gone.
+        expect_ok!(unsafe { shared.destroy() });
+    }
+
+    #[doc = "hw-af-parity-and-tracking"]
+    #[test]
+    fn hw_af_parity_and_tracking() {
+        // Flipping `MMU_PTE_ATTR_AF` must preserve `compute_parity` and `MMU_PTE_RES_PARITY` across
+        // both initial parity states, and `clear_pte_af` / `swap_pte` must preserve parity.
+        for base in [
+            0u64,
+            MMU_PTE_L3_DESCRIPTOR_PAGE | MMU_PTE_ATTR_NORMAL_MEMORY,
+            MMU_PTE_L3_DESCRIPTOR_PAGE | MMU_PTE_ATTR_NORMAL_MEMORY | (page::SIZE as u64),
+        ] {
+            let without_af = add_parity(base & !MMU_PTE_ATTR_AF);
+            let with_af = without_af | MMU_PTE_ATTR_AF;
+            expect_true!(compute_parity(without_af));
+            expect_true!(compute_parity(with_af));
+            expect_eq!(without_af & MMU_PTE_RES_PARITY, with_af & MMU_PTE_RES_PARITY);
+
+            let slot = Pte::new(with_af);
+            clear_pte_af(&slot, Ordering::Relaxed);
+            expect_eq!(load_pte(&slot, Ordering::Relaxed), without_af);
+
+            let swapped = swap_pte(&slot, MMU_PTE_DESCRIPTOR_INVALID, Ordering::Relaxed);
+            expect_eq!(swapped, without_af);
+            expect_eq!(load_pte(&slot, Ordering::Relaxed), MMU_PTE_DESCRIPTOR_INVALID);
+        }
+
+        // Verify unified/constituent `num_active_cpus` and `accessed_since_last_check` tracking,
+        // plus TLBI elision and bottom-up software-AF retention when hardware AF is active.
+        init_unified_aspaces!(shared, restricted, unified);
+        let mut destroy_shared = zr::defer(|| {
+            // SAFETY: `shared` is local, inactive, empty, and `unified` is destroyed first (LIFO).
+            let _ = unsafe { shared.destroy() };
+        });
+        let mut destroy_restricted = zr::defer(|| {
+            // SAFETY: `restricted` is local, inactive, unmapped first (LIFO), and `unified` is
+            // destroyed first (LIFO).
+            let _ = unsafe { restricted.destroy() };
+        });
+        let mut destroy_unified = zr::defer(|| {
+            // SAFETY: `unified` is local and inactive, and its constituents remain live (destroyed
+            // later in LIFO order).
+            let _ = unsafe { unified.destroy() };
+        });
+        {
+            let _irqd = crate::arch_rs::InterruptDisableGuard::new();
+            let saved_ttbr = SysReg::<spec::TTBR0_EL1, u64>::new().read();
+            let saved_tcr = SysReg::<spec::TCR_EL1, u64>::new().read();
+            // SAFETY: Interrupts are disabled; temporarily disable `TTBR0_EL1` walks while testing.
+            unsafe { arm_wsr64!("tcr_el1", MMU_TCR_FLAGS_KERNEL) };
+            isb();
+            // SAFETY: `EPD0 = 1` is synchronized above.
+            unsafe { arm_wsr64!("ttbr0_el1", 0u64) };
+            isb();
+
+            // SAFETY: Interrupts are disabled and all three aspaces (including `unified`'s
+            // constituents) remain live across switches and while loaded on this CPU.
+            unsafe { ArmArchVmAspace::context_switch(None, Some(&unified)) };
+            if hw_af_enabled() {
+                expect_eq!(shared.num_active_cpus.load(Ordering::Relaxed), 1);
+                expect_eq!(restricted.num_active_cpus.load(Ordering::Relaxed), 1);
+                // Active constituents stay reported as accessed across repeated clearing checks.
+                expect_true!(shared.accessed_since_last_check(true));
+                expect_true!(shared.accessed_since_last_check(true));
+                expect_true!(restricted.accessed_since_last_check(true));
+                expect_true!(restricted.accessed_since_last_check(true));
+
+                // Switching `unified -> restricted` keeps `restricted` active and drops `shared`.
+                // SAFETY: Interrupts are disabled and constituents remain live while loaded.
+                unsafe { ArmArchVmAspace::context_switch(Some(&unified), Some(&restricted)) };
+                expect_eq!(shared.num_active_cpus.load(Ordering::Relaxed), 0);
+                expect_eq!(restricted.num_active_cpus.load(Ordering::Relaxed), 1);
+                expect_true!(shared.accessed_since_last_check(true));
+                expect_false!(shared.accessed_since_last_check(true));
+                expect_true!(restricted.accessed_since_last_check(true));
+                expect_true!(restricted.accessed_since_last_check(true));
+
+                // Switching `restricted -> None` drops `restricted`.
+                // SAFETY: Interrupts are disabled and `restricted` remains live across the switch.
+                unsafe { ArmArchVmAspace::context_switch(Some(&restricted), None) };
+                expect_eq!(restricted.num_active_cpus.load(Ordering::Relaxed), 0);
+                expect_true!(restricted.accessed_since_last_check(true));
+                expect_false!(restricted.accessed_since_last_check(true));
+            } else {
+                // SAFETY: Interrupts are disabled and constituents remain live across the switch.
+                unsafe { ArmArchVmAspace::context_switch(Some(&unified), None) };
+            }
+
+            // SAFETY: `EPD0 = 1` is synchronized above.
+            unsafe { arm_wsr64!("ttbr0_el1", saved_ttbr) };
+            isb();
+            if !FEAT_ASID_ENABLED.load(Ordering::Relaxed) {
+                arm64_tlbi_asid!(aside1, MMU_ARM64_FIRST_USER_ASID);
+                dsb_ish();
+                isb();
+            }
+            // SAFETY: Restores the caller's original `TCR_EL1`.
+            unsafe { arm_wsr64!("tcr_el1", saved_tcr) };
+            isb();
+        }
+
+        if hw_af_enabled() {
+            // Back the test mapping with a pinned VMO page (`VmPageState::OBJECT`) so harvesting
+            // satisfies `PageQueues::mark_accessed`'s `# Safety` contract.
+            let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, page::SIZE as u64));
+            assert_ok!(vmo.commit_range_pinned(0, page::SIZE as u64, false));
+            let _unpin_vmo = zr::defer(|| vmo.unpin(0, page::SIZE as u64));
+            let pa = unwrap_ok!(vmo.lookup_contiguous(0, page::SIZE as u64));
+
+            const USER_READ: ArchMmuFlags = ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ;
+            // SAFETY: `restricted` is local and inactive; `pa` is pinned in `vmo` until after
+            // unmap below.
+            assert_ok!(unsafe {
+                restricted.map(TEST_VIRTUAL_ADDRESS, &[pa], USER_READ, ExistingEntryAction::Error)
+            });
+            let _unmap_page = zr::defer(|| {
+                // SAFETY: `restricted` is local and inactive; unmap any residual mapping before
+                // `destroy_restricted` and `_unpin_vmo` run (LIFO).
+                let _ =
+                    unsafe { restricted.unmap(TEST_VIRTUAL_ADDRESS, 1, ARCH_UNMAP_OPTION_NONE) };
+            });
+
+            let slot_size = (1usize << MMU_USER_TOP_SHIFT) - RESTRICTED_ASPACE_BASE;
+            let slot_pages = slot_size / page::SIZE;
+
+            // Step 1: Clear initial `AF` and `MMU_PTE_ATTR_RES_SOFTWARE_AF` installed by `map()`
+            // while retaining the mapping.
+            // SAFETY: `restricted` is local, inactive, and non-unified; `pa` is a pinned VMO page.
+            assert_ok!(unsafe {
+                restricted.harvest_accessed(
+                    RESTRICTED_ASPACE_BASE,
+                    slot_pages,
+                    NonTerminalAction::FreeUnaccessed,
+                    TerminalAction::UpdateAgeAndHarvest,
+                )
+            });
+            assert_ok!(restricted.query(TEST_VIRTUAL_ADDRESS).map(|_| ()));
+
+            // Step 2: Simulate a hardware `FEAT_HAFDBS` `0 -> 1` update on ONLY the terminal PTE
+            // (leaving all parent descriptors with `MMU_PTE_ATTR_RES_SOFTWARE_AF == 0`), then run
+            // a `Retain` scan and verify TLBI elision + bottom-up `SW_AF` propagation.
+            {
+                lock!(let guard = restricted.lock_lock());
+                let locked = LockedAspace::new(&restricted, &guard);
+                let page_size_shift = restricted.page_size_shift.load(Ordering::Relaxed);
+                let top_index_shift = restricted.top_index_shift.load(Ordering::Relaxed);
+                let tt_virt = restricted.tt_virt.load(Ordering::Relaxed);
+
+                // Walk L0 -> L1 -> L2 -> L3 for `TEST_VIRTUAL_ADDRESS`, verifying parent `SW_AF`
+                // was cleared in Step 1, and set only terminal `AF`.
+                let mut cur_table = tt_virt;
+                let mut shift = top_index_shift;
+                let index_mask = (1usize << (page_size_shift - 3)) - 1;
+                while shift > page_size_shift {
+                    // SAFETY: `restricted` is initialized and `cur_table` is protected by `guard`.
+                    let table = unsafe { locked.page_table_slice(cur_table, page_size_shift) };
+                    let idx = (TEST_VIRTUAL_ADDRESS >> shift) & index_mask;
+                    let entry = load_pte(&table[idx], Ordering::Relaxed);
+                    assert_eq!(entry & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
+                    expect_eq!(entry & MMU_PTE_ATTR_RES_SOFTWARE_AF, 0);
+                    cur_table = paddr_to_pte_ptr(entry & MMU_PTE_OUTPUT_ADDR_MASK);
+                    shift -= page_size_shift - 3;
+                }
+                // SAFETY: `restricted` is initialized; `cur_table` is the L3 table under `guard`.
+                let l3 = unsafe { locked.page_table_slice(cur_table, page_size_shift) };
+                let l3_idx = (TEST_VIRTUAL_ADDRESS >> page_size_shift) & index_mask;
+                let leaf = load_pte(&l3[l3_idx], Ordering::Relaxed);
+                assert_true!(is_pte_valid(leaf));
+                expect_eq!(leaf & MMU_PTE_ATTR_AF, 0);
+                // Atomically set only `AF` (modeling `FEAT_HAFDBS` hardware update).
+                l3[l3_idx].fetch_or(MMU_PTE_ATTR_AF, Ordering::Relaxed);
+
+                stack_pin_init!(let cm = ConsistencyManager::new(&locked));
+                let aspace_base_rel = restricted.base;
+                let aspace_end_rel = aspace_base_rel + restricted.size;
+                let mut ctx = HarvestContext {
+                    entry_limit: HARVEST_ENTRIES_BETWEEN_UNLOCKS,
+                    orig_start_rel: RESTRICTED_ASPACE_BASE,
+                    orig_end_rel: RESTRICTED_ASPACE_BASE + slot_size,
+                    aspace_base_rel,
+                    aspace_end_rel,
+                    non_terminal_action: NonTerminalAction::Retain,
+                    terminal_action: TerminalAction::UpdateAgeAndHarvest,
+                    use_hw_af: true,
+                    cm,
+                };
+                // SAFETY: `restricted` is initialized and non-unified, mapped page is pinned in
+                // `vmo` (`VmPageState::OBJECT`), and `tt_virt` is protected by `guard`.
+                let (_, any_accessed) = unsafe {
+                    locked.harvest_accessed_page_table(
+                        &mut ctx,
+                        RESTRICTED_ASPACE_BASE,
+                        RESTRICTED_ASPACE_BASE,
+                        slot_size,
+                        top_index_shift,
+                        tt_virt,
+                    )
+                };
+                expect_true!(any_accessed);
+                expect_eq!(ctx.cm.num_pending_tlbs, 0);
+
+                // Verify bottom-up `SW_AF` propagation restored parent `SW_AF` and cleared L3 `AF`.
+                let mut check_table = tt_virt;
+                let mut check_shift = top_index_shift;
+                while check_shift > page_size_shift {
+                    // SAFETY: `restricted` is initialized; `check_table` is protected by `guard`.
+                    let table = unsafe { locked.page_table_slice(check_table, page_size_shift) };
+                    let idx = (TEST_VIRTUAL_ADDRESS >> check_shift) & index_mask;
+                    let entry = load_pte(&table[idx], Ordering::Relaxed);
+                    assert_eq!(entry & MMU_PTE_DESCRIPTOR_MASK, MMU_PTE_L012_DESCRIPTOR_TABLE);
+                    expect_ne!(entry & MMU_PTE_ATTR_RES_SOFTWARE_AF, 0);
+                    check_table = paddr_to_pte_ptr(entry & MMU_PTE_OUTPUT_ADDR_MASK);
+                    check_shift -= page_size_shift - 3;
+                }
+                expect_eq!(load_pte(&l3[l3_idx], Ordering::Relaxed) & MMU_PTE_ATTR_AF, 0);
+            }
+
+            // Step 3: First `FreeUnaccessed` retains via bottom-up `SW_AF` set in Step 2.
+            // SAFETY: `restricted` is local, inactive, and non-unified; `pa` is a pinned VMO page.
+            assert_ok!(unsafe {
+                restricted.harvest_accessed(
+                    RESTRICTED_ASPACE_BASE,
+                    slot_pages,
+                    NonTerminalAction::FreeUnaccessed,
+                    TerminalAction::UpdateAgeAndHarvest,
+                )
+            });
+            assert_ok!(restricted.query(TEST_VIRTUAL_ADDRESS).map(|_| ()));
+
+            // Step 4: Second `FreeUnaccessed` reclaims the unaccessed table hierarchy.
+            // SAFETY: `restricted` is local, inactive, and non-unified; `pa` is a pinned VMO page.
+            assert_ok!(unsafe {
+                restricted.harvest_accessed(
+                    RESTRICTED_ASPACE_BASE,
+                    slot_pages,
+                    NonTerminalAction::FreeUnaccessed,
+                    TerminalAction::UpdateAgeAndHarvest,
+                )
+            });
+            assert_true!(restricted.query(TEST_VIRTUAL_ADDRESS).is_err());
+        }
+
+        destroy_unified.cancel();
+        // SAFETY: `unified` is inactive and its constituents are live.
+        expect_ok!(unsafe { unified.destroy() });
+        destroy_restricted.cancel();
+        // SAFETY: `restricted` is inactive, empty, and `unified` is gone.
+        expect_ok!(unsafe { restricted.destroy() });
+        destroy_shared.cancel();
+        // SAFETY: `shared` is inactive, empty, and `unified` is gone.
         expect_ok!(unsafe { shared.destroy() });
     }
 }

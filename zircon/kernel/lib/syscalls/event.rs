@@ -13,10 +13,10 @@ use zx_types::{ZX_POL_NEW_EVENT, ZX_POL_NEW_EVENTPAIR};
 const LOCAL_TRACE: u32 = 0;
 
 // `test.rs` also calls `sys_event_create`, so mark it `#[inline]` to keep it inlined into
-// `entry_event_create` like single-caller syscalls (avoiding an extra call and handle spill).
+// `entry_event_create` like single-caller syscalls (avoiding an extra call).
 #[syscall]
 #[inline]
-pub fn sys_event_create(options: u32, out: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_event_create(options: u32) -> Result<HandleValue, Status> {
     ltracef!("options {:#x}\n", options);
 
     if options != 0 {
@@ -27,16 +27,11 @@ pub fn sys_event_create(options: u32, out: &mut HandleValue) -> Result<(), Statu
 
     let (kernel_handle, rights) = EventDispatcher::create()?;
     let user_handle = kernel_handle.make_and_add_handle(rights)?;
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]
-pub fn sys_eventpair_create(
-    options: u32,
-    out0: &mut HandleValue,
-    out1: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_eventpair_create(options: u32) -> Result<(HandleValue, HandleValue), Status> {
     ltracef!("options {:#x}\n", options);
 
     if options != 0 {
@@ -48,7 +43,5 @@ pub fn sys_eventpair_create(
     let (handle0, handle1, rights) = EventPairDispatcher::create()?;
     let user_handle0 = handle0.make_and_add_handle(rights)?;
     let user_handle1 = handle1.make_and_add_handle(rights)?;
-    *out0 = user_handle0;
-    *out1 = user_handle1;
-    Ok(())
+    Ok((user_handle0, user_handle1))
 }

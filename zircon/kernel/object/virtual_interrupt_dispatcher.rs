@@ -11,7 +11,6 @@ use zx_types::{
     ZX_VIRTUAL_INTERRUPT_UNTRIGGERED, zx_koid_t, zx_rights_t, zx_time_t,
 };
 
-use super::DispatcherOps;
 use super::handle::KernelHandle;
 use super::interrupt_dispatcher::{
     INTERRUPT_TIMESTAMP_MONO, INTERRUPT_VIRTUAL, INTERRUPT_WAKE_VECTOR, InterruptDispatcher,

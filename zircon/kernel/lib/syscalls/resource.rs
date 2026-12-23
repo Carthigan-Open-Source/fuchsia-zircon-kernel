@@ -29,7 +29,7 @@ const fn zx_rsrc_extract_flags(options: u32) -> u32 {
 }
 
 /// Creates a new resource, child of the provided resource. On success, a new resource is created
-/// and a handle is returned in `resource_out`.
+/// and a handle to it is returned.
 ///
 /// For more information on resources, see `//docs/reference/kernel_objects/resource.md`.
 ///
@@ -45,8 +45,7 @@ pub fn sys_resource_create(
     size: usize,
     user_name: UserInPtr<u8>,
     name_size: usize,
-    resource_out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     // Verify that the given base and size don't lead to an integer overflow.
     if base.checked_add(size as u64).is_none() {
         return Err(Status::INVALID_ARGS);
@@ -95,6 +94,5 @@ pub fn sys_resource_create(
     let (kernel_handle, rights) = ResourceDispatcher::create(kind, base, size, flags, name)?;
 
     // Create a handle for the child
-    *resource_out = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }

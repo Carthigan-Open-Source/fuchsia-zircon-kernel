@@ -124,7 +124,7 @@
 //! Freeing an ephemeral packet while holding the port lock could result in an ABBA
 //! deadlock.
 
-use super::dispatcher::{Dispatcher, define_dispatcher};
+use super::dispatcher::{Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher};
 use super::handle::{HandleRef, KernelHandle};
 use super::process_dispatcher::ProcessDispatcher;
 use super::signal_observer::{SignalObserver, SignalObserverType};
@@ -1001,25 +1001,25 @@ impl PinnedDrop for PortDispatcherState {
 // When a packet from any of the sources arrives to the port, one waiting
 // thread unblocks and gets the packet. In all cases `sema` is used to signal
 // and manage the waiting threads.
-define_dispatcher!(
-    pub struct PortDispatcher,
-    PortDispatcherState,
-    zx_types::ZX_OBJ_TYPE_PORT
-);
+pub type PortDispatcher = TypedDispatcher<PortDispatcherState>;
 
-impl PortDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_PORT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `PortDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PORT` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for PortDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Port;
+    const IS_WAITABLE: bool = (zx_types::ZX_DEFAULT_PORT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = PortDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for PortDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &PortDispatcher) {
+        PortDispatcher::on_zero_handles(disp);
     }
 }
 

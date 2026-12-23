@@ -232,7 +232,6 @@ zr::static_assert!(X86_CR0_CD == x86_asm_bindings::X86_CR0_CD as u64);
 zr::static_assert!(X86_CR0_PG == x86_asm_bindings::X86_CR0_PG as u64);
 zr::static_assert!(X86_CR4_PAE == x86_asm_bindings::X86_CR4_PAE as u64);
 zr::static_assert!(X86_CR4_PGE == x86_asm_bindings::X86_CR4_PGE as u64);
-zr::static_assert!(X86_CR3_BASE_MASK == x86_asm_bindings::X86_CR3_BASE_MASK);
 zr::static_assert!(X86_EFER_LME == x86_asm_bindings::X86_EFER_LME as u64);
 zr::static_assert!(X86_EFER_NXE == x86_asm_bindings::X86_EFER_NXE as u64);
 zr::static_assert!(X86_MSR_IA32_EFER == x86_asm_bindings::X86_MSR_IA32_EFER);

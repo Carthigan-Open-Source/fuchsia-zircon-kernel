@@ -79,56 +79,50 @@ TEST(Arm64System, MairAttributeTranslation) {
       },
       {
           .name = "inner/outer kNonCacheable",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kNonCacheable,
-                  .outer = arch::ArmCacheabilityAttribute::kNonCacheable,
-              },
+          .attr = arch::ArmMairNormalAttribute{
+              .inner = arch::ArmCacheabilityAttribute::kNonCacheable,
+              .outer = arch::ArmCacheabilityAttribute::kNonCacheable,
+          },
           .value = 0b0100'0100,
       },
       {
           .name = "inner/outer kWriteBackReadWriteAllocate",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
-                  .outer = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
-              },
+          .attr = arch::ArmMairNormalAttribute{
+              .inner = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
+              .outer = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
+          },
           .value = 0b1111'1111,
       },
       {
           .name = "inner/outer kWriteThroughReadAllocate",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
-                  .outer = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
-              },
+          .attr = arch::ArmMairNormalAttribute{
+              .inner = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
+              .outer = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
+          },
           .value = 0b1010'1010,
       },
       {
           .name = "inner/outer kWriteBackReadAllocate",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kWriteBackReadAllocate,
-                  .outer = arch::ArmCacheabilityAttribute::kWriteBackReadAllocate,
-              },
+          .attr = arch::ArmMairNormalAttribute{
+              .inner = arch::ArmCacheabilityAttribute::kWriteBackReadAllocate,
+              .outer = arch::ArmCacheabilityAttribute::kWriteBackReadAllocate,
+          },
           .value = 0b1110'1110,
       },
       {
           .name = "inner kNonCacheable; outer kWriteBackReadAllocate",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kNonCacheable,
-                  .outer = arch::ArmCacheabilityAttribute::kWriteBackReadAllocate,
-              },
+          .attr = arch::ArmMairNormalAttribute{
+              .inner = arch::ArmCacheabilityAttribute::kNonCacheable,
+              .outer = arch::ArmCacheabilityAttribute::kWriteBackReadAllocate,
+          },
           .value = 0b1110'0100,
       },
       {
           .name = "inner kWriteThroughReadAllocate; outer kWriteBackReadWriteAllocate",
-          .attr =
-              arch::ArmMairNormalAttribute{
-                  .inner = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
-                  .outer = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
-              },
+          .attr = arch::ArmMairNormalAttribute{
+              .inner = arch::ArmCacheabilityAttribute::kWriteThroughReadAllocate,
+              .outer = arch::ArmCacheabilityAttribute::kWriteBackReadWriteAllocate,
+          },
           .value = 0b1111'1010,
       },
       {
@@ -400,6 +394,38 @@ TEST(Arm64System, IdAa64Zfr0El1Enumerators) {
   EXPECT_EQ(decoded.f16mm(), Zfr0::F16mm::kNone);
   EXPECT_EQ(decoded.i8mm(), Zfr0::I8mm::kI8mm);
   EXPECT_EQ(decoded.f32mm(), Zfr0::F32mm::kF32mm);
+}
+
+TEST(Arm64System, MidrEl1ArmPartNums) {
+  constexpr std::pair<uint16_t, arch::ArmMidrEl1::ArmPartNum> kCases[] = {
+      {0xd02, arch::ArmMidrEl1::ArmPartNum::kCortexA34},
+      {0xd4f, arch::ArmMidrEl1::ArmPartNum::kNeoverseV2},
+      {0xd83, arch::ArmMidrEl1::ArmPartNum::kNeoverseV3Ae},
+      {0xd84, arch::ArmMidrEl1::ArmPartNum::kNeoverseV3},
+      {0xd88, arch::ArmMidrEl1::ArmPartNum::kCortexA520Ae},
+      {0xd89, arch::ArmMidrEl1::ArmPartNum::kCortexA720Ae},
+      {0xd8a, arch::ArmMidrEl1::ArmPartNum::kC1Nano},
+      {0xd8b, arch::ArmMidrEl1::ArmPartNum::kC1Pro},
+      {0xd8c, arch::ArmMidrEl1::ArmPartNum::kC1Ultra},
+      {0xd8e, arch::ArmMidrEl1::ArmPartNum::kNeoverseN3},
+      {0xd8f, arch::ArmMidrEl1::ArmPartNum::kCortexA320},
+      {0xd90, arch::ArmMidrEl1::ArmPartNum::kC1Premium},
+      {0xd96, arch::ArmMidrEl1::ArmPartNum::kC2Ultra},
+  };
+
+  for (const auto& [raw_part, part] : kCases) {
+    arch::ArmMidrEl1 midr{};
+    midr.set_implementer(arch::ArmMidrEl1::Implementer::kArm)
+        .set_variant(1)
+        .set_architecture(0xf)
+        .set_part_num(raw_part)
+        .set_revision(2);
+    EXPECT_TRUE(midr.IsArmCore(part)) << raw_part;
+    EXPECT_FALSE(midr.IsCortexA55()) << raw_part;
+
+    midr.set_implementer(arch::ArmMidrEl1::Implementer::kAmpere);
+    EXPECT_FALSE(midr.IsArmCore(part)) << raw_part;
+  }
 }
 
 }  // namespace

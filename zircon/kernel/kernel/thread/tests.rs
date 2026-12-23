@@ -16,7 +16,7 @@ mod tests {
     use super::super::dump::{
         current_get_backtrace, current_get_backtrace_with_fp, thread_state_to_str,
     };
-    use super::super::handle::{NewThreadHandle, ThreadBuilder, TimedOut};
+    use super::super::handle::{NewThreadHandle, ThreadBuilder, ThreadHandle, TimedOut};
     use super::super::init::format_cpu_name;
     use super::super::lifecycle::{
         DEFAULT_PRIORITY, HIGH_PRIORITY, LOW_PRIORITY, create_etc, create_with_priority,
@@ -26,7 +26,8 @@ mod tests {
     use super::super::preempt::eager_resched_disable_count;
     use super::super::{
         ContextSwitchFn, MigrateFn, MigrateStage, THREAD_DETACHED_EXIT_COUNT, Thread, ThreadPtr,
-        ThreadStallState, thread_id_to_thread_slow,
+        ThreadStallState, ZX_ERR_INTERNAL_INTR_KILLED, ZX_ERR_INTERNAL_INTR_RETRY,
+        thread_id_to_thread_slow,
     };
     use crate::arch_rs::{curr_cpu_num, enable_ints};
     use crate::backtrace::Backtrace;
@@ -3467,5 +3468,322 @@ mod tests {
         // SAFETY: `priority_last` is live and owns the `Thread`.
         let base_profile = unsafe { priority_last.as_raw().as_ref() }.snapshot_base_profile();
         expect_eq!(base_profile.fair_weight().raw_value(), high_weight);
+    }
+
+    /// Verifies inspection and diagnostic accessors on `NewThreadHandle` and `ThreadHandle`.
+    #[test]
+    fn test_handle_inspection_and_diagnostics() {
+        /// # Safety
+        ///
+        /// `arg` must point to a live `Event` that outlives this thread.
+        unsafe extern "C" fn wait_on_gate(arg: *mut c_void) -> i32 {
+            // SAFETY: Caller guarantees `arg` points to a live `Event`.
+            let gate = unsafe { &*arg.cast::<Event>() };
+            if gate.wait_deadline(handle_test_deadline(), Interruptible::No).is_ok() {
+                0
+            } else {
+                -1
+            }
+        }
+
+        pin_init::stack_pin_init!(let gate = Event::init_unsignaled());
+        let gate_ptr = core::ptr::from_ref(&*gate).cast_mut().cast::<c_void>();
+
+        // SAFETY: `gate` outlives the joined thread below.
+        let unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("inspect_init")
+                .priority(LOW_PRIORITY)
+                .create_raw(wait_on_gate, gate_ptr)
+        });
+        let tid = unstarted.tid();
+        expect_true!(on_thread_list(tid));
+        expect_eq!(unstarted.pid(), ZX_KOID_INVALID);
+        expect_true!(unstarted.name().as_bytes() == b"inspect_init");
+        unstarted.set_name(b"inspect_unstarted");
+        expect_true!(unstarted.name().as_bytes() == b"inspect_unstarted");
+        expect_eq!(unstarted.last_cpu(), INVALID_CPU);
+        expect_eq!(unstarted.cpu_affinity(), CPU_MASK_ALL);
+        expect_eq!(unstarted.soft_cpu_affinity(), CPU_MASK_ALL);
+        let expected_weight =
+            SchedulerStateBaseProfile::fair(LOW_PRIORITY, true).fair_weight().raw_value();
+        expect_eq!(unstarted.snapshot_base_profile().fair_weight().raw_value(), expected_weight);
+        expect_true!(unstarted.snapshot_effective_profile().is_fair());
+        unstarted.dump(false);
+
+        let guard = DropGuard::new(unstarted.resume(), |h: ThreadHandle| {
+            gate.signal();
+            let _ = h.join();
+        });
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "inspect worker did not block on gate"
+        );
+
+        expect_eq!(guard.tid(), tid);
+        expect_eq!(guard.pid(), ZX_KOID_INVALID);
+        expect_true!(guard.name().as_bytes() == b"inspect_unstarted");
+        guard.set_name(b"inspect_running");
+        expect_true!(guard.name().as_bytes() == b"inspect_running");
+        let (rt, last_cpu) = guard.runtime_and_last_cpu();
+        expect_ge!(rt.0, 0);
+        expect_ge!(guard.runtime().0, rt.0);
+        expect_ne!(last_cpu, INVALID_CPU);
+        expect_eq!(guard.last_cpu(), last_cpu);
+        expect_eq!(guard.cpu_affinity(), CPU_MASK_ALL);
+        expect_eq!(guard.soft_cpu_affinity(), CPU_MASK_ALL);
+        let base_profile = guard.snapshot_base_profile();
+        expect_true!(base_profile.is_fair());
+        expect_eq!(base_profile.fair_weight().raw_value(), expected_weight);
+        expect_true!(guard.snapshot_effective_profile().is_fair());
+        guard.dump(false);
+        let mut bt = Backtrace::new();
+        guard.get_backtrace(&mut bt);
+        expect_true!(bt.size() > 0usize);
+
+        gate.signal();
+        expect_eq!(DropGuard::dismiss(guard).join(), 0);
+        expect_false!(on_thread_list(tid));
+    }
+
+    /// Verifies mutators and `attach_aspace` on `NewThreadHandle` and `ThreadHandle`.
+    #[test]
+    fn test_handle_mutators_and_attach_aspace() {
+        static INITIAL_MIGRATE_DROPPED: AtomicBool = AtomicBool::new(false);
+        static MIGRATE_EXIT_SEEN: AtomicBool = AtomicBool::new(false);
+        static CTX_SWITCH_COUNT: AtomicI32 = AtomicI32::new(0);
+        static REPLACED_CTX_SWITCH_COUNT: AtomicI32 = AtomicI32::new(0);
+
+        struct InitialMigrateDropGuard;
+        impl Drop for InitialMigrateDropGuard {
+            fn drop(&mut self) {
+                INITIAL_MIGRATE_DROPPED.store(true, Ordering::Release);
+            }
+        }
+
+        let has_migrate_fn = |thread: &Thread| {
+            single_chain_lock_guard_owned!(
+                lock_guard,
+                thread,
+                IRQ_SAVE_OPTION,
+                clt_tag!("test_handle_mutators has_migrate_fn")
+            );
+            lock_guard.proof().has_migrate_fn()
+        };
+
+        /// # Safety
+        ///
+        /// `arg` must point to a live `Event` that outlives this thread.
+        unsafe extern "C" fn wait_and_return_seven(arg: *mut c_void) -> i32 {
+            // SAFETY: Caller guarantees `arg` points to a live `Event`.
+            let gate = unsafe { &*arg.cast::<Event>() };
+            if gate.wait_deadline(handle_test_deadline(), Interruptible::No).is_ok() {
+                7
+            } else {
+                -1
+            }
+        }
+
+        INITIAL_MIGRATE_DROPPED.store(false, Ordering::SeqCst);
+        MIGRATE_EXIT_SEEN.store(false, Ordering::SeqCst);
+        CTX_SWITCH_COUNT.store(0, Ordering::SeqCst);
+        REPLACED_CTX_SWITCH_COUNT.store(0, Ordering::SeqCst);
+
+        let online = get_online_mask();
+        let one_cpu = cpu_num_to_mask(lowest_cpu_set(online));
+        let custom_profile = SchedulerStateBaseProfile::fair(LOW_PRIORITY, true);
+        let default_profile = SchedulerStateBaseProfile::fair(DEFAULT_PRIORITY, true);
+        let user_aspace = unwrap_some!(crate::vm::vm_aspace::VmAspace::create(
+            crate::vm::vm_aspace::Type::User,
+            &const { fbl::NameArray::from_bytes(b"thread_ut") },
+        ));
+        let user_aspace = DropGuard::new(user_aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let user_aspace_nn = crate::vm::vm_aspace::VmAspace::as_non_null(&user_aspace);
+
+        pin_init::stack_pin_init!(let gate = Event::init_unsignaled());
+        let gate_ptr = core::ptr::from_ref(&*gate).cast_mut().cast::<c_void>();
+
+        // SAFETY: `gate` outlives the joined thread below.
+        let mut unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("handle_mut")
+                .profile(&custom_profile)
+                .cpu_affinity(one_cpu)
+                .soft_cpu_affinity(online)
+                .create_raw(wait_and_return_seven, gate_ptr)
+        });
+        expect_eq!(unstarted.set_cpu_affinity(online), one_cpu);
+        expect_eq!(unstarted.set_soft_cpu_affinity(one_cpu), online);
+        unstarted.set_base_profile(&default_profile);
+        expect_eq!(
+            unstarted.snapshot_base_profile().fair_weight().raw_value(),
+            default_profile.fair_weight().raw_value()
+        );
+        let drop_guard = InitialMigrateDropGuard;
+        unstarted.set_migrate_fn(Some(MigrateFn::new(move |_t: &Thread, _stage: MigrateStage| {
+            let _ = &drop_guard;
+        })));
+        expect_false!(INITIAL_MIGRATE_DROPPED.load(Ordering::Acquire));
+        // SAFETY: `unstarted` owns a live `Thread` that remains alive for this call.
+        expect_true!(has_migrate_fn(unsafe { unstarted.as_raw().as_ref() }));
+        unstarted.set_context_switch_fn(Some(ContextSwitchFn::new(|| {
+            CTX_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        })));
+        // SAFETY: `user_aspace` is kept alive by its `DropGuard` until after join below.
+        unsafe { unstarted.attach_aspace(user_aspace_nn) };
+        // SAFETY: `unstarted` owns a live `Thread`.
+        let attached = unsafe { unstarted.as_raw().as_ref() }.get_aspace_ref();
+        expect_true!(attached.is_some());
+        if let Some(aspace_ref) = attached {
+            expect_eq!(fbl::RefPtr::as_ptr(&aspace_ref), fbl::RefPtr::as_ptr(&user_aspace));
+        }
+
+        let mut guard = DropGuard::new(unstarted.resume(), |h: ThreadHandle| {
+            gate.signal();
+            let _ = h.join();
+        });
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "handle_mut worker did not block on gate"
+        );
+
+        expect_eq!(guard.set_cpu_affinity(one_cpu), online);
+        expect_eq!(guard.cpu_affinity(), one_cpu);
+        expect_eq!(guard.set_soft_cpu_affinity(online), one_cpu);
+        expect_eq!(guard.soft_cpu_affinity(), online);
+        guard.set_context_switch_fn(Some(ContextSwitchFn::new(|| {
+            REPLACED_CTX_SWITCH_COUNT.fetch_add(1, Ordering::Relaxed);
+        })));
+        expect_false!(INITIAL_MIGRATE_DROPPED.load(Ordering::Acquire));
+        guard.set_migrate_fn(None);
+        expect_true!(INITIAL_MIGRATE_DROPPED.load(Ordering::Acquire));
+        // SAFETY: `guard` owns a live, non-detached `Thread` that remains alive for this call.
+        expect_false!(has_migrate_fn(unsafe { guard.as_raw().as_ref() }));
+        guard.set_migrate_fn(Some(MigrateFn::new(|_t: &Thread, stage: MigrateStage| {
+            if stage == MigrateStage::Exiting {
+                MIGRATE_EXIT_SEEN.store(true, Ordering::Release);
+            }
+        })));
+        let saved_profile = guard.snapshot_base_profile();
+        guard.set_base_profile(&custom_profile);
+        expect_eq!(
+            guard.snapshot_base_profile().fair_weight().raw_value(),
+            custom_profile.fair_weight().raw_value()
+        );
+        guard.set_base_profile(&saved_profile);
+        expect_eq!(
+            guard.snapshot_base_profile().fair_weight().raw_value(),
+            saved_profile.fair_weight().raw_value()
+        );
+
+        gate.signal();
+        expect_eq!(DropGuard::dismiss(guard).join(), 7);
+        expect_true!(MIGRATE_EXIT_SEEN.load(Ordering::Acquire));
+        expect_ge!(CTX_SWITCH_COUNT.load(Ordering::Relaxed), 2);
+        expect_ge!(REPLACED_CTX_SWITCH_COUNT.load(Ordering::Relaxed), 2);
+        expect_ok!(DropGuard::dismiss(user_aspace).destroy());
+    }
+
+    /// Verifies `ThreadHandle::suspend`, `ThreadHandle::resume`, and `ThreadHandle::kill`.
+    #[test]
+    fn test_thread_handle_suspend_resume_and_kill() {
+        #[pin_data]
+        struct SignalTestState {
+            #[pin]
+            gate1: Event,
+            #[pin]
+            resume_gate: Event,
+            #[pin]
+            gate2: Event,
+            got_suspend: AtomicBool,
+            got_kill: AtomicBool,
+        }
+
+        /// # Safety
+        ///
+        /// `arg` must point to a live `SignalTestState` that outlives this thread.
+        unsafe extern "C" fn signal_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: Caller guarantees `arg` points to a live `SignalTestState`.
+            let state = unsafe { &*arg.cast::<SignalTestState>() };
+            if state.gate1.wait_deadline(handle_test_deadline(), Interruptible::Yes)
+                != Err(ZX_ERR_INTERNAL_INTR_RETRY)
+            {
+                return -1;
+            }
+            state.got_suspend.store(true, Ordering::Release);
+            if state.resume_gate.wait_deadline(handle_test_deadline(), Interruptible::No).is_err() {
+                return -2;
+            }
+            if state.gate2.wait_deadline(handle_test_deadline(), Interruptible::Yes)
+                != Err(ZX_ERR_INTERNAL_INTR_KILLED)
+            {
+                return -3;
+            }
+            state.got_kill.store(true, Ordering::Release);
+            0
+        }
+
+        pin_init::stack_pin_init!(let state = pin_init::pin_init!(SignalTestState {
+            gate1 <- Event::init_unsignaled(),
+            resume_gate <- Event::init_unsignaled(),
+            gate2 <- Event::init_unsignaled(),
+            got_suspend: AtomicBool::new(false),
+            got_kill: AtomicBool::new(false),
+        }));
+        let state_ptr = core::ptr::from_ref(&*state).cast_mut().cast::<c_void>();
+
+        // SAFETY: `state` outlives the joined thread below.
+        let unstarted = unwrap_ok!(unsafe {
+            ThreadBuilder::new("handle_signals").create_raw(signal_worker, state_ptr)
+        });
+        let tid = unstarted.tid();
+        let guard = DropGuard::new(unstarted.resume(), |h| {
+            h.kill();
+            state.resume_gate.signal();
+            state.gate1.signal();
+            state.gate2.signal();
+            let _ = h.join();
+        });
+
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "signal_worker did not block in gate1"
+        );
+        expect_ok!(guard.suspend());
+        assert_true!(
+            wait_for_cond_bounded(
+                || state.got_suspend.load(Ordering::Acquire),
+                HANDLE_TEST_TIMEOUT,
+            ),
+            "signal_worker did not observe suspend signal"
+        );
+
+        // `resume()` must clear `THREAD_SIGNAL_SUSPEND` so `gate2` blocks cleanly.
+        guard.resume();
+        state.resume_gate.signal();
+        assert_true!(
+            wait_for_cond_bounded(|| guard.is_blocked(), HANDLE_TEST_TIMEOUT),
+            "signal_worker did not block in gate2 after resume"
+        );
+        guard.kill();
+        assert_true!(
+            wait_for_cond_bounded(|| state.got_kill.load(Ordering::Acquire), HANDLE_TEST_TIMEOUT),
+            "signal_worker did not observe kill signal"
+        );
+        assert_true!(
+            wait_for_cond_bounded(
+                || {
+                    // SAFETY: `guard` uniquely owns the non-detached `ThreadHandle`.
+                    unsafe { is_thread_dead(guard.as_raw()) }
+                },
+                HANDLE_TEST_TIMEOUT,
+            ),
+            "signal_worker did not reach Death"
+        );
+        expect_err!(guard.suspend(), Status::BAD_STATE);
+
+        let retcode = DropGuard::dismiss(guard).join();
+        expect_eq!(retcode, 0);
+        expect_false!(on_thread_list(tid));
     }
 }

@@ -34,8 +34,7 @@ pub fn sys_thread_create(
     name_ptr: UserInPtr<u8>,
     name_len: usize,
     options: u32,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("process handle {:#x}, options {:#x}\n", process_handle.raw_value(), options);
 
     // currently, the only valid option value is 0
@@ -63,8 +62,7 @@ pub fn sys_thread_create(
     // CPU.
     unsafe { handle.dispatcher().initialize() }?;
 
-    *out = ProcessDispatcher::with_current(|up| up.make_and_add_handle(handle, rights))?;
-    Ok(())
+    ProcessDispatcher::with_current(|up| up.make_and_add_handle(handle, rights))
 }
 
 #[syscall]

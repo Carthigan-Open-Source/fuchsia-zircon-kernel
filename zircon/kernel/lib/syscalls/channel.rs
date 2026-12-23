@@ -130,11 +130,7 @@ static_assert_size_and_align!(
 );
 
 #[syscall]
-pub fn sys_channel_create(
-    options: u32,
-    out0: &mut HandleValue,
-    out1: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_channel_create(options: u32) -> Result<(HandleValue, HandleValue), Status> {
     if options != 0 {
         return Err(Status::INVALID_ARGS);
     }
@@ -147,9 +143,7 @@ pub fn sys_channel_create(
     let user_handle0 = proc.make_and_add_handle(handle0, rights)?;
     let user_handle1 = proc.make_and_add_handle(handle1, rights)?;
 
-    *out0 = user_handle0;
-    *out1 = user_handle1;
-    Ok(())
+    Ok((user_handle0, user_handle1))
 }
 
 #[inline]

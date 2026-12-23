@@ -12,13 +12,16 @@
 //! `#[syscall]` alongside its `sys_<syscall>` implementation: it validates the user PC, reads and
 //! sanitizes the arguments from the frame and calls `sys_<syscall>`.
 
+use super::safe_syscall_argument::SafeSyscallArgument;
 use super::syscall_numbers::SYSCALL_NAME_REFS;
 use crate::kernel::{deferred_deleter, stats, thread};
 use crate::ktrace::{InternedString, declare_interned_string};
+use crate::object::HandleValue;
+use crate::user_copy::UserOutPtr;
 use crate::userabi::valid_syscall_pc as ValidSyscallPC;
 use ::debug::{ltracef, ltracef_level};
 use zx_status::Status;
-use zx_types::ZX_EXCP_POLICY_CODE_BAD_SYSCALL;
+use zx_types::{ZX_EXCP_POLICY_CODE_BAD_SYSCALL, ZX_EXCP_POLICY_CODE_HANDLE_LEAK, zx_handle_t};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -303,6 +306,117 @@ struct SyscallTableEntry {
 
 pub(super) use crate::arch_rs::syscall_arg;
 use crate::arch_rs::{SYSCALL_REGS_SOURCE, set_syscall_return, syscall_num_and_pc};
+
+/// Returns raw syscall argument register `index` (which must be less than 8) from `frame`.
+///
+/// Callers pass constant indices, so this compiles to a single load.
+#[inline(always)]
+fn syscall_arg_at(frame: &SyscallFrame, index: usize) -> u64 {
+    match index {
+        0 => syscall_arg::<0>(frame),
+        1 => syscall_arg::<1>(frame),
+        2 => syscall_arg::<2>(frame),
+        3 => syscall_arg::<3>(frame),
+        4 => syscall_arg::<4>(frame),
+        5 => syscall_arg::<5>(frame),
+        6 => syscall_arg::<6>(frame),
+        7 => syscall_arg::<7>(frame),
+        _ => unreachable!("syscall argument index out of range"),
+    }
+}
+
+/// Completion of a syscall by its entry point: copies the `N` output handles that the
+/// implementation returned (if any) out to user memory and converts the result into the raw 64-bit
+/// value returned to user mode.
+pub(super) trait SyscallOutput<const N: usize> {
+    /// Completes the syscall, copying output handle `i` to the user pointer in argument register
+    /// `out_handle_args[i]` of `frame`.
+    ///
+    /// Takes a raw `*const SyscallFrame` rather than `&SyscallFrame` so zero-output syscalls
+    /// (`N == 0`) do not dereference `frame` after `sys_<syscall>` returns; under
+    /// `debug_assertions` an unconditional `&*frame` emits post-call pointer validity checks that
+    /// keep `frame` live across the call and inhibit tail calls on zero-argument syscalls.
+    ///
+    /// # Safety
+    ///
+    /// When `N > 0` and the syscall succeeded (returning output handles), `frame` must be
+    /// non-null, aligned for [`SyscallFrame`], pointing to the current thread's live, initialized
+    /// syscall register frame, valid for reads, and free of aliasing mutable Rust references or
+    /// concurrent writes for the duration of this call.
+    unsafe fn complete(self, frame: *const SyscallFrame, out_handle_args: [usize; N]) -> u64;
+}
+
+impl<T: SyscallReturn> SyscallOutput<0> for T {
+    #[inline(always)]
+    unsafe fn complete(self, _frame: *const SyscallFrame, _out_handle_args: [usize; 0]) -> u64 {
+        self.into_raw_return()
+    }
+}
+
+impl SyscallOutput<1> for Result<HandleValue, Status> {
+    #[inline(always)]
+    unsafe fn complete(self, frame: *const SyscallFrame, out_handle_args: [usize; 1]) -> u64 {
+        match self {
+            Ok(handle) => {
+                // SAFETY: `N == 1` and the syscall succeeded; per the caller's `# Safety`
+                // contract, `frame` is non-null, aligned, initialized, valid for reads, and has no
+                // aliasing mutable references or concurrent writes for the duration of this call.
+                let frame = unsafe { &*frame };
+                copy_out_handles(frame, out_handle_args, [handle])
+            }
+            Err(status) => {
+                core::hint::cold_path();
+                status.into_raw_return()
+            }
+        }
+    }
+}
+
+impl SyscallOutput<2> for Result<(HandleValue, HandleValue), Status> {
+    #[inline(always)]
+    unsafe fn complete(self, frame: *const SyscallFrame, out_handle_args: [usize; 2]) -> u64 {
+        match self {
+            Ok((h0, h1)) => {
+                // SAFETY: `N == 2` and the syscall succeeded; per the caller's `# Safety`
+                // contract, `frame` is non-null, aligned, initialized, valid for reads, and has no
+                // aliasing mutable references or concurrent writes for the duration of this call.
+                let frame = unsafe { &*frame };
+                copy_out_handles(frame, out_handle_args, [h0, h1])
+            }
+            Err(status) => {
+                core::hint::cold_path();
+                status.into_raw_return()
+            }
+        }
+    }
+}
+
+/// Copies each of `handles` to the user pointer in the corresponding argument register of `frame`,
+/// and returns the raw syscall result: `ZX_OK`, or the first copy-out error.
+///
+/// A handle that cannot be copied out stays in the process's handle table, unreachable, so the
+/// failure also raises a `ZX_EXCP_POLICY_CODE_HANDLE_LEAK` policy exception.
+#[inline(always)]
+fn copy_out_handles<const N: usize>(
+    frame: &SyscallFrame,
+    out_handle_args: [usize; N],
+    handles: [HandleValue; N],
+) -> u64 {
+    let mut result = Ok(());
+    for (arg, handle) in out_handle_args.into_iter().zip(handles) {
+        let raw = syscall_arg_at(frame, arg);
+        if let Err(err) = <UserOutPtr<zx_handle_t> as SafeSyscallArgument>::sanitize(raw)
+            .copy_to_user(&handle.raw_value())
+        {
+            core::hint::cold_path();
+            thread::signal_policy_exception(ZX_EXCP_POLICY_CODE_HANDLE_LEAK, 0);
+            if result.is_ok() {
+                result = Err(err);
+            }
+        }
+    }
+    result.into_raw_return()
+}
 
 /// Sentinel [`kernel_wrappers::SYSCALL_ENTRIES`] entry for out-of-range syscall numbers.
 ///

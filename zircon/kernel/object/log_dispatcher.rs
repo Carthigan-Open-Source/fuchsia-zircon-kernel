@@ -13,13 +13,14 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_LOG_FLAG_READABLE, ZX_LOG_READABLE, ZX_LOG_WRITABLE, ZX_OBJ_TYPE_DEBUGLOG,
-    ZX_RIGHT_DUPLICATE, ZX_RIGHT_INSPECT, ZX_RIGHT_READ, ZX_RIGHT_SIGNAL, ZX_RIGHT_TRANSFER,
-    ZX_RIGHT_WAIT, ZX_RIGHT_WRITE, zx_rights_t,
+    ZX_LOG_FLAG_READABLE, ZX_LOG_READABLE, ZX_LOG_WRITABLE, ZX_RIGHT_DUPLICATE, ZX_RIGHT_INSPECT,
+    ZX_RIGHT_READ, ZX_RIGHT_SIGNAL, ZX_RIGHT_TRANSFER, ZX_RIGHT_WAIT, ZX_RIGHT_WRITE, zx_rights_t,
 };
 
-use super::dispatcher::{Dispatcher, free_exposed};
-use super::{DispatcherOps, KernelHandle};
+use super::KernelHandle;
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher, free_exposed,
+};
 
 const ZX_DEFAULT_LOG_READ_RIGHTS: zx_rights_t = ZX_RIGHT_TRANSFER
     | ZX_RIGHT_DUPLICATE
@@ -56,6 +57,7 @@ pub struct LogDispatcherState {
 
 impl LogDispatcherState {
     /// Creates a `PinInit` initializer for `LogDispatcherState`.
+    #[inline]
     fn init(flags: u32) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_LOG_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -81,21 +83,20 @@ impl PinnedDrop for LogDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct LogDispatcher,
-    LogDispatcherState,
-    ZX_OBJ_TYPE_DEBUGLOG
-);
+pub type LogDispatcher = TypedDispatcher<LogDispatcherState>;
 
-impl LogDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_LOG_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `LogDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_DEBUGLOG` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for LogDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Log;
+    const IS_WAITABLE: bool = (zx_types::ZX_DEFAULT_LOG_RIGHTS & ZX_RIGHT_WAIT) != 0;
+    type LockClass = LogDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for LogDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

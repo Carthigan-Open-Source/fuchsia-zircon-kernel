@@ -43,9 +43,8 @@ pub fn sys_restricted_enter(
 #[syscall]
 pub fn sys_restricted_bind_state(
     options: u32,
-    out: &mut HandleValue,
     out_exception: UserOutPtr<zx_exception_report_t>,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("options {:#x}\n", options);
 
     // No options allowed.
@@ -76,8 +75,7 @@ pub fn sys_restricted_bind_state(
     // references to its current `RestrictedState`.
     unsafe { thread_current_set_restricted_state(Some(rs)) };
 
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]

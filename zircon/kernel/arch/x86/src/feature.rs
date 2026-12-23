@@ -58,7 +58,7 @@ const CPUID_EXT_LEN: usize =
 const EMPTY_CPUID_LEAF: CpuidLeaf = CpuidLeaf { a: 0, b: 0, c: 0, d: 0 };
 
 /// Wrapper around `UnsafeCell<T>` for globals written exclusively on the boot CPU during
-/// single-threaded early boot (e.g. `start.S`, `early_init_percpu`, `cpu_feature_init`, or
+/// single-threaded early boot (e.g. `start.rs`, `early_init_percpu`, `cpu_feature_init`, or
 /// `mmu::early_init`) prior to SMP bringup, and read-only thereafter (except leaf `0x6` of
 /// `CPUID`, whose 32-bit registers are accessed via `AtomicU32::from_ptr` during
 /// `cpu_feature_late_init_percpu`). Shared with `mmu`.

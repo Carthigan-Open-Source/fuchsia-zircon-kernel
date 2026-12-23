@@ -5,6 +5,8 @@
 use core::fmt;
 use core::str::FromStr;
 
+use zr::ParseInt;
+
 use crate::config::Config;
 use crate::{amlogic, dw8250, exynos_usi, geni, ns8250, null, pl011};
 
@@ -20,28 +22,9 @@ impl fmt::Display for ParseConfigError {
 
 impl core::error::Error for ParseConfigError {}
 
-/// Parses a single integer token in decimal (`42`), hexadecimal (`0x2a`), or octal (`052`),
-/// with an optional leading `+` or `-` (two's-complement negation).
-fn parse_int(token: &str) -> Option<u64> {
-    let (negative, rest) = match token.as_bytes().first() {
-        Some(b'-') => (true, &token[1..]),
-        Some(b'+') => (false, &token[1..]),
-        _ => (false, token),
-    };
-    let (radix, digits) = if let Some(hex) = rest.strip_prefix("0x") {
-        (16, hex)
-    } else if rest.starts_with('0') && rest.len() > 1 {
-        (8, rest)
-    } else {
-        (10, rest)
-    };
-    // `u64::from_str_radix` accepts a leading `+`, so reject inputs like `"++1"`, `"-+1"`, or
-    // `"0x+1"`.
-    if digits.starts_with('+') {
-        return None;
-    }
-    let value = u64::from_str_radix(digits, radix).ok()?;
-    Some(if negative { value.wrapping_neg() } else { value })
+/// Parses a single integer token as [`ParseInt::parse_int`] parses a `u64`.
+fn parse_u64(token: &str) -> Result<u64, ParseConfigError> {
+    u64::parse_int(token).map_err(|_| ParseConfigError)
 }
 
 /// Formats `value` as lowercase hex with a `0x` prefix, except `0` is formatted as `"0"`.
@@ -52,6 +35,14 @@ fn write_hex(f: &mut fmt::Formatter<'_>, value: u64) -> fmt::Result {
 impl FromStr for Config {
     type Err = ParseConfigError;
 
+    /// Parses a `kernel.serial=` configuration string, whose integers are each parsed as
+    /// [`ParseInt::parse_int`] parses a `u64`.
+    //
+    // TODO(https://fxbug.dev/591559854): `kernel.serial=` is not yet parsed here but by
+    // `crate::all::Config`, which defers to the C++ `ParseInts()`. That differs in its integer
+    // syntax: a leading `0` makes for octal, `0X` is as good as `0x`, a negative value wraps, and
+    // neither `0o` nor `0b` is admitted. Migrating the option to this parser changes its syntax
+    // accordingly.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let mut parts = s.split(',');
         let name = parts.next().ok_or(ParseConfigError)?;
@@ -68,9 +59,9 @@ impl FromStr for Config {
             ("qemu", None, None, None) => Ok(Self::Pl011(pl011::QEMU_CONFIG)),
             (ns8250::PIO_NAME, Some(base), Some(irq), None) => {
                 Ok(Self::Ns8250Pio(zbi::DcfgSimplePio {
-                    base: parse_int(base).ok_or(ParseConfigError)? as u16,
+                    base: parse_u64(base)? as u16,
                     reserved: 0,
-                    irq: parse_int(irq).ok_or(ParseConfigError)? as u32,
+                    irq: parse_u64(irq)? as u32,
                 }))
             }
             (name, Some(mmio_phys), Some(irq), flags) => {
@@ -86,10 +77,10 @@ impl FromStr for Config {
                     _ => return Err(ParseConfigError),
                 };
                 Ok(ctor(zbi::DcfgSimple {
-                    mmio_phys: parse_int(mmio_phys).ok_or(ParseConfigError)?,
-                    irq: parse_int(irq).ok_or(ParseConfigError)? as u32,
+                    mmio_phys: parse_u64(mmio_phys)?,
+                    irq: parse_u64(irq)? as u32,
                     flags: match flags {
-                        Some(f) => parse_int(f).ok_or(ParseConfigError)? as u32,
+                        Some(f) => parse_u64(f)? as u32,
                         None => 0,
                     },
                 }))
@@ -123,57 +114,47 @@ impl fmt::Display for Config {
 #[cfg(test)]
 mod tests {
     use std::format;
-    use std::string::String;
 
     use super::*;
 
     #[test]
-    fn parse_int_bases_and_signs() {
-        assert_eq!(parse_int(""), None);
-        assert_eq!(parse_int("-"), None);
-        assert_eq!(parse_int("+"), None);
-        assert_eq!(parse_int("abc"), None);
-        assert_eq!(parse_int("0x"), None);
-        assert_eq!(parse_int("09"), None);
-        assert_eq!(parse_int("++1"), None);
-        assert_eq!(parse_int("-+1"), None);
-        assert_eq!(parse_int("0x+1"), None);
-        assert_eq!(parse_int("0+1"), None);
-        assert_eq!(parse_int("12,34"), None);
+    fn parse_integer_syntax() {
+        let config =
+            |mmio_phys, irq, flags| Ok(Config::Pl011(zbi::DcfgSimple { mmio_phys, irq, flags }));
 
-        assert_eq!(parse_int("0"), Some(0));
-        assert_eq!(parse_int("-0"), Some(0));
-        assert_eq!(parse_int("12"), Some(12));
-        assert_eq!(parse_int("+12"), Some(12));
-        assert_eq!(parse_int("-12"), Some((-12i64) as u64));
-        assert_eq!(parse_int("0xa"), Some(0xa));
-        assert_eq!(parse_int("-0xa"), Some((-0xai64) as u64));
-        assert_eq!(parse_int("010"), Some(8));
-        assert_eq!(parse_int("-010"), Some((-8i64) as u64));
-        assert_eq!(parse_int("0xffffffffffffffff"), Some(u64::MAX));
-        assert_eq!(parse_int("0x0123456789"), Some(0x0123_4567_89));
+        assert_eq!("pl011,0,0".parse::<Config>(), config(0, 0, 0));
+        assert_eq!("pl011,12,+34,56".parse::<Config>(), config(12, 34, 56));
+        assert_eq!("pl011,0xa,0o17,0b101".parse::<Config>(), config(0xa, 0o17, 0b101));
+        assert_eq!("pl011,+0xa,2".parse::<Config>(), config(0xa, 2, 0));
+        assert_eq!("pl011,0xffffffffffffffff,2".parse::<Config>(), config(u64::MAX, 2, 0));
+        // A leading zero does not make for octal.
+        assert_eq!("pl011,010,09".parse::<Config>(), config(10, 9, 0));
 
-        // Arbitrarily many leading zeros.
-        let mut long_octal = String::new();
-        for _ in 0..100 {
-            long_octal.push('0');
+        let pio = |base, irq| Ok(Config::Ns8250Pio(zbi::DcfgSimplePio { base, reserved: 0, irq }));
+
+        assert_eq!("ioport,0x3f8,+4".parse::<Config>(), pio(0x3f8, 4));
+        assert_eq!("ioport,0o1770,0b100".parse::<Config>(), pio(0o1770, 0b100));
+        assert_eq!("ioport,010,09".parse::<Config>(), pio(10, 9));
+
+        for bad in [
+            "ioport,-1,4",
+            "ioport,0x3f8,-4",
+            "ioport,0X3f8,4",
+            "ioport,0x3f8,0x+4",
+            "ioport,0x10000000000000000,4",
+            "pl011,,2",
+            "pl011,abc,2",
+            "pl011,0x,2",
+            "pl011,-1,2",
+            "pl011,-0,2",
+            "pl011,++1,2",
+            "pl011,0x+1,2",
+            "pl011,0X1,2",
+            "pl011,1,2,-3",
+            "pl011,0x10000000000000000,2",
+        ] {
+            assert_eq!(bad.parse::<Config>(), Err(ParseConfigError), "expected error for {bad:?}");
         }
-        long_octal.push_str("52");
-        assert_eq!(parse_int(&long_octal), Some(0o52));
-
-        let mut long_hex = String::from("0x");
-        for _ in 0..100 {
-            long_hex.push('0');
-        }
-        long_hex.push_str("52");
-        assert_eq!(parse_int(&long_hex), Some(0x52));
-
-        // Extreme overflow fails.
-        let mut long_overflow = String::new();
-        for _ in 0..100 {
-            long_overflow.push('1');
-        }
-        assert_eq!(parse_int(&long_overflow), None);
     }
 
     #[test]

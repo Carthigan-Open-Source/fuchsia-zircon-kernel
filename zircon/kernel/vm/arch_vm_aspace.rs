@@ -133,7 +133,8 @@ pub struct ArchVmAspace {
 unsafe impl Send for ArchVmAspace {}
 // SAFETY: Every safe `&self` method on `ArchVmAspace` (`disable_updates`,
 // `unmap_only_enlarge_on_oom`, `query`, `pick_spot`, `accessed_since_last_check`,
-// `arch_table_phys`, `arch_asid`, `arm_aspace`, `x86_aspace`, `x86_aspace_pinned`) and on the
+// `arch_table_phys`, `arch_asid`, `flush_tlb_entry_for_test` (under `ktest`), `arm_aspace`,
+// `x86_aspace`, `x86_aspace_pinned`) and on the
 // exposed backing types (`ArmArchVmAspace::clean_invalidate_guest_cache`,
 // `X86ArchVmAspace::{io_bitmap, is_valid_vaddr, is_npt}`, `IoBitmap::set_io_bitmap`) only reads
 // immutable fields, uses atomic operations, or synchronizes mutable state through the backing
@@ -646,6 +647,16 @@ impl ArchVmAspace {
         }
     }
 
+    /// Flushes a single terminal TLB entry for `vaddr` on architectures that elide TLB
+    /// invalidations when clearing the accessed bit (used by accessed-bit unit tests).
+    #[cfg(ktest)]
+    pub fn flush_tlb_entry_for_test(&self, vaddr: usize) {
+        #[cfg(target_arch = "aarch64")]
+        self.inner.flush_tlb_entry_for_test(vaddr);
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = vaddr;
+    }
+
     /// Marks any pages in the given virtual address range as being accessed.
     ///
     /// # Safety
@@ -775,7 +786,8 @@ impl ArchVmAspace {
     /// - `to`, if `Some`, is an initialized user `ArchVmAspace` (`flags == 0`, not kernel or
     ///   guest-physical) that is not destroyed while it is loaded on the calling CPU.
     /// - If `from` or `to` is a unified address space, its constituent `shared` and `restricted`
-    ///   address spaces remain live for the duration of this call.
+    ///   address spaces remain live for the duration of this call (and while loaded on the calling
+    ///   CPU).
     #[inline]
     pub unsafe fn context_switch(from: Option<&Self>, to: Option<&Self>) {
         debug_assert!({
@@ -790,7 +802,7 @@ impl ArchVmAspace {
         // `riscv64_mmu_early_init()` on `riscv64`), interrupts are disabled, `from != to`, `from`
         // is the user address space loaded on this CPU, `to` (if `Some`) is an initialized user
         // `ArchVmAspace` that is not destroyed while loaded on this CPU, and any unified
-        // constituents of `from`/`to` remain live.
+        // constituents of `from`/`to` remain live across the switch and while loaded on this CPU.
         unsafe { InnerArchVmAspace::context_switch(from, to) }
     }
 

@@ -25,20 +25,39 @@ const RESERVED_TOKEN_VALUES: u64 = 10000;
 const INITIAL_TOKEN_VALUE: u64 = RESERVED_TOKEN_VALUES + 1;
 const MAX_TOKEN_VALUE: u64 = u64::MAX;
 
-// SAFETY: `concurrent_chainlock_transaction_token_generator` is defined in
-// `chainlock_transaction_common.cc` with C linkage (`extern "C"`) and static storage duration as
-// an initialized `std::atomic<uint64_t>`. Compile-time `static_assert`s in
-// `chainlock_transaction_common.cc` verify that `std::atomic<uint64_t>` is lock-free, its size
-// equals `sizeof(uint64_t)`, its declared type alignment equals `alignof(uint64_t)` (matching
-// `AtomicU64`), and in `_KERNEL` builds `__ALIGNED(MAX_CACHE_LINE)` aligns the variable itself to
-// at least `MAX_CACHE_LINE` (`>= align_of::<AtomicU64>()`). All C++ and Rust accesses are 64-bit
-// lock-free atomic operations.
-unsafe extern "C" {
-    // Shared global atomic token generator defined in `chainlock_transaction_common.cc` so that
-    // C++ and Rust transactions allocate tokens from the same monotonic generator and can
-    // interoperate on the same `ChainLock` instances.
-    static concurrent_chainlock_transaction_token_generator: AtomicU64;
+/// Monotonic generator of dynamic transaction [`Token`]s.
+///
+/// Environments that require custom static placement (such as isolating the counter onto its own
+/// cache line in the kernel) may instantiate a `static TokenGenerator` and return it from
+/// [`TransactionHooks::token_generator`].
+#[repr(transparent)]
+#[derive(Debug)]
+pub struct TokenGenerator(AtomicU64);
+
+impl TokenGenerator {
+    /// Creates a new [`TokenGenerator`] initialized to the first dynamic token value.
+    #[inline]
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(INITIAL_TOKEN_VALUE))
+    }
+
+    /// Allocates and returns the next monotonically increasing dynamic transaction [`Token`].
+    #[inline(always)]
+    fn next(&self) -> Token {
+        // Relaxed ordering is sufficient: atomic RMW guarantees unique monotonic tokens, and
+        // token allocation does not synchronize any other memory accesses.
+        Token::from_raw(self.0.fetch_add(1, Ordering::Relaxed))
+    }
 }
+
+impl Default for TokenGenerator {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static DEFAULT_TOKEN_GENERATOR: TokenGenerator = TokenGenerator::new();
 
 /// Zero-sized capability token proving that a transaction of type `T` is currently active on the
 /// calling execution context.
@@ -878,6 +897,19 @@ pub unsafe trait TransactionHooks: Sized + 'static {
     /// [`ChainLockTransaction::save_state_initial`].
     fn allocate_reserved_token() -> Token;
 
+    /// Returns the global [`TokenGenerator`] used to allocate dynamic transaction [`Token`]s.
+    ///
+    /// Defaults to a crate-wide [`TokenGenerator`]. Environments that need custom static placement
+    /// (such as isolating the counter onto its own cache line in the kernel) may override this
+    /// method to return their own static generator.
+    ///
+    /// Overrides must consistently return the same `&'static TokenGenerator` instance on every call
+    /// for `Self` so all concurrent transactions draw unique, monotonically increasing tokens.
+    #[inline(always)]
+    fn token_generator() -> &'static TokenGenerator {
+        &DEFAULT_TOKEN_GENERATOR
+    }
+
     /// Gets the current monotonic ticks for contention spin tracing.
     #[inline]
     fn get_current_ticks() -> i64 {
@@ -966,13 +998,7 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
     /// token generator.
     #[inline(always)]
     pub fn next_token() -> Token {
-        // SAFETY: Accessing the extern static `concurrent_chainlock_transaction_token_generator`
-        // and calling `fetch_add` on it is sound because it is defined in C++ with static storage
-        // duration as a lock-free 64-bit atomic integer.
-        let raw = unsafe {
-            concurrent_chainlock_transaction_token_generator.fetch_add(1, Ordering::Relaxed)
-        };
-        Token::from_raw(raw)
+        E::token_generator().next()
     }
 
     /// Returns the reserved [`Token`] for `reserved_index` (e.g., a CPU number).
@@ -1648,3 +1674,75 @@ zr::static_assert!(offset_of!(ChainLockTransaction<KernelFalseTrue>, extra) == 4
 
 zr::static_assert!(size_of::<ChainLockTransaction<KernelTrueTrue>>() == 64);
 zr::static_assert!(offset_of!(ChainLockTransaction<KernelTrueTrue>, extra) == 56);
+zr::static_assert!(size_of::<TokenGenerator>() == size_of::<AtomicU64>());
+zr::static_assert!(align_of::<TokenGenerator>() == align_of::<AtomicU64>());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_generator_starts_at_initial_value_and_increments() {
+        let generator = TokenGenerator::default();
+        let first = generator.next();
+        let second = generator.next();
+        assert_eq!(first.value(), INITIAL_TOKEN_VALUE);
+        assert_eq!(second.value(), INITIAL_TOKEN_VALUE + 1);
+        assert!(first.is_valid());
+        assert!(!first.is_reserved());
+    }
+
+    #[test]
+    fn custom_token_generator_hook_is_used() {
+        struct CustomGeneratorHooks;
+
+        static CUSTOM_TOKEN_GENERATOR: TokenGenerator = TokenGenerator::new();
+
+        // SAFETY: `set_active()` unconditionally panics, so no transaction can ever be registered
+        // on any execution context and `active()` returning `None` strictly satisfies
+        // `TransactionHooks`'s contract.
+        unsafe impl TransactionHooks for CustomGeneratorHooks {
+            type ContentionState = ();
+            type CallsiteInfo = ();
+            type Accounting = AccountingStorageDisabled;
+            type Tracing = TraceStorageDisabled;
+            type ExtraState = ();
+
+            fn active() -> core::option::Option<NonNull<ChainLockTransaction<Self>>> {
+                None
+            }
+            unsafe fn set_active(_: core::option::Option<NonNull<ChainLockTransaction<Self>>>) {
+                unimplemented!("CustomGeneratorHooks does not support active transactions");
+            }
+            fn yield_cpu() {}
+            fn allocate_reserved_token() -> Token {
+                Token::UNLOCKED
+            }
+            fn token_generator() -> &'static TokenGenerator {
+                &CUSTOM_TOKEN_GENERATOR
+            }
+            fn record_backoff_or_retry(
+                _: &ChainLockTransaction<Self>,
+                _: Token,
+                _: &AtomicToken,
+                _: &Self::ContentionState,
+            ) -> bool {
+                true
+            }
+            fn release_and_notify<F: FnOnce()>(
+                _: &ChainLockTransaction<Self>,
+                _: &Self::ContentionState,
+                do_release: F,
+            ) {
+                do_release();
+            }
+        }
+
+        let t1 = ChainLockTransaction::<CustomGeneratorHooks>::next_token();
+        let t2 = CUSTOM_TOKEN_GENERATOR.next();
+        let t3 = ChainLockTransaction::<CustomGeneratorHooks>::next_token();
+        assert!(t1.value() >= INITIAL_TOKEN_VALUE);
+        assert_eq!(t2.value(), t1.value() + 1);
+        assert_eq!(t3.value(), t2.value() + 1);
+    }
+}

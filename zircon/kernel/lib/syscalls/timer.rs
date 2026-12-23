@@ -16,11 +16,7 @@ use zx_types::{
 const LOCAL_TRACE: u32 = 0;
 
 #[syscall]
-pub fn sys_timer_create(
-    options: u32,
-    clock_id: zx_clock_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_timer_create(options: u32, clock_id: zx_clock_t) -> Result<HandleValue, Status> {
     ltracef!("options {:#x} clock_id {}\n", options, clock_id);
 
     if clock_id != ZX_CLOCK_MONOTONIC && clock_id != ZX_CLOCK_BOOT {
@@ -31,8 +27,7 @@ pub fn sys_timer_create(
 
     let (kernel_handle, rights) = TimerDispatcher::create(options, clock_id)?;
     let user_handle = kernel_handle.make_and_add_handle(rights)?;
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]

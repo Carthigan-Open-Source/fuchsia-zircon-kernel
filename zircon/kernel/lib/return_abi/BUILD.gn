@@ -16,6 +16,7 @@ rustc_library("return_abi") {
     "//sdk/rust/zx-status",
     "//src/lib/zr",
   ]
+  proc_macro_deps = [ "macro:return-abi-macro" ]
   if (!is_kernel) {
     with_unit_tests = true
   }
@@ -34,6 +35,7 @@ group("tests") {
     deps = [
       ":return-abi-rust-test-pkg",
       ":return_abi_test($host_toolchain)",
+      "macro:tests",
     ]
   }
 }

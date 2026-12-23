@@ -6,7 +6,7 @@
 
 use super::owned_wait_queue::ThreadUnblockList;
 use super::percpu::PerCpu;
-use super::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU8, RelaxedAtomicU64};
+use super::relaxed_atomic::{RelaxedAtomicI64, RelaxedAtomicU64};
 use super::scheduler_state::{HIGHEST_PRIORITY, IDLE_PRIORITY, ThreadStateKind as ThreadState};
 use super::stats::CpuStats;
 use super::thread::{SaveStateList, Thread, ThreadName, ThreadPtr, UnblockList};
@@ -28,13 +28,13 @@ use crate::platform_rs::power::{
     platform_is_idle_state_supported, platform_on_idle_states_updated,
 };
 use crate::power_management::{
-    ControlInterface, IdleWakeupPredictor, MAX_IDLE_SELECTION_CANDIDATES, PowerState,
+    ControlInterface, IdleWakeupPredictor, MAX_IDLE_SELECTION_CANDIDATES, PowerDomain, PowerState,
     SelectedIdleStates, TimerStopSupport, compute_idle_energy_nj, has_selectable_idle_state_where,
     select_idle_state_where, shallow_idle_duration_ns,
 };
 use core::pin::Pin;
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU16, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU16, Ordering};
 use ffl::{FastFixed, Fixed};
 use pin_init::Wrapper as _;
 use zx_types::{ZX_KOID_INVALID, zx_duration_mono_t};
@@ -84,30 +84,155 @@ static DEEP_IDLE_ACCOUNTING: [CpuAligned<DeepIdleAccounting>; SMP_MAX_CPUS] =
 const SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT: u8 = 1 << 0;
 const SELECTABLE_DEEP_IDLE_ALWAYS_ON_BIT: u8 = 1 << 1;
 
-/// Per-CPU bitmask caching whether this processor's registered
-/// [`crate::power_management::PowerDomain`] exposes at least one platform-supported deep idle
-/// state under [`TimerStopSupport::Unsupported`] and/or
-/// [`TimerStopSupport::AlwaysOnWakeupTimer`].
+/// Sentinel stored in [`CpuIdlePowerCache::active_power_level`] indicating no active OPP is set.
+const ACTIVE_POWER_LEVEL_NONE: u16 = u16::MAX;
+
+/// Encodes an `Option<u8>` active power level index for lock-free atomic storage.
+#[inline]
+const fn encode_active_power_level(level: Option<u8>) -> u16 {
+    match level {
+        Some(v) => v as u16,
+        None => ACTIVE_POWER_LEVEL_NONE,
+    }
+}
+
+/// Decodes a raw value loaded from [`CpuIdlePowerCache::active_power_level`].
+#[inline]
+const fn decode_active_power_level(raw: u16) -> Option<usize> {
+    if raw == ACTIVE_POWER_LEVEL_NONE { None } else { Some(raw as usize) }
+}
+
+/// Per-CPU lock-free cache of deep-idle selectability flags and current active power level index.
 ///
-/// Updated under this scheduler's `queue_lock_` whenever the power domain set changes (see
-/// `Scheduler::on_power_domain_set_updated`) and self-healed one-way under the same `queue_lock_`
-/// in [`Scheduler::select_idle_power_state`] whenever platform filtering leaves no supported
-/// state, allowing the idle loop fast path to skip `queue_lock_` without polling platform state
-/// when no deep idle state is selectable. Because a cleared bit skips `select_idle_power_state`
-/// until the next domain-set update, this cache assumes platform support is monotonically
-/// non-increasing between domain-set updates (true today; for example, on arm64
-/// `DISABLED_PSCI_STATES` is append-only); any future platform whose support predicate can
-/// transition back to supported must expose and call a refresh helper (or update the domain set).
-/// `Relaxed` suffices because this is a fast-path hint;
-/// [`Scheduler::select_idle_power_state`] still validates against the authoritative
-/// [`crate::power_management::PowerDomain`] and platform support predicate under `queue_lock_`.
-static SELECTABLE_DEEP_IDLE_FLAGS: [CpuAligned<RelaxedAtomicU8>; SMP_MAX_CPUS] =
-    [const { CpuAligned::new(RelaxedAtomicU8::new(0)) }; SMP_MAX_CPUS];
+/// `selectable_deep_idle_flags` is published once with `Release` during boot-time power domain
+/// registration (after `GLOBAL_POWER_DOMAIN_SET` and `active_power_level` are populated) and
+/// self-healed one-way on the owning CPU in [`Scheduler::select_idle_power_state`] whenever
+/// platform filtering leaves no supported state. `Acquire` loads in
+/// [`Scheduler::has_selectable_deep_idle_state`] establish happens-before with the boot-time
+/// publication, allowing both fast-path skipping and deep-idle selection to run completely
+/// lock-free without acquiring `queue_lock_`.
+///
+/// `active_power_level` is mirrored from `PowerState::active_power_level()` under `queue_lock_`
+/// and loaded `Relaxed` by [`Scheduler::select_idle_power_state`] to estimate steady-state power
+/// for `ClockGated` idle states without forming an aliasing borrow of `PowerState`.
+#[repr(C)]
+pub(crate) struct CpuIdlePowerCache {
+    selectable_deep_idle_flags: AtomicU8,
+    active_power_level: AtomicU16,
+}
+
+impl CpuIdlePowerCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            selectable_deep_idle_flags: AtomicU8::new(0),
+            active_power_level: AtomicU16::new(ACTIVE_POWER_LEVEL_NONE),
+        }
+    }
+
+    /// Mirrors `level` into the lock-free active power level slot for `ClockGated` idle energy
+    /// estimation without aliasing `PowerState`.
+    #[inline]
+    pub(super) fn set_active_power_level(&self, level: Option<u8>) {
+        self.active_power_level.store(encode_active_power_level(level), Ordering::Relaxed);
+    }
+
+    /// Returns whether cached flags indicate a selectable deep idle state under
+    /// `timer_stop_support`.
+    #[inline]
+    pub(super) fn has_selectable_deep_idle(&self, timer_stop_support: TimerStopSupport) -> bool {
+        let bit = match timer_stop_support {
+            TimerStopSupport::Unsupported => SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT,
+            TimerStopSupport::AlwaysOnWakeupTimer => SELECTABLE_DEEP_IDLE_ALWAYS_ON_BIT,
+        };
+        (self.selectable_deep_idle_flags.load(Ordering::Acquire) & bit) != 0
+    }
+
+    /// Computes and publishes the selectable deep idle bitmask for `cpu` and `domain`, filtering
+    /// candidates through `is_supported`.
+    pub(super) fn refresh_selectable_deep_idle(
+        &self,
+        cpu: CpuNum,
+        domain: Option<&PowerDomain>,
+        mut is_supported: impl FnMut(ControlInterface, u64) -> bool,
+    ) {
+        let mut new_flags = 0u8;
+        if let Some(domain) = domain {
+            let idle_states = domain.model().idle_states();
+            if has_selectable_idle_state_where(
+                idle_states,
+                cpu,
+                TimerStopSupport::Unsupported,
+                |state| is_supported(state.control(), state.control_argument()),
+            ) {
+                new_flags |= SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT;
+            }
+            if has_selectable_idle_state_where(
+                idle_states,
+                cpu,
+                TimerStopSupport::AlwaysOnWakeupTimer,
+                |state| is_supported(state.control(), state.control_argument()),
+            ) {
+                new_flags |= SELECTABLE_DEEP_IDLE_ALWAYS_ON_BIT;
+            }
+        }
+        self.selectable_deep_idle_flags.store(new_flags, Ordering::Release);
+    }
+
+    /// Selects an ordered deepest-to-shallowest chain of platform-supported deep idle states from
+    /// `domain`, filtering candidates through `is_supported` and latching each candidate's idle
+    /// power at the cached active power level. Self-heals cached flags when platform filtering
+    /// leaves no supported candidate.
+    pub(super) fn select_idle_power_state(
+        &self,
+        cpu_num: CpuNum,
+        domain: Option<&PowerDomain>,
+        timer_stop_support: TimerStopSupport,
+        time_until_timer_ns: zx_duration_mono_t,
+        predictor: &IdleWakeupPredictor,
+        mut is_supported: impl FnMut(ControlInterface, u64) -> bool,
+    ) -> Option<SelectedIdleCandidates> {
+        let domain = domain?;
+        let idle_states = domain.model().idle_states();
+        let mut saw_supported = false;
+        let mut saw_unsupported = false;
+        let Some(selection) = select_idle_state_where(
+            idle_states,
+            cpu_num,
+            timer_stop_support,
+            time_until_timer_ns,
+            predictor,
+            |state| {
+                let supported = is_supported(state.control(), state.control_argument());
+                if supported {
+                    saw_supported = true;
+                } else {
+                    saw_unsupported = true;
+                }
+                supported
+            },
+        ) else {
+            if saw_unsupported && !saw_supported {
+                self.refresh_selectable_deep_idle(cpu_num, Some(domain), is_supported);
+            }
+            return None;
+        };
+        let states = selection.resolve(idle_states)?;
+        let active_level =
+            decode_active_power_level(self.active_power_level.load(Ordering::Relaxed));
+        let mut power_nw = [0u64; MAX_IDLE_SELECTION_CANDIDATES];
+        for (slot, state) in power_nw.iter_mut().zip(states.as_slice()) {
+            *slot = domain.model().idle_power_nw(usize::from(state.state_index()), active_level);
+        }
+        Some(SelectedIdleCandidates { states, power_nw })
+    }
+}
+
+static CPU_IDLE_POWER_CACHE: [CpuAligned<CpuIdlePowerCache>; SMP_MAX_CPUS] =
+    [const { CpuAligned::new(CpuIdlePowerCache::new()) }; SMP_MAX_CPUS];
 
 /// Resolved deep idle candidate chain together with each candidate's steady-state idle power in
-/// nanowatts latched under `queue_lock_` at selection time, so deep-idle energy accounting at
-/// wakeup uses the energy model that was actually entered even if the power domain set is swapped
-/// mid-idle.
+/// nanowatts latched at selection time, so deep-idle energy accounting at wakeup avoids
+/// re-reading the energy model.
 #[derive(Copy, Clone, Debug)]
 pub(super) struct SelectedIdleCandidates {
     pub(super) states: SelectedIdleStates,
@@ -307,8 +432,17 @@ pub use pi::{
     PiNode, PiNodeRef, PiTarget, join_node_to_pi_graph, split_node_from_pi_graph,
     thread_base_profile_changed, upstream_thread_base_profile_changed,
 };
-use power::PowerLevelControlState;
+pub(crate) use power::PowerLevelControlState;
 pub use power::{DownHoldPreemptTimerAction, update_power_level};
+#[cfg(ktest)]
+pub(crate) use power::{
+    UpdateActivePowerLevelOutcome, apply_active_power_level_update, convert_user_rate_limit,
+    dispatch_pending_power_level_request_in, pend_power_level_request_in,
+    prepare_flush_power_level_down_hold_in, record_domain_for_limit_update,
+    reevaluate_power_level_in, report_starting_power_domains_in,
+    take_pending_power_level_request_in, update_power_level_in_set, update_processing_rate_in,
+    user_set_processing_rate_limits_in,
+};
 pub(crate) use profile::ProfileUpdate;
 pub use profile::{
     AffinityType, BaseProfile, EffectiveProfile, InheritedProfileValues, K_MIN_FAIR_WEIGHT,
@@ -1252,7 +1386,7 @@ struct RustSchedulerTail {
     save_state_list: SaveStateList,
 
     /// Encapsulates the current power level, power domain, and energy model for this processor.
-    power_state: PowerState,
+    power_state: PowerState<'static>,
 }
 
 /// Implements fair and deadline scheduling algorithms and manages the associated
@@ -1313,6 +1447,7 @@ impl Scheduler {
 const _: fn(SchedProcessingRate) -> crate::power_management::ProcessingRate =
     core::convert::identity;
 const _: fn(SchedUtilization) -> crate::power_management::Utilization = core::convert::identity;
+
 
 /// Returns a tracing string ref for the given placement value.
 fn placement_to_str(placement: Placement) -> &'static ktrace::InternedString {
@@ -1528,84 +1663,28 @@ impl Scheduler {
         accounting.energy_nj.store(0);
     }
 
-    /// Refreshes this CPU's lock-free `SELECTABLE_DEEP_IDLE_FLAGS` cache from `power_state`,
-    /// filtering candidates through `is_supported`. Callers must hold this scheduler's
-    /// `queue_lock_` so the cache tracks domain swaps in order.
-    fn update_selectable_deep_idle_flags_with(
-        &self,
-        power_state: &PowerState,
-        mut is_supported: impl FnMut(ControlInterface, u64) -> bool,
-    ) {
-        let cpu = self.this_cpu();
-        if !is_valid_cpu_num(cpu) {
-            return;
-        }
-        let mut flags = 0u8;
-        if let Some(domain) = power_state.domain().as_ref() {
-            let idle_states = domain.model().idle_states();
-            if has_selectable_idle_state_where(
-                idle_states,
-                cpu,
-                TimerStopSupport::Unsupported,
-                |state| is_supported(state.control(), state.control_argument()),
-            ) {
-                flags |= SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT;
-            }
-            if has_selectable_idle_state_where(
-                idle_states,
-                cpu,
-                TimerStopSupport::AlwaysOnWakeupTimer,
-                |state| is_supported(state.control(), state.control_argument()),
-            ) {
-                flags |= SELECTABLE_DEEP_IDLE_ALWAYS_ON_BIT;
-            }
-        }
-        SELECTABLE_DEEP_IDLE_FLAGS[cpu as usize].get().store(flags);
+    /// Initializes `cache` from `power_state` using `is_supported` and notifies the platform layer
+    /// via `on_idle_states_updated`.
+    pub(super) fn update_selectable_deep_idle_flags_in<FOnUpdated, FSupported>(
+        cpu: CpuNum,
+        power_state: &PowerState<'_>,
+        cache: &CpuIdlePowerCache,
+        on_idle_states_updated: FOnUpdated,
+        is_supported: FSupported,
+    ) where
+        FOnUpdated: FnOnce(CpuNum, &[crate::power_management::IdlePowerState]),
+        FSupported: FnMut(ControlInterface, u64) -> bool,
+    {
+        cache.set_active_power_level(power_state.active_power_level());
+        let domain = power_state.domain();
+        let idle_states = domain.map_or(&[][..], |d| d.model().idle_states());
+        on_idle_states_updated(cpu, idle_states);
+        cache.refresh_selectable_deep_idle(cpu, domain, is_supported);
     }
 
-    /// Refreshes this CPU's lock-free `SELECTABLE_DEEP_IDLE_FLAGS` cache from `power_state` using
-    /// [`platform_is_idle_state_supported`] and notifies the platform layer via
-    /// [`platform_on_idle_states_updated`]. Callers must hold this scheduler's `queue_lock_`.
-    fn update_selectable_deep_idle_flags(&self, power_state: &PowerState) {
-        self.update_selectable_deep_idle_flags_with(power_state, platform_is_idle_state_supported);
-        let cpu = self.this_cpu();
-        if is_valid_cpu_num(cpu) {
-            let idle_states = power_state
-                .domain()
-                .as_ref()
-                .map_or(&[][..], |domain| domain.model().idle_states());
-            platform_on_idle_states_updated(cpu, idle_states);
-        }
-    }
-
-    /// Acquires `queue_lock_` and refreshes this CPU's `SELECTABLE_DEEP_IDLE_FLAGS` cache from the
-    /// current [`crate::power_management::PowerDomain`] using `is_supported`.
-    ///
-    /// # Safety
-    ///
-    /// Interrupts must be disabled on the calling CPU and this scheduler's `queue_lock_` must not
-    /// already be held by the calling CPU.
-    #[cfg(ktest)]
-    pub(super) unsafe fn refresh_selectable_deep_idle_flags_with(
-        &self,
-        is_supported: impl FnMut(ControlInterface, u64) -> bool,
-    ) {
-        let sched_mut = (&raw const *self).cast_mut();
-        // SAFETY: `sched_mut` is valid, interrupts are disabled, and `queue_lock_` is not held.
-        let _guard = unsafe { QueueLockGuard::acquire(sched_mut) };
-        // SAFETY: `self` is valid and `_guard` holds `queue_lock_` exclusively.
-        let power_state = unsafe { &(*self.tail_ptr()).power_state };
-        self.update_selectable_deep_idle_flags_with(power_state, is_supported);
-    }
-
-    /// Returns `true` when this processor's registered [`crate::power_management::PowerDomain`] has at least one
+    /// Returns `true` when this processor's registered [`PowerDomain`] has at least one
     /// platform-supported deep idle state beyond baseline shallow idle (`index 0`) eligible under
     /// `timer_stop_support`.
-    ///
-    /// Reads a lock-free per-CPU cache updated whenever the power domain set changes and refreshed
-    /// when platform idle states are disabled; callers that proceed to select a state still
-    /// re-validate against the authoritative domain under `queue_lock_` inside
-    /// [`Self::select_idle_power_state`].
     #[inline]
     pub(super) fn has_selectable_deep_idle_state(
         &self,
@@ -1615,70 +1694,37 @@ impl Scheduler {
         if !is_valid_cpu_num(cpu) {
             return false;
         }
-        let bit = match timer_stop_support {
-            TimerStopSupport::Unsupported => SELECTABLE_DEEP_IDLE_UNSUPPORTED_BIT,
-            TimerStopSupport::AlwaysOnWakeupTimer => SELECTABLE_DEEP_IDLE_ALWAYS_ON_BIT,
-        };
-        (SELECTABLE_DEEP_IDLE_FLAGS[cpu as usize].get().load() & bit) != 0
+        CPU_IDLE_POWER_CACHE[cpu as usize].get().has_selectable_deep_idle(timer_stop_support)
     }
 
     /// Selects an ordered deepest-to-shallowest chain of platform-supported deep idle states from
-    /// this processor's registered [`crate::power_management::PowerDomain`] energy model, filtering candidates through
+    /// this processor's registered [`PowerDomain`] energy model, filtering candidates through
     /// `is_supported` and latching each candidate's idle power at the current active power level.
     ///
-    /// Refreshes `SELECTABLE_DEEP_IDLE_FLAGS` under the same `queue_lock_` hold when platform
-    /// filtering leaves no supported candidate. Returns `None` when no domain is registered or
-    /// when the governor selects baseline shallow idle (`index 0`).
-    ///
-    /// # Safety
-    ///
-    /// Interrupts must be disabled on the calling CPU and this scheduler's `queue_lock_` must not
-    /// already be held by the calling CPU.
-    pub(super) unsafe fn select_idle_power_state(
+    /// Runs completely lock-free using the write-once global
+    /// [`crate::power_management::PowerDomainSet`] and [`CPU_IDLE_POWER_CACHE`], refreshing the
+    /// selectable flags when platform filtering leaves no supported candidate. Returns `None` when
+    /// no domain is registered or when the governor selects baseline shallow idle (`index 0`).
+    pub(super) fn select_idle_power_state(
         &self,
         timer_stop_support: TimerStopSupport,
         time_until_timer_ns: zx_duration_mono_t,
         predictor: &IdleWakeupPredictor,
-        mut is_supported: impl FnMut(ControlInterface, u64) -> bool,
+        is_supported: impl FnMut(ControlInterface, u64) -> bool,
     ) -> Option<SelectedIdleCandidates> {
-        let sched_mut = (&raw const *self).cast_mut();
-        // SAFETY: `sched_mut` is valid, interrupts are disabled, and `queue_lock_` is not held.
-        let _guard = unsafe { QueueLockGuard::acquire(sched_mut) };
         let cpu_num = self.this_cpu();
-        // SAFETY: `self` is valid and `_guard` holds `queue_lock_` exclusively.
-        let power_state = unsafe { &(*self.tail_ptr()).power_state };
-        let domain = power_state.domain().as_ref()?;
-        let idle_states = domain.model().idle_states();
-        let mut saw_supported = false;
-        let mut saw_unsupported = false;
-        let Some(selection) = select_idle_state_where(
-            idle_states,
+        if !is_valid_cpu_num(cpu_num) {
+            return None;
+        }
+        let domain = crate::power_management::power_domain_set().find_by_cpu_num(cpu_num);
+        CPU_IDLE_POWER_CACHE[cpu_num as usize].get().select_idle_power_state(
             cpu_num,
+            domain,
             timer_stop_support,
             time_until_timer_ns,
             predictor,
-            |state| {
-                let supported = is_supported(state.control(), state.control_argument());
-                if supported {
-                    saw_supported = true;
-                } else {
-                    saw_unsupported = true;
-                }
-                supported
-            },
-        ) else {
-            if saw_unsupported && !saw_supported {
-                self.update_selectable_deep_idle_flags_with(power_state, is_supported);
-            }
-            return None;
-        };
-        let states = selection.resolve(idle_states)?;
-        let active_level = power_state.active_power_level().map(usize::from);
-        let mut power_nw = [0u64; MAX_IDLE_SELECTION_CANDIDATES];
-        for (slot, state) in power_nw.iter_mut().zip(states.as_slice()) {
-            *slot = domain.model().idle_power_nw(usize::from(state.state_index()), active_level);
-        }
-        Some(SelectedIdleCandidates { states, power_nw })
+            is_supported,
+        )
     }
 
     /// Lock-free exit accounting for a governed idle attempt: adds `idle_duration` to
@@ -2359,24 +2405,6 @@ impl QueueLockGuard {
                 return Ok(Self { scheduler });
             }
         }
-    }
-
-    /// Borrows the locked scheduler's `PowerState` for at most the lifetime of this guard.
-    ///
-    /// Mirrors [`Scheduler::power_state`].
-    /// TODO(https://fxbug.dev/537458631): Fold into `Scheduler::power_state` once `QueueLockGuard`
-    /// routes through `Guard` and yields a `LockToken`.
-    ///
-    /// # Safety
-    /// The caller must ensure that no mutable access to `(*self.scheduler)`'s `power_state` and no
-    /// temporary release of `queue_lock_` (e.g. `send_pending_power_level_request`) occurs for the
-    /// lifetime of the returned reference.
-    #[inline]
-    unsafe fn power_state(&self) -> &PowerState {
-        // SAFETY: By the type's safety invariant, `self.scheduler` is valid and its `queue_lock_`
-        // is held; the caller guarantees no mutable access or temporary unlock occurs while the
-        // returned shared reference is live.
-        unsafe { &(*(*self.scheduler).tail_ptr()).power_state }
     }
 }
 impl Drop for QueueLockGuard {

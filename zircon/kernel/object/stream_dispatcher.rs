@@ -12,8 +12,8 @@ use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_STREAM_RIGHTS, ZX_OBJ_TYPE_STREAM, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_info_stream_t,
-    zx_off_t, zx_rights_t, zx_stream_seek_origin_t,
+    ZX_DEFAULT_STREAM_RIGHTS, ZX_RIGHT_READ, ZX_RIGHT_WRITE, zx_info_stream_t, zx_off_t,
+    zx_rights_t, zx_stream_seek_origin_t,
 };
 
 use crate::user_copy::{UserInIovec, UserOutIovec};
@@ -22,6 +22,7 @@ use crate::vm::vm_object::{VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
 
 use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::vm_object_dispatcher::VmObjectDispatcher;
 
 layout!({
@@ -86,6 +87,7 @@ pub struct StreamDispatcherState {
 impl StreamDispatcherState {
     /// Initializes a new `StreamDispatcherState` with the given mode options, initial seek
     /// position, underlying VMO, and `StreamSizeManager`.
+    #[inline]
     pub fn init(
         options: StreamOptions,
         seek: zx_off_t,
@@ -113,21 +115,20 @@ impl PinnedDrop for StreamDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct StreamDispatcher,
-    StreamDispatcherState,
-    ZX_OBJ_TYPE_STREAM
-);
+pub type StreamDispatcher = TypedDispatcher<StreamDispatcherState>;
 
-impl StreamDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_STREAM_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `StreamDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_STREAM` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for StreamDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Stream;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_STREAM_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = StreamDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for StreamDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

@@ -40,11 +40,7 @@ pub fn sys_clock_get_boot_via_kernel() -> zx_instant_boot_t {
 }
 
 #[syscall]
-pub fn sys_clock_create(
-    options: u64,
-    user_args: UserInPtr<u8>,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_clock_create(options: u64, user_args: UserInPtr<u8>) -> Result<HandleValue, Status> {
     ltracef!("options 0x{:x}, user_args {:?}\n", options, user_args);
 
     let mut args = zx_clock_create_args_v1_t::default();
@@ -72,8 +68,7 @@ pub fn sys_clock_create(
 
     let (kernel_handle, rights) = ClockDispatcher::create(options, &args)?;
     let user_handle = kernel_handle.make_and_add_handle(rights)?;
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]

@@ -12,9 +12,10 @@ use fbl::Canary;
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_SAMPLER_RIGHTS, ZX_OBJ_TYPE_SAMPLER, zx_rights_t, zx_sampler_config_t};
+use zx_types::{ZX_DEFAULT_SAMPLER_RIGHTS, zx_rights_t, zx_sampler_config_t};
 
 use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 
 define_kcounter!(DISPATCHER_SAMPLER_CREATE_COUNT, "dispatcher.sampler.create", Sum);
 define_kcounter!(DISPATCHER_SAMPLER_DESTROY_COUNT, "dispatcher.sampler.destroy", Sum);
@@ -31,6 +32,7 @@ pub struct SamplerDispatcherState {
 
 impl SamplerDispatcherState {
     /// Initializes the `SamplerDispatcherState`.
+    #[inline]
     fn init() -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_SAMPLER_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -47,28 +49,28 @@ impl PinnedDrop for SamplerDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct SamplerDispatcher,
-    SamplerDispatcherState,
-    ZX_OBJ_TYPE_SAMPLER
-);
+pub type SamplerDispatcher = TypedDispatcher<SamplerDispatcherState>;
 
-impl SamplerDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_SAMPLER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `SamplerDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_SAMPLER` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for SamplerDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Sampler;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_SAMPLER_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = SamplerDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for SamplerDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     // Not inlined: formatting the failure message takes the address of locals, which would give
-    // `Dispatcher::on_zero_handles` a SafeStack frame to set up whenever the last handle to a
-    // dispatcher of any kind goes away.
+    // `Dispatcher::on_zero_handles_dynamic` a SafeStack frame to set up whenever the last handle
+    // to a dispatcher of any kind goes away.
     #[inline(never)]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &SamplerDispatcher) {
+        SamplerDispatcher::on_zero_handles(disp);
     }
 }
 

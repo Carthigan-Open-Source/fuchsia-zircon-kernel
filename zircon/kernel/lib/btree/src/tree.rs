@@ -83,7 +83,6 @@ pub const DEFAULT_DATA_BITS: usize = 5;
 /// A dense ordered container with inline owned values and fallible node allocation.
 /// Values' destructors and observer callbacks must not unwind through a mutation. If they do,
 /// the detached tree is leaked rather than exposing partially moved values or freed nodes.
-#[repr(C)]
 pub struct BTree<
     K: Key,
     V,
@@ -2584,10 +2583,9 @@ impl<
 /// A copyable shared cursor. Moving past the last item reaches `end()` and stays there; moving
 /// before the first item reaches a before-begin position and stays there (see `move_prev`).
 ///
-/// It moves along the leaf links and does not hold the tree, so it is two words, like the C++
-/// `const_iterator`. It cannot seek: it has no tree to read the first item or `end()` from, so
-/// a cursor at a new position comes from a search of the tree, or from [`CursorMut`].
-#[repr(C)]
+/// It moves along the leaf links and does not hold the tree, so it is two words. It cannot seek:
+/// it has no tree to read the first item or `end()` from, so a cursor at a new position comes from
+/// a search of the tree, or from [`CursorMut`].
 pub struct Cursor<
     'a,
     K: Key,
@@ -2609,7 +2607,6 @@ pub struct Cursor<
     _tree: PhantomData<&'a BTree<K, V, O, A, N, C, PB, NB>>,
 }
 /// An exclusive cursor that remains at the following item after removal.
-#[repr(C)]
 pub struct CursorMut<
     'a,
     K: Key,

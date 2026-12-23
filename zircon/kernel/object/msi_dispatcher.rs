@@ -10,9 +10,10 @@ use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_MSI_RIGHTS, ZX_OBJ_TYPE_MSI, zx_rights_t};
+use zx_types::{ZX_DEFAULT_MSI_RIGHTS, zx_rights_t};
 
 use super::KernelHandle;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::msi_allocation::MsiAllocation;
 
 define_kcounter!(DISPATCHER_MSI_CREATE_COUNT, "dispatcher.msi.create", Sum);
@@ -35,6 +36,7 @@ pub struct MsiDispatcherState {
 
 impl MsiDispatcherState {
     /// Initializes the `MsiDispatcherState`.
+    #[inline]
     fn init(msi_alloc: RefPtr<MsiAllocation>) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_MSI_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -58,22 +60,21 @@ impl PinnedDrop for MsiDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Message Signaled Interrupts (MSI) allocation wrapper dispatcher.
-    pub struct MsiDispatcher,
-    MsiDispatcherState,
-    ZX_OBJ_TYPE_MSI
-);
+/// Message Signaled Interrupts (MSI) allocation wrapper dispatcher.
+pub type MsiDispatcher = TypedDispatcher<MsiDispatcherState>;
 
-impl MsiDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_MSI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `MsiDispatcher` is the unique concrete dispatcher type registered for `ZX_OBJ_TYPE_MSI`
+// (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently returns `&self.lock`,
+// the single mutex exclusively guarding signal/observer state, without acquiring locks or
+// blocking.
+unsafe impl DispatcherState for MsiDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Msi;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_MSI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = MsiDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for MsiDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
 }
 

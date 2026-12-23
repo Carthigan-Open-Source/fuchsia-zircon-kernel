@@ -5,8 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use super::dispatcher::{
-    DispatcherOps, PeerHolder, PeerHolderMuClass, PeeredState, PeeredStateMuGuard,
-    define_peered_dispatcher,
+    PeerHolder, PeerHolderMuClass, PeeredState, PeeredStateMuGuard, define_peered_dispatcher,
 };
 use super::handle::KernelHandle;
 use super::mbuf::MBufChain;
@@ -134,6 +133,7 @@ pub struct SocketDispatcherState {
 
 impl SocketDispatcherState {
     /// Initializes `SocketDispatcherState` with peer holder and creation flags.
+    #[inline]
     pub fn init(
         holder: RefPtr<PeerHolder<SocketDispatcher>>,
         flags: u32,
@@ -643,7 +643,6 @@ impl SocketDispatcher {
 #[unittest::suite(name = "socket_dispatcher_rust_tests")]
 mod tests {
     use super::{Disposition, ReadType, SocketDispatcher, ZX_DEFAULT_SOCKET_RIGHTS};
-    use crate::object::dispatcher::DispatcherOps;
     use crate::user_copy::{UserInPtr, UserOutPtr};
     use crate::user_memory::UserMemory;
     use core::ffi::c_char;

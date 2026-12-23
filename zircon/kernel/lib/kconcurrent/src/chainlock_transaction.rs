@@ -16,13 +16,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use concurrent::{
     AtomicToken, ContentionState, SelectAccounting, SelectTracing, StateOption, StateSaver, Token,
-    TransactionHooks,
+    TokenGenerator, TransactionHooks,
 };
 
 use crate::arch_rs::{
     InterruptSavedState, arch_interrupt_restore, arch_interrupt_save, curr_cpu_num, ints_disabled,
 };
 use crate::counters::define_kcounter;
+use crate::kernel::align::cpu_align_exclusive;
 use crate::kernel::percpu::PerCpu;
 use crate::kernel::thread::{
     eager_resched_disable, eager_resched_reenable, preempt_disable, preempt_reenable,
@@ -44,6 +45,12 @@ define_kcounter!(CHAINLOCK_BACKOFFS, "chainlock.backoffs", Sum);
 define_kcounter!(CHAINLOCK_BACKOFFS_MAX, "chainlock.backoffs_max", Max);
 define_kcounter!(CHAINLOCK_CONTENTION_NS, "chainlock.contention_ns", Sum);
 define_kcounter!(CHAINLOCK_CONTENTION_NS_MAX, "chainlock.contention_ns_max", Max);
+
+cpu_align_exclusive! {
+    /// Global monotonic token generator for kernel [`ChainLockTransaction`]s, isolated onto its
+    /// own cache line in `.data.cpu_align_exclusive` to prevent cross-CPU false sharing.
+    static TOKEN_GENERATOR: TokenGenerator = TokenGenerator::new();
+}
 
 #[inline]
 fn update_contention_counters(contention_ticks: DurationMonoTicks) {
@@ -218,6 +225,11 @@ unsafe impl TransactionHooks for KernelTransactionHooks {
     fn allocate_reserved_token() -> Token {
         debug_assert!(ints_disabled());
         ChainLockTransaction::reserved_token(curr_cpu_num() as usize)
+    }
+
+    #[inline(always)]
+    fn token_generator() -> &'static TokenGenerator {
+        TOKEN_GENERATOR.get()
     }
 
     #[inline]
@@ -1043,10 +1055,11 @@ mod tests {
         EAGER_RESCHED_DISABLE_AND_IRQ_SAVE_OPTION, IRQ_SAVE_OPTION, NO_IRQ_SAVE_OPTION,
         PREEMPT_DISABLE_AND_IRQ_SAVE_OPTION, acquire_both_or_backoff, clt_tag,
     };
+    use crate::kernel::align::is_in_cpu_align_exclusive;
     use crate::kernel::mp::{MpIpiTarget, get_online_mask, sync_exec};
     use crate::kernel::thread::{eager_resched_disable_count, preempt_disable_count};
 
-    /// Verifies type layouts and monotonic token generation.
+    /// Verifies type layouts, cache-line isolation, and monotonic token generation.
     #[test]
     fn layout_and_token_generator() {
         expect_eq!(size_of::<ChainLock>(), 16);
@@ -1055,6 +1068,10 @@ mod tests {
         expect_eq!(size_of::<IrqSaveStateSaver>(), size_of::<InterruptSavedState>());
         expect_eq!(size_of::<PreemptDisableStateSaver>(), size_of::<InterruptSavedState>());
         expect_eq!(size_of::<EagerReschedDisableStateSaver>(), size_of::<InterruptSavedState>());
+
+        let generator = KernelTransactionHooks::token_generator();
+        expect_true!(core::ptr::eq(generator, TOKEN_GENERATOR.get()));
+        expect_true!(is_in_cpu_align_exclusive(core::ptr::from_ref(generator)));
 
         let t1 = ChainLockTransaction::next_token();
         let t2 = ChainLockTransaction::next_token();

@@ -182,7 +182,7 @@ pub struct BootOptions {
     /// size.
     ///
     /// Valid values are between 1 and 100, inclusive.
-    #[option("kernel.compression.threshold", default = 70)]
+    #[option("kernel.compression.threshold", default = 80)]
     pub compression_threshold: u32,
 
     /// Determines whether HW RNG will be used as an entropy source (used for testing)
@@ -1398,6 +1398,13 @@ pub struct BootOptions {
     #[cfg(target_arch = "aarch64")]
     #[option("kernel.arm64.enable-asid", default = true)]
     pub arm64_enable_asid: bool,
+
+    /// Enables hardware Access Flag management (`FEAT_HAFDBS`, `TCR_EL1.HA`) for user address
+    /// spaces when supported by the CPU. When disabled or unsupported, the kernel falls back to
+    /// software Access Flag faults.
+    #[cfg(target_arch = "aarch64")]
+    #[option("kernel.arm64.enable-hw-af", default = true)]
+    pub arm64_enable_hw_af: bool,
 
     /// When enabled, each ARM cpu will enable an event stream generator, which per-cpu
     /// sets the hidden event flag at a particular rate. This has the effect of kicking

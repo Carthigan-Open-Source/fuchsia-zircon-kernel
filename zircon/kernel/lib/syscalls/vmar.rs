@@ -31,9 +31,8 @@ pub fn sys_vmar_allocate(
     options: zx_vm_option_t,
     offset: usize,
     size: usize,
-    child_vmar: &mut HandleValue,
     child_addr: UserOutPtr<zx_vaddr_t>,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     // Compute needed rights from requested mapping protections.
     let mut vmar_rights: zx_rights_t = 0;
     if (options & ZX_VM_CAN_MAP_READ) != 0 {
@@ -66,10 +65,10 @@ pub fn sys_vmar_allocate(
     child_addr.copy_to_user(&vmar_dispatcher.vmar().base().0)?;
 
     // Create a handle and attach the dispatcher to it
-    *child_vmar = handle.make_and_add_handle(new_rights)?;
+    let child_vmar = handle.make_and_add_handle(new_rights)?;
 
     DropGuard::dismiss(vmar_dispatcher);
-    Ok(())
+    Ok(child_vmar)
 }
 
 #[syscall]

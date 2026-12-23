@@ -2863,7 +2863,7 @@ impl VmAddressRegion {
         }
         let offset = base.0 - self.base().0;
         // We need a zero-length VMO to pass into create_vm_mapping so that a VmMapping would be
-        // created. The VmMapping is already mapped to physical pages in start.S.
+        // created. The VmMapping is already mapped to physical pages during early boot.
         // We would never call map_range on the VmMapping, thus the VMO would never actually
         // allocate any physical pages and we would never modify the PTE except for the permission
         // change below caused by protect.

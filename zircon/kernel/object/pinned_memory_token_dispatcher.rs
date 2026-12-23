@@ -15,10 +15,11 @@ use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{ZX_DEFAULT_PMT_RIGHTS, ZX_OBJ_TYPE_PMT, zx_rights_t};
+use zx_types::{ZX_DEFAULT_PMT_RIGHTS, zx_rights_t};
 
 use super::KernelHandle;
 use super::bus_transaction_initiator_dispatcher::BusTransactionInitiatorDispatcher;
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -60,6 +61,7 @@ pub struct PinnedMemoryTokenDispatcherState {
 
 impl PinnedMemoryTokenDispatcherState {
     /// Initializes the `PinnedMemoryTokenDispatcherState`.
+    #[inline]
     fn init(
         bti: RefPtr<BusTransactionInitiatorDispatcher>,
     ) -> impl PinInit<Self, core::convert::Infallible> {
@@ -87,26 +89,26 @@ impl PinnedDrop for PinnedMemoryTokenDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Dispatcher representing a token of memory pinned by a Bus Transaction Initiator.
-    pub struct PinnedMemoryTokenDispatcher,
-    PinnedMemoryTokenDispatcherState,
-    ZX_OBJ_TYPE_PMT
-);
+/// Dispatcher representing a token of memory pinned by a Bus Transaction Initiator.
+pub type PinnedMemoryTokenDispatcher = TypedDispatcher<PinnedMemoryTokenDispatcherState>;
 
-impl PinnedMemoryTokenDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_PMT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `PinnedMemoryTokenDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PMT` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for PinnedMemoryTokenDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::PinnedMemoryToken;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_PMT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = PinnedMemoryTokenDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for PinnedMemoryTokenDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &PinnedMemoryTokenDispatcher) {
+        PinnedMemoryTokenDispatcher::on_zero_handles(disp);
     }
 }
 

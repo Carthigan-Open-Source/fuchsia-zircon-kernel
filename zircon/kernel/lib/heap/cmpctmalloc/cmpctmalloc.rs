@@ -891,7 +891,7 @@ const fn round_up(val: usize, align: usize) -> usize {
 /// panic with no concurrent mutation of `THE_HEAP`) and `header` points to a valid `Header`.
 #[cfg_attr(not(feature = "userspace"), sanitize(address = "off"))]
 unsafe fn dump_free(header: *mut Header) {
-    // This function accesses header->size so it has to be NO_ASAN
+    // This function accesses header->size so it needs `#[sanitize(address = "off")]`.
     // SAFETY: Caller guarantees `header` is a valid `Header` pointer.
     unsafe {
         let size = (*header).size;
@@ -912,7 +912,7 @@ unsafe fn dump_free(header: *mut Header) {
 /// kernel panic with no concurrent mutation of `THE_HEAP`.
 #[cfg_attr(not(feature = "userspace"), sanitize(address = "off"))]
 unsafe fn cmpct_dump_locked(options: CmpctDumpOptions) {
-    // This function accesses Free * that are poisoned so it has to be NO_ASAN
+    // This function accesses Free * that are poisoned so it needs `#[sanitize(address = "off")]`.
     // SAFETY: Caller guarantees `TheHeapLock` is held (or all other CPUs are halted in a kernel
     // panic with no concurrent mutation of `THE_HEAP`) and all nodes on `free_lists` are valid
     // `Free` pointers.
@@ -1411,7 +1411,7 @@ unsafe fn add_to_heap(new_area: *mut c_void, size: usize) {
 #[cfg_attr(not(feature = "userspace"), sanitize(address = "off"))]
 unsafe fn heap_grow(mut size: usize) -> bool {
     // This function accesses field members of Header which are poisoned so it
-    // has to be NO_ASAN.
+    // needs `#[sanitize(address = "off")]`.
 
     // We expect to never have been asked to grow by more than the maximum
     // allocation

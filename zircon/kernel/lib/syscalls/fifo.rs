@@ -18,9 +18,7 @@ pub fn sys_fifo_create(
     elem_count: usize,
     elem_size: usize,
     options: u32,
-    out0: &mut HandleValue,
-    out1: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<(HandleValue, HandleValue), Status> {
     ltracef!("elem_count {elem_count}, elem_size {elem_size}, options {options:#x}\n");
 
     if options != 0 {
@@ -32,9 +30,7 @@ pub fn sys_fifo_create(
     let (handle0, handle1, rights) = FifoDispatcher::create(elem_count, elem_size)?;
     let user_handle0 = handle0.make_and_add_handle(rights)?;
     let user_handle1 = handle1.make_and_add_handle(rights)?;
-    *out0 = user_handle0;
-    *out1 = user_handle1;
-    Ok(())
+    Ok((user_handle0, user_handle1))
 }
 
 #[syscall]

@@ -28,14 +28,15 @@ use range_check::{RangeExt, from_offset_len};
 use region_alloc::{AllowOverlap, RegionSpan};
 use zx_status::Status;
 use zx_types::{
-    ZX_DEFAULT_RESOURCE_RIGHTS, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_RESOURCE, ZX_RSRC_FLAG_EXCLUSIVE,
-    ZX_RSRC_FLAGS_MASK, ZX_RSRC_KIND_COUNT, ZX_RSRC_KIND_IOPORT, ZX_RSRC_KIND_IRQ,
-    ZX_RSRC_KIND_MMIO, ZX_RSRC_KIND_SMC, ZX_RSRC_KIND_SYSTEM, zx_info_resource_t, zx_rights_t,
-    zx_rsrc_kind_t,
+    ZX_DEFAULT_RESOURCE_RIGHTS, ZX_MAX_NAME_LEN, ZX_RSRC_FLAG_EXCLUSIVE, ZX_RSRC_FLAGS_MASK,
+    ZX_RSRC_KIND_COUNT, ZX_RSRC_KIND_IOPORT, ZX_RSRC_KIND_IRQ, ZX_RSRC_KIND_MMIO, ZX_RSRC_KIND_SMC,
+    ZX_RSRC_KIND_SYSTEM, zx_info_resource_t, zx_rights_t, zx_rsrc_kind_t,
 };
 
 use super::KernelHandle;
-use super::dispatcher::{Dispatcher, free_exposed};
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher, free_exposed,
+};
 
 type Region = region_alloc::Region<TrackedMutex>;
 type RegionAllocator = region_alloc::RegionAllocator<TrackedMutex>;
@@ -222,6 +223,7 @@ unsafe impl Sync for ResourceDispatcherState {}
 
 impl ResourceDispatcherState {
     /// Initializes a `ResourceDispatcherState`.
+    #[inline]
     fn init(
         params: ResourceParams<'_>,
         storage: *const ResourceStorage,
@@ -271,30 +273,30 @@ impl PinnedDrop for ResourceDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct ResourceDispatcher,
-    ResourceDispatcherState,
-    ZX_OBJ_TYPE_RESOURCE
-);
+pub type ResourceDispatcher = TypedDispatcher<ResourceDispatcherState>;
 
-impl ResourceDispatcher {
+// SAFETY: `ResourceDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_RESOURCE` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for ResourceDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Resource;
     // Resources are not waitable, so the default `user_signal_self` fails with
     // `Status::NOT_SUPPORTED` whatever the masks are.
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_RESOURCE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+    const IS_WAITABLE: bool = (ZX_DEFAULT_RESOURCE_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = ResourceDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for ResourceDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
     fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name);
+        disp: &ResourceDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        ResourceDispatcher::get_name(disp, out_name);
         Ok(())
     }
 }

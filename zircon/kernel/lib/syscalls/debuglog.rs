@@ -18,11 +18,7 @@ use zx_types::{
 const LOCAL_TRACE: u32 = 0;
 
 #[syscall]
-pub fn sys_debuglog_create(
-    rsrc: HandleValue,
-    options: u32,
-    out_handle: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_debuglog_create(rsrc: HandleValue, options: u32) -> Result<HandleValue, Status> {
     ltracef!("options {:#x}\n", options);
 
     // To support allowing the libc dynamic linker to emit log messages even
@@ -41,8 +37,7 @@ pub fn sys_debuglog_create(
     }
 
     let (kernel_handle, rights) = LogDispatcher::create(options)?;
-    *out_handle = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }
 
 #[syscall]

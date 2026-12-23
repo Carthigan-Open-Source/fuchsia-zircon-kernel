@@ -27,7 +27,6 @@ rustc_library(
         "src/seqlock_payload.rs",
     ],
     edition = "2024",
-    link_deps = ["//zircon/system/ulib/concurrent"],
     # Keep this in sync with the set of in-tree clients of libconcurrent.
     visibility = [
         "//zircon/kernel/lib/fasttime:__subpackages__",

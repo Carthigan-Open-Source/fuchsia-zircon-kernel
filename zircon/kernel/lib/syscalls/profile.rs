@@ -28,8 +28,7 @@ pub fn sys_profile_create(
     profile_rsrc: HandleValue,
     options: u32,
     user_profile_info: UserInPtr<zx_profile_info_t>,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("profile_rsrc {:#x}, options {:#x}\n", profile_rsrc.raw_value(), options);
 
     ProcessDispatcher::with_current(|up| {
@@ -61,8 +60,7 @@ pub fn sys_profile_create(
     let user_handle =
         ProcessDispatcher::with_current(|up| up.make_and_add_handle(kernel_handle, rights))?;
 
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]

@@ -10,10 +10,9 @@ use fbl::{Canary, RefPtr};
 use ksync::{KMutex, guarded};
 use pin_init::{PinInit, pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::{
-    ZX_DEFAULT_BTI_RIGHTS, ZX_MAX_NAME_LEN, ZX_OBJ_TYPE_BTI, zx_info_bti_t, zx_rights_t,
-};
+use zx_types::{ZX_DEFAULT_BTI_RIGHTS, ZX_MAX_NAME_LEN, zx_info_bti_t, zx_rights_t};
 
+use super::dispatcher::{DispatcherKind, DispatcherState, TypedDispatcher};
 use super::pinned_memory_token_dispatcher::PinnedMemoryTokenDispatcher;
 use super::{IOMMU_FLAG_PERM_WRITE, KernelHandle};
 use crate::iommu::{Bti, Iommu};
@@ -43,6 +42,7 @@ pub struct BusTransactionInitiatorDispatcherState {
 
 impl BusTransactionInitiatorDispatcherState {
     /// Initializes the `BusTransactionInitiatorDispatcherState`.
+    #[inline]
     fn init(bti: Bti) -> impl PinInit<Self, core::convert::Infallible> {
         DISPATCHER_BTI_CREATE_COUNT.add(1);
         pin_init!(Self {
@@ -66,39 +66,40 @@ impl PinnedDrop for BusTransactionInitiatorDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    /// Dispatcher for Bus Transaction Initiator (BTI) objects.
-    pub struct BusTransactionInitiatorDispatcher,
-    BusTransactionInitiatorDispatcherState,
-    ZX_OBJ_TYPE_BTI
-);
+/// Dispatcher for Bus Transaction Initiator (BTI) objects.
+pub type BusTransactionInitiatorDispatcher =
+    TypedDispatcher<BusTransactionInitiatorDispatcherState>;
 
-impl BusTransactionInitiatorDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_BTI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `BusTransactionInitiatorDispatcher` is the unique concrete dispatcher type registered
+// for `ZX_OBJ_TYPE_BTI` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for BusTransactionInitiatorDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::BusTransactionInitiator;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_BTI_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = BusTransactionInitiatorDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for BusTransactionInitiatorDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
+    fn on_zero_handles(disp: &BusTransactionInitiatorDispatcher) {
+        BusTransactionInitiatorDispatcher::on_zero_handles(disp);
     }
 
     #[inline]
     fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name)
+        disp: &BusTransactionInitiatorDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        BusTransactionInitiatorDispatcher::get_name(disp, out_name)
     }
 
     #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name(self, name)
+    fn set_name(disp: &BusTransactionInitiatorDispatcher, name: &[u8]) -> Result<(), Status> {
+        BusTransactionInitiatorDispatcher::set_name(disp, name)
     }
 }
 

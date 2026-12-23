@@ -20,15 +20,14 @@ const LOCAL_TRACE: u32 = 0;
 
 // zx_status_t zx_port_create
 #[syscall]
-pub fn sys_port_create(options: u32, out: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_port_create(options: u32) -> Result<HandleValue, Status> {
     ltracef!("options {}\n", options);
     let up = ProcessDispatcher::get_current();
     up.enforce_basic_policy(ZX_POL_NEW_PORT)?;
 
     let (handle, rights) = PortDispatcher::create(options)?;
 
-    *out = up.make_and_add_handle(handle, rights)?;
-    Ok(())
+    up.make_and_add_handle(handle, rights)
 }
 
 // zx_status_t zx_port_queue

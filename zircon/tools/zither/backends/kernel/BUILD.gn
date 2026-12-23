@@ -59,7 +59,10 @@ if (is_host) {
 }
 if (is_host) {
   fidlgentest_go_test("kernel_test") {
-    sources = [ "declarations_test.go" ]
+    sources = [
+      "declarations_test.go",
+      "syscall_cdecl_test.go",
+    ]
     embed = [ ":kernel" ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }

@@ -18,8 +18,7 @@ pub fn sys_vcpu_create(
     guest_handle: HandleValue,
     options: u32,
     entry: zx_vaddr_t,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     if options != 0 {
         return Err(Status::INVALID_ARGS);
     }
@@ -33,8 +32,7 @@ pub fn sys_vcpu_create(
     })?;
 
     let (kernel_handle, rights) = VcpuDispatcher::create(guest, entry)?;
-    *out = kernel_handle.make_and_add_handle(rights)?;
-    Ok(())
+    kernel_handle.make_and_add_handle(rights)
 }
 
 #[syscall]

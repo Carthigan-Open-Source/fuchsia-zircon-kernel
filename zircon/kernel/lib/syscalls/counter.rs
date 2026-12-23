@@ -11,7 +11,7 @@ use zx_status::Status;
 use zx_types::{ZX_RIGHT_READ, ZX_RIGHT_WRITE};
 
 #[syscall]
-pub fn sys_counter_create(options: u32, out: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_counter_create(options: u32) -> Result<HandleValue, Status> {
     if options != 0 {
         return Err(Status::INVALID_ARGS);
     }
@@ -19,8 +19,7 @@ pub fn sys_counter_create(options: u32, out: &mut HandleValue) -> Result<(), Sta
     // TODO(https://fxbug.dev/387324141): Add/enforce ZX_POL_NEW_COUNTER policy.
     let (kernel_handle, rights) = CounterDispatcher::create()?;
     let user_handle = kernel_handle.make_and_add_handle(rights)?;
-    *out = user_handle;
-    Ok(())
+    Ok(user_handle)
 }
 
 #[syscall]

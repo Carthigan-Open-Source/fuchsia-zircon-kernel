@@ -1,0 +1,25 @@
+# Copyright 2026 The Fuchsia Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("//build/bazel/rules/cc:fx_cc_library_headers.bzl", "fx_cc_library_headers")
+
+package(default_applicable_licenses = ["//:license"])
+
+genrule(
+    name = "vdso-code.h.gen",
+    srcs = ["@gn_targets//zircon/kernel/lib/userabi:vdso-code.h"],
+    outs = ["vdso_gen/vdso-code.h"],
+    cmd = "cp $< $@",
+    tags = ["manual"],
+)
+
+fx_cc_library_headers(
+    name = "vdso-code.h",
+    hdrs = [":vdso-code.h.gen"],
+    include_dir = "vdso_gen",
+    visibility = [
+        "//zircon/system/utest/channel-fatal:__pkg__",
+        "//zircon/system/utest/core/channel:__pkg__",
+    ],
+)

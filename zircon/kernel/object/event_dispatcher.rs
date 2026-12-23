@@ -4,8 +4,10 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::dispatcher::{Dispatcher, DispatcherKind, allocate_exposed, free_exposed};
-use super::{DispatcherOps, KernelHandle};
+use super::KernelHandle;
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherState, TypedDispatcher, allocate_exposed, free_exposed,
+};
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::DurationMono;
@@ -21,8 +23,7 @@ use pin_init::{PinInit, pin_data, pin_init, pin_init_from_closure, pinned_drop};
 use zx_status::Status;
 use zx_types::{
     ZX_DEFAULT_EVENT_RIGHTS, ZX_DEFAULT_SYSTEM_MEMORY_STALL_EVENT_RIGHTS, ZX_EVENT_SIGNALED,
-    ZX_OBJ_TYPE_EVENT, ZX_SYSTEM_MEMORY_STALL_FULL, ZX_SYSTEM_MEMORY_STALL_SOME,
-    zx_duration_mono_t, zx_rights_t,
+    ZX_SYSTEM_MEMORY_STALL_FULL, ZX_SYSTEM_MEMORY_STALL_SOME, zx_duration_mono_t, zx_rights_t,
 };
 
 define_kcounter!(DISPATCHER_EVENT_CREATE_COUNT, "dispatcher.event.create", Sum);
@@ -55,25 +56,25 @@ impl PinnedDrop for EventDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct EventDispatcher,
-    EventDispatcherState,
-    ZX_OBJ_TYPE_EVENT
-);
+pub type EventDispatcher = TypedDispatcher<EventDispatcherState>;
 
-impl EventDispatcher {
-    pub(crate) const IS_WAITABLE: bool =
-        (zx_types::ZX_DEFAULT_EVENT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
-}
+// SAFETY: `EventDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_EVENT` (variant 0) in `define_dispatcher_kinds!` (`MemoryStallEventDispatcher`
+// embeds `EventDispatcher` at offset 0), and `lock(&self)` consistently returns `&self.lock`, the
+// single mutex exclusively guarding signal/observer state, without acquiring locks or blocking.
+unsafe impl DispatcherState for EventDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Event;
+    const IS_WAITABLE: bool = (ZX_DEFAULT_EVENT_RIGHTS & zx_types::ZX_RIGHT_WAIT) != 0;
+    type LockClass = EventDispatcherStateLockClass;
 
-impl crate::object::DispatcherImpl for EventDispatcher {
     #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
     }
+
     #[inline]
     fn extra_user_signals(&self) -> zx_types::zx_signals_t {
-        zx_types::ZX_EVENT_SIGNALED
+        ZX_EVENT_SIGNALED
     }
 }
 

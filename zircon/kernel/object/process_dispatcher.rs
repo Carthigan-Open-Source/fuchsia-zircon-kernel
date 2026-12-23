@@ -8,7 +8,9 @@ use super::Name;
 use super::diagnostics::{
     VmarMapsInfoWriter, VmoInfoWriter, get_process_vmos, get_vm_aspace_maps, get_vm_aspace_vmos,
 };
-use super::dispatcher::{Dispatcher, DispatcherOps, free_exposed};
+use super::dispatcher::{
+    Dispatcher, DispatcherKind, DispatcherOps, DispatcherState, TypedDispatcher, free_exposed,
+};
 use super::exceptionate::Exceptionate;
 use super::futex_context::{FutexContext, ProcessType};
 use super::handle::{HandleOwner, HandleValue, KernelHandle};
@@ -102,39 +104,6 @@ const POLICY_ID_TO_POLICY_EXCEPTION: [u32; ZX_POL_MAX as usize] = [
 
 define_kcounter!(DISPATCHER_PROCESS_CREATE_COUNT, "dispatcher.process.create", Sum);
 define_kcounter!(DISPATCHER_PROCESS_DESTROY_COUNT, "dispatcher.process.destroy", Sum);
-
-impl ProcessDispatcher {
-    pub(crate) const IS_WAITABLE: bool = true;
-}
-
-impl crate::object::DispatcherImpl for ProcessDispatcher {
-    #[inline]
-    fn is_waitable(&self) -> bool {
-        Self::IS_WAITABLE
-    }
-    #[inline]
-    fn get_related_koid(&self) -> zx_types::zx_koid_t {
-        Self::get_related_koid(self)
-    }
-
-    #[inline]
-    fn on_zero_handles(&self) {
-        Self::on_zero_handles(self);
-    }
-
-    #[inline]
-    fn get_name(
-        &self,
-        out_name: &mut [u8; zx_types::ZX_MAX_NAME_LEN],
-    ) -> Result<(), zx_status::Status> {
-        Self::get_name(self, out_name)
-    }
-
-    #[inline]
-    fn set_name(&self, name: &[u8]) -> Result<(), zx_status::Status> {
-        Self::set_name(self, name)
-    }
-}
 
 /// State of a [`ProcessDispatcher`].
 #[repr(u32)]
@@ -639,11 +608,45 @@ impl PinnedDrop for ProcessDispatcherState {
     }
 }
 
-crate::object::dispatcher::define_dispatcher!(
-    pub struct ProcessDispatcher,
-    ProcessDispatcherState,
-    ZX_OBJ_TYPE_PROCESS
-);
+pub type ProcessDispatcher = TypedDispatcher<ProcessDispatcherState>;
+
+// SAFETY: `ProcessDispatcher` is the unique concrete dispatcher type registered for
+// `ZX_OBJ_TYPE_PROCESS` (variant 0) in `define_dispatcher_kinds!`, and `lock(&self)` consistently
+// returns `&self.lock`, the single mutex exclusively guarding signal/observer state, without
+// acquiring locks or blocking.
+unsafe impl DispatcherState for ProcessDispatcherState {
+    const KIND: DispatcherKind = DispatcherKind::Process;
+    const IS_WAITABLE: bool = true;
+    type LockClass = ProcessDispatcherStateLockClass;
+
+    #[inline]
+    fn lock(&self) -> &KMutex<Self::LockClass, TrackedCriticalMutex> {
+        &self.lock
+    }
+
+    #[inline]
+    fn get_related_koid(disp: &ProcessDispatcher) -> zx_koid_t {
+        ProcessDispatcher::get_related_koid(disp)
+    }
+
+    #[inline]
+    fn on_zero_handles(disp: &ProcessDispatcher) {
+        ProcessDispatcher::on_zero_handles(disp);
+    }
+
+    #[inline]
+    fn get_name(
+        disp: &ProcessDispatcher,
+        out_name: &mut [u8; ZX_MAX_NAME_LEN],
+    ) -> Result<(), Status> {
+        ProcessDispatcher::get_name(disp, out_name)
+    }
+
+    #[inline]
+    fn set_name(disp: &ProcessDispatcher, name: &[u8]) -> Result<(), Status> {
+        ProcessDispatcher::set_name(disp, name)
+    }
+}
 
 /// A wrapper around a raw pointer to the current [`ProcessDispatcher`].
 ///

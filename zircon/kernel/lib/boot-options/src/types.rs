@@ -11,6 +11,7 @@ use core::str::Utf8Error;
 use core::{fmt, ptr};
 
 use boot_options_macro::{check_cpp_layout, option_enum};
+use zr::ParseInt;
 
 /// The type of a boot option.
 pub(crate) trait OptionType: Sized {
@@ -53,10 +54,10 @@ impl OptionType for bool {
 /// and is formatted in the manner of `%#x` in C: in hexadecimal, with a "0x"
 /// prefix unless the value is zero.
 ///
-/// It is parsed as the standard library does: in decimal or, given a "0x",
-/// "0o", or "0b" prefix, in hexadecimal, octal, or binary. A leading "0" does
-/// not make for octal, and a value that is out of range - as any negative one
-/// is, the types being unsigned - does not parse.
+/// It is parsed by [`ParseInt::parse_int`]: in decimal or, given a "0x", "0o",
+/// or "0b" prefix, in hexadecimal, octal, or binary. A leading "0" does not
+/// make for octal, and a value that is out of range - as any negative one is,
+/// the types being unsigned - does not parse.
 macro_rules! impl_integer_option_type {
     ($ty:ty) => {
         impl OptionType for $ty {
@@ -71,17 +72,7 @@ macro_rules! impl_integer_option_type {
             }
 
             fn parse(&mut self, value: &mut str) -> bool {
-                let (radix, digits) = match value.as_bytes() {
-                    [b'0', b'x', ..] => (16, &value[2..]),
-                    [b'0', b'o', ..] => (8, &value[2..]),
-                    [b'0', b'b', ..] => (2, &value[2..]),
-                    _ => (10, &*value),
-                };
-                // from_str_radix() would admit a sign after the prefix.
-                if radix != 10 && digits.starts_with('+') {
-                    return false;
-                }
-                let Ok(parsed) = <$ty>::from_str_radix(digits, radix) else {
+                let Ok(parsed) = <$ty>::parse_int(value) else {
                     return false;
                 };
                 *self = parsed;
@@ -718,8 +709,8 @@ mod tests {
         assert_eq!(parse::<u64>("0b102"), None);
         assert_eq!(parse::<u64>("0b"), None);
 
-        // A sign may only precede decimal digits.
-        assert_eq!(parse::<u64>("+0x10"), None);
+        // A sign may only precede the prefix.
+        assert_eq!(parse::<u64>("+0x10"), Some(0x10));
         assert_eq!(parse::<u64>("0x+10"), None);
         assert_eq!(parse::<u64>("0x-10"), None);
 

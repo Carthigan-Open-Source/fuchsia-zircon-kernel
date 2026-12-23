@@ -238,8 +238,7 @@ impl Scheduler {
                 now + DEMAND_MIGRATION_EVAL_INTERVAL + sched_ms(jitter_ms);
         }
 
-        // SAFETY: `queue_lock_` is held by the caller.
-        if unsafe { (*self.tail_ptr()).power_state.power_domain_set().count() } <= 1 {
+        if crate::power_management::power_domain_set().count() <= 1 {
             return false;
         }
 
@@ -1505,11 +1504,10 @@ impl CandidatePlacement {
 
     /// Latches key values from the given CPU, demand, and power domain set.
     ///
-    /// `power_domain_set` is borrowed and `(idle_mask, idle_states)` are snapshotted once per
-    /// `find_target_cpu` search while the local scheduler's `queue_lock_` is held (when an energy
-    /// model is registered), so every candidate and scope-peer check in one search observes a
-    /// consistent snapshot without re-reading remote `PerCpu` cache lines; `active_mask` is the
-    /// snapshot `find_target_cpu` took on entry before acquiring that lock.
+    /// `power_domain_set` is the immortal lock-free global set and `(idle_mask, idle_states)` are
+    /// snapshotted once per `find_target_cpu` search, so every candidate and scope-peer check in
+    /// one search observes a consistent snapshot without re-reading remote `PerCpu` cache lines;
+    /// `active_mask` is the snapshot `find_target_cpu` took on entry.
     ///
     /// # Safety
     /// `cpu_num` must be an initialized CPU number (`< PerCpu::processor_count()`).
@@ -2066,22 +2064,10 @@ impl Scheduler {
         // target.
         let mut target_queue = CandidatePlacement::empty();
 
-        // Acquire the queue lock of the current CPU to ensure that the power domain
-        // set for the current CPU doesn't change until the search is complete.
-        // TODO(https://fxbug.dev/448191466): Move the energy model into the ZBI and
-        // allocate power domain data structures only during early init, removing
-        // the need for locking or snapshotting.
-        // SAFETY: `current_cpu` is a valid CPU number.
-        let scheduler = unsafe { scheduler_get(current_cpu) };
-        // SAFETY: `scheduler` is valid, interrupts are disabled, and its `queue_lock_`
-        // is not already held.
-        let guard = unsafe { QueueLockGuard::acquire(scheduler) };
-
-        // SAFETY: `guard` holds `scheduler`'s `queue_lock_`, and the loop below performs only
-        // read-only candidate evaluation without mutating `power_state` or releasing `queue_lock_`.
-        let power_state = unsafe { guard.power_state() };
-        let power_level_control_enabled = power_state.is_enabled();
-        let power_domain_set = power_state.power_domain_set();
+        // The global power domain set is write-once and immortal after boot-time registration,
+        // so placement searches consult it lock-free without acquiring `queue_lock_`.
+        let power_domain_set = crate::power_management::power_domain_set();
+        let power_level_control_enabled = power_domain_set.find_by_cpu_num(current_cpu).is_some();
         let idle_mask = peek_idle_mask();
         // Without an energy model no candidate consults per-CPU idle states; skip the remote reads.
         // Include `deep_suspend_mask` so peers powered off in place by a non-idle thread (not in
@@ -2125,8 +2111,6 @@ impl Scheduler {
                 }
             }
         }
-
-        drop(guard);
 
         if target_queue.cpu == INVALID_CPU {
             // SAFETY: `thread` is valid.

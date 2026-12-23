@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use crate::vm::compression::VmCompression;
+use crate::vm::compression::{CompressionEffort, VmCompression};
 use crate::vm::page::VmPagePtr;
 use crate::vm::vm_page_list::ReferenceValue;
 use crate::vm::{physmap, pmm};
@@ -290,6 +290,16 @@ impl VmCompressor {
     /// duration of this call, and that no chain lock transaction is active and the current
     /// thread's lock is not held.
     pub unsafe fn compress(&self) {
+        // SAFETY: Preconditions are identical to `compress_with_effort`.
+        unsafe { self.compress_with_effort(CompressionEffort::Fast) };
+    }
+
+    /// Variant of [`compress`][Self::compress] accepting an explicit [`CompressionEffort`].
+    ///
+    /// # Safety
+    ///
+    /// Same preconditions as [`compress`][Self::compress].
+    pub unsafe fn compress_with_effort(&self, effort: CompressionEffort) {
         // SAFETY: By the `state` and `page` safety invariants, `state` is exclusively accessed by
         // the compressor owner and `page` is read-only in the `Started` state.
         let page = unsafe {
@@ -302,14 +312,15 @@ impl VmCompressor {
 
         // SAFETY: `addr` is a non-null physmap address for `page`, which by this function's
         // `# Safety` precondition is valid for reads of `page::SIZE` unmodified bytes for the
-        // duration of `self.compressor().compress(...)`, and is owned by this compressor so does
-        // not overlap the compression buffer or storage. The caller also guarantees that no chain
-        // lock transaction is active and the current thread's lock is not held. By the field
-        // safety invariants, `compression_result` and `state` are exclusively accessed by the
-        // compressor owner.
+        // duration of `self.compressor().compress_with_effort(...)`, and is owned by this
+        // compressor so does not overlap the compression buffer or storage. The caller also
+        // guarantees that no chain lock transaction is active and the current thread's lock is not
+        // held. By the field safety invariants, `compression_result` and `state` are exclusively
+        // accessed by the compressor owner.
         unsafe {
-            let result =
-                self.compressor().compress(core::ptr::with_exposed_provenance::<u8>(addr.0));
+            let result = self
+                .compressor()
+                .compress_with_effort(core::ptr::with_exposed_provenance::<u8>(addr.0), effort);
             *self.compression_result.get() = Some(result);
             *self.state.get() = State::Compressed;
         }

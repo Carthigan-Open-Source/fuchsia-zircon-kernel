@@ -212,12 +212,10 @@ fn syscall_impl(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
 
     let cfg_attrs: Vec<Attribute> =
         fn_item.attrs.iter().filter(|attr| is_cfg_path(attr.path())).cloned().collect();
-    // Syscall arity (up to 8 arguments) is fixed by the public Zircon ABI.
-    if fn_item.sig.inputs.len() > 7 {
-        fn_item.attrs.push(parse_quote!(#[allow(clippy::too_many_arguments)]));
-    }
-    // The implementation is only called by the entry point generated below (and by tests), so it
-    // keeps internal Rust linkage and can be inlined into it.
+    // The implementation keeps the Rust ABI and internal linkage: it is only called by the entry
+    // point generated below (and by tests), into which it can be inlined. Its parameters are those
+    // of the syscall ABI, however many there are.
+    fn_item.attrs.push(parse_quote!(#[allow(clippy::too_many_arguments)]));
     let fn_name = &fn_item.sig.ident;
     let entry = frame_entry(&fn_item.sig, &base_name);
 
@@ -232,73 +230,31 @@ fn syscall_impl(attr: TokenStream2, item: TokenStream2) -> syn::Result<TokenStre
     })
 }
 
-/// Returns whether `ty` is `&mut _`, which is how syscall signatures spell a singular output
-/// handle (`&mut HandleValue`) that the entry point copies out to user memory.
-fn is_out_handle(ty: &syn::Type) -> bool {
-    matches!(ty, syn::Type::Reference(r) if r.mutability.is_some())
-}
-
-/// Generates the entry point `entry_<name>` of the syscall whose
-/// implementation has signature `sig`.
+/// Generates the entry point `entry_<name>` of the syscall whose implementation has signature
+/// `sig`.
 ///
 /// The entry point reads the raw argument registers from the saved user register frame, sanitizes
 /// them into the implementation's parameter types, calls the implementation, copies out any output
-/// handles and returns the raw 64-bit result.
+/// handles it returns and returns the raw 64-bit result. The argument register of each parameter
+/// and output handle comes from `syscall_signatures::args::<name>`.
 fn frame_entry(sig: &Signature, base_name: &Ident) -> TokenStream2 {
     // Derive the generated entry symbol (`entry_<name>`) and its syscall number constant
     // (`ZX_SYS_<NAME>`, passed to `invalid_syscall_pc` if PC validation fails).
     let fn_name = &sig.ident;
     let entry_name = quote::format_ident!("entry_{}", base_name.unraw());
     let syscalls = quote!(crate::syscalls_rs::syscalls);
+    let args = quote!(crate::syscalls_rs::syscall_signatures::args::#base_name);
 
-    // Partition per-argument codegen in one pass over the signature:
-    // - `raw_idents` / `raw_exprs`: raw argument registers read from `frame` under a short-lived
-    //   shared borrow that ends before calling `sys_<name>`.
-    // - `out_handles`: stack locals for singular output handles.
-    // - `call_args`: expressions passed to `sys_<name>` (sanitized inputs or `&mut out_handle_*`).
-    // - `copy_outs`: copy output handles back to user memory after `sys_<name>` returns `Ok`.
+    // Partition per-argument codegen in one pass over the signature. `raw_idents` / `raw_exprs`
+    // are loaded under a short-lived shared borrow that ends before calling `sys_<name>`.
     let mut raw_idents = Vec::new();
     let mut raw_exprs = Vec::new();
-    let mut out_handles = Vec::new();
     let mut call_args = Vec::new();
-    let mut copy_outs = Vec::new();
-    for (index, arg) in sig.inputs.iter().enumerate() {
-        let FnArg::Typed(pat_type) = arg else { unreachable!("receivers are rejected") };
+    for index in 0..sig.inputs.len() {
         let raw = quote::format_ident!("raw_{}", index);
         raw_idents.push(raw.clone());
-        raw_exprs.push(quote!(#syscalls::syscall_arg::<#index>(frame)));
-        if is_out_handle(&pat_type.ty) {
-            // Output handles are written into a stack local by `sys_<name>` and only copied out to
-            // user memory once the syscall succeeds.
-            let out = quote::format_ident!("out_handle_{}", index);
-            out_handles.push(quote! {
-                let mut #out = crate::object::HandleValue::new(zx_types::ZX_HANDLE_INVALID);
-            });
-            call_args.push(quote!(&mut #out));
-            // If copying an output handle fails, the handle is already installed in the process
-            // handle table (leaked from user mode's perspective): raise a handle-leak policy
-            // exception and keep the first copy-out error while still attempting to copy out any
-            // remaining handles.
-            copy_outs.push(quote! {
-                if let Err(err) =
-                    crate::user_copy::UserOutPtr::<zx_types::zx_handle_t>::sanitize(#raw)
-                        .copy_to_user(&#out.raw_value())
-                {
-                    core::hint::cold_path();
-                    crate::kernel::thread::signal_policy_exception(
-                        zx_types::ZX_EXCP_POLICY_CODE_HANDLE_LEAK,
-                        0,
-                    );
-                    if result.is_ok() {
-                        result = Err(err);
-                    }
-                }
-            });
-        } else {
-            // Regular inputs are narrowed/sanitized from raw 64-bit register values before
-            // reaching `sys_<name>`.
-            call_args.push(quote!(SafeSyscallArgument::sanitize(#raw)));
-        }
+        raw_exprs.push(quote!(#syscalls::syscall_arg::<{ #args::IN[#index] }>(frame)));
+        call_args.push(quote!(SafeSyscallArgument::sanitize(#raw)));
     }
 
     // Load all arguments under a single short-lived `&SyscallFrame` borrow that ends before
@@ -325,24 +281,6 @@ fn frame_entry(sig: &Signature, base_name: &Ident) -> TokenStream2 {
             };
         },
     };
-
-    // Avoid an unused-parameter warning on zero-argument syscalls, and emit the handle copy-out
-    // path only when the syscall actually has output handles (skipping copy-out on error).
-    let frame_param = if sig.inputs.is_empty() { quote!(_frame) } else { quote!(frame) };
-    let call = if copy_outs.is_empty() {
-        quote! { #fn_name(#(#call_args),*).into_raw_return() }
-    } else {
-        quote! {
-            let mut result = #fn_name(#(#call_args),*);
-            if result.is_err() {
-                core::hint::cold_path();
-                return result.into_raw_return();
-            }
-            #(#copy_outs)*
-            result.into_raw_return()
-        }
-    };
-
     quote! {
         /// Kernel entry point of this syscall, called through
         /// `SYSCALL_ENTRIES` by the syscall dispatcher.
@@ -360,16 +298,16 @@ fn frame_entry(sig: &Signature, base_name: &Ident) -> TokenStream2 {
         // `syscall_signatures::#base_name` type check and matching `#[cfg]` propagation) and
         // matches the Zither-generated `extern "C"` declaration in `kernel_wrappers.rs`.
         #[unsafe(no_mangle)]
-        unsafe extern "C" fn #entry_name(
-            #frame_param: *mut #syscalls::SyscallFrame,
-        ) -> u64 {
+        unsafe extern "C" fn #entry_name(frame: *mut #syscalls::SyscallFrame) -> u64 {
             #[allow(unused_imports)]
             use crate::syscalls_rs::safe_syscall_argument::SafeSyscallArgument;
-            #[allow(unused_imports)]
-            use #syscalls::SyscallReturn as _;
             #loads
-            #(#out_handles)*
-            #call
+            let result = #fn_name(#(#call_args),*);
+            // SAFETY: Per the caller, `frame` is non-null, aligned, valid for reads, and has no
+            // aliasing Rust references or concurrent accesses, and `#fn_name` kept `frame`
+            // initialized and dropped any borrow before returning. `SyscallOutput::complete` only
+            // reads `frame`, and any shared borrow ends before returning to `syscall_dispatch`.
+            unsafe { #syscalls::SyscallOutput::complete(result, frame, #args::OUT_HANDLES) }
         }
     }
 }
@@ -404,10 +342,10 @@ mod tests {
                 pub fn sys_example_call(
                     mut options: u32,
                     #[allow(unused_variables)] extra: u64,
-                    out: &mut HandleValue,
+                    out: &mut u64,
                 ) -> Result<(), Status> {
                     options += 1;
-                    *out = HandleValue::new(options);
+                    *out = u64::from(options);
                     Ok(())
                 }
             },
@@ -424,13 +362,14 @@ mod tests {
             #[cold]
             #[inline]
             #[allow(clippy::too_many_arguments)]
+            #[allow(clippy::too_many_arguments)]
             pub fn sys_example_call(
                 mut options: u32,
                 #[allow(unused_variables)] extra: u64,
-                out: &mut HandleValue,
+                out: &mut u64,
             ) -> Result<(), Status> {
                 options += 1;
-                *out = HandleValue::new(options);
+                *out = u64::from(options);
                 Ok(())
             }
 
@@ -448,116 +387,82 @@ mod tests {
         let expected_cfgs: Vec<syn::Attribute> = vec![parse_quote!(#[cfg(target_arch = "x86_64")])];
         assert_eq!(cfgs, expected_cfgs);
 
-        // The `&mut` parameter is treated as an output handle and copied out.
+        // Each argument register and the output handle copy-out come from the syscall's `args`.
         let body = quote!(#entry).to_string();
-        assert!(body.contains("* mut crate :: syscalls_rs :: syscalls :: SyscallFrame"), "{body}");
-        assert!(body.contains("syscall_arg :: < 2usize >"), "{body}");
-        assert!(body.contains("out_handle_2"), "{body}");
-        assert!(body.contains("ZX_EXCP_POLICY_CODE_HANDLE_LEAK"), "{body}");
+        let args = "crate :: syscalls_rs :: syscall_signatures :: args :: example_call";
+        assert!(
+            body.contains(&format!("syscall_arg :: < {{ {args} :: IN [2usize] }} >")),
+            "{body}"
+        );
+        assert!(body.contains(&format!("{args} :: OUT_HANDLES")), "{body}");
+        assert!(
+            body.contains("frame : * mut crate :: syscalls_rs :: syscalls :: SyscallFrame"),
+            "{body}"
+        );
+        assert!(
+            body.contains(&format!(
+                "unsafe {{ crate :: syscalls_rs :: syscalls :: SyscallOutput :: complete \
+                 (result , frame , {args} :: OUT_HANDLES) }}"
+            )),
+            "{body}"
+        );
     }
 
     #[test]
-    fn expands_zero_arg_and_non_handle_syscalls() {
-        let zero_arg = syscall_impl(quote!(), quote! { pub fn sys_zero() -> u64 { 0 } })
+    fn expands_zero_arg_and_multi_arg_borrows() {
+        let expanded = syscall_impl(quote!(), quote! { pub fn sys_zero() -> u64 { 0 } })
             .expect("zero-arg syscall should expand");
-        let zero_file: File = syn::parse2(zero_arg).expect("expanded tokens should parse");
-        let syn::Item::Fn(zero_entry) = &zero_file.items[2] else { panic!("expected entry fn") };
-        assert_eq!(zero_entry.sig.ident, "entry_zero");
-        let zero_str = quote!(#zero_entry).to_string();
+        let file: File = syn::parse2(expanded).expect("expanded tokens should parse");
+        let syn::Item::Fn(entry) = &file.items[2] else { panic!("expected entry fn") };
+        assert_eq!(entry.sig.ident, "entry_zero");
+        let body = quote!(#entry).to_string();
         assert!(
-            zero_str.contains("_frame : * mut crate :: syscalls_rs :: syscalls :: SyscallFrame"),
-            "{zero_str}"
+            body.contains("frame : * mut crate :: syscalls_rs :: syscalls :: SyscallFrame"),
+            "{body}"
         );
-        assert!(!zero_str.contains("& * frame"), "{zero_str}");
-        assert!(!zero_str.contains("syscall_arg ::"), "{zero_str}");
-        assert!(zero_str.contains("sys_zero () . into_raw_return ()"), "{zero_str}");
-        assert!(!zero_str.contains("ZX_EXCP_POLICY_CODE_HANDLE_LEAK"), "{zero_str}");
+        assert!(!body.contains("let frame = unsafe"), "{body}");
+        assert!(!body.contains("& * frame"), "{body}");
+        assert!(!body.contains("syscall_arg ::"), "{body}");
+        assert!(body.contains("let result = sys_zero () ;"), "{body}");
+        let args = "crate :: syscalls_rs :: syscall_signatures :: args :: zero";
+        assert!(body.contains(&format!("{args} :: OUT_HANDLES")), "{body}");
 
         let one_arg = syscall_impl(quote!(), quote! { pub fn sys_one(a: u32) -> u64 { a.into() } })
             .expect("one-arg syscall should expand");
         let one_file: File = syn::parse2(one_arg).expect("expanded tokens should parse");
         let syn::Item::Fn(one_entry) = &one_file.items[2] else { panic!("expected entry fn") };
         let one_str = quote!(#one_entry).to_string();
+        let one_args = "crate :: syscalls_rs :: syscall_signatures :: args :: one";
         assert!(
-            one_str.contains("frame : * mut crate :: syscalls_rs :: syscalls :: SyscallFrame"),
-            "{one_str}"
-        );
-        assert!(
-            one_str.contains(
-                "let raw_0 = { let frame = unsafe { & * frame } ; \
-                 crate :: syscalls_rs :: syscalls :: syscall_arg :: < 0usize > (frame) } ;"
-            ),
+            one_str.contains(&format!(
+                "let raw_0 = {{ let frame = unsafe {{ & * frame }} ; \
+                 crate :: syscalls_rs :: syscalls :: syscall_arg :: \
+                 < {{ {one_args} :: IN [0usize] }} > (frame) }} ;"
+            )),
             "{one_str}"
         );
 
-        let no_handle = syscall_impl(
+        let two_args = syscall_impl(
             quote!(),
             quote! { pub fn sys_two_args(a: u32, b: u64) -> Result<(), Status> { Ok(()) } },
         )
-        .expect("non-handle syscall should expand");
-        let no_handle_file: File = syn::parse2(no_handle).expect("expanded tokens should parse");
-        let syn::Item::Fn(no_handle_entry) = &no_handle_file.items[2] else {
+        .expect("two-arg syscall should expand");
+        let two_file: File = syn::parse2(two_args).expect("expanded tokens should parse");
+        let syn::Item::Fn(two_entry) = &two_file.items[2] else {
             panic!("expected entry fn");
         };
-        let no_handle_str = quote!(#no_handle_entry).to_string();
+        let two_str = quote!(#two_entry).to_string();
+        let two_args_mod = "crate :: syscalls_rs :: syscall_signatures :: args :: two_args";
         assert!(
-            no_handle_str
-                .contains("frame : * mut crate :: syscalls_rs :: syscalls :: SyscallFrame"),
-            "{no_handle_str}"
+            two_str.contains(&format!(
+                "let (raw_0 , raw_1) = {{ let frame = unsafe {{ & * frame }} ; \
+                 (crate :: syscalls_rs :: syscalls :: syscall_arg :: \
+                 < {{ {two_args_mod} :: IN [0usize] }} > (frame) , \
+                 crate :: syscalls_rs :: syscalls :: syscall_arg :: \
+                 < {{ {two_args_mod} :: IN [1usize] }} > (frame)) }} ;"
+            )),
+            "{two_str}"
         );
-        assert!(
-            no_handle_str.contains(
-                "let (raw_0 , raw_1) = { let frame = unsafe { & * frame } ; \
-                 (crate :: syscalls_rs :: syscalls :: syscall_arg :: < 0usize > (frame) , \
-                 crate :: syscalls_rs :: syscalls :: syscall_arg :: < 1usize > (frame)) } ;"
-            ),
-            "{no_handle_str}"
-        );
-        assert!(!no_handle_str.contains("out_handle_"), "{no_handle_str}");
-        assert!(!no_handle_str.contains("ZX_EXCP_POLICY_CODE_HANDLE_LEAK"), "{no_handle_str}");
-        assert!(
-            no_handle_str.contains(
-                "sys_two_args (SafeSyscallArgument :: sanitize (raw_0) , \
-                 SafeSyscallArgument :: sanitize (raw_1)) . into_raw_return ()"
-            ),
-            "{no_handle_str}"
-        );
-    }
-
-    #[test]
-    fn expands_multi_out_handle_and_eight_arg_syscall() {
-        let expanded = syscall_impl(
-            quote!(),
-            quote! {
-                pub fn sys_multi_out(
-                    a0: u32,
-                    out0: &mut HandleValue,
-                    a2: u64,
-                    a3: u64,
-                    a4: u64,
-                    a5: u64,
-                    a6: u64,
-                    out1: &mut HandleValue,
-                ) -> Result<(), Status> {
-                    Ok(())
-                }
-            },
-        )
-        .expect("8-arg multi-out-handle syscall should expand");
-        let file: File = syn::parse2(expanded).expect("expanded tokens should parse");
-        let syn::Item::Fn(entry) = &file.items[2] else { panic!("expected entry fn") };
-        let body = quote!(#entry).to_string();
-        assert!(body.contains("syscall_arg :: < 7usize > (frame)"), "{body}");
-        assert!(body.contains("let mut out_handle_1 ="), "{body}");
-        assert!(body.contains("let mut out_handle_7 ="), "{body}");
-        assert!(body.contains("if result . is_err ()"), "{body}");
-        // Both output handles are copied out in argument order, signaling HANDLE_LEAK per failure
-        // and preserving the first error status.
-        let copy1 = body.find("copy_to_user (& out_handle_1 . raw_value ())").expect("copy out1");
-        let copy7 = body.find("copy_to_user (& out_handle_7 . raw_value ())").expect("copy out7");
-        assert!(copy1 < copy7, "out handles must copy out in parameter order: {body}");
-        assert_eq!(body.matches("ZX_EXCP_POLICY_CODE_HANDLE_LEAK").count(), 2, "{body}");
-        assert_eq!(body.matches("if result . is_ok () { result = Err (err) ; }").count(), 2);
     }
 
     #[test]

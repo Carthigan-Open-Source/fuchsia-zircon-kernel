@@ -82,7 +82,7 @@ FFI_ALWAYS_INLINE void cpp_lock_dep_acquire(void* lock, const void* class_id, vo
         // `assert_nestable` is set by an ordered acquisition (Rust `OrderedLockPolicy`) and
         // mirrors the C++ `Guard(AssertOrderedLock, ...)` constructor. It is deliberately
         // independent of `order` so that a non-nestable class may still be acquired with a
-        // nonzero order (e.g. an address-ordered multi-acquisition, see the TODO on Rust
+        // nonzero order (e.g. the address-ordered multi-acquisition of Rust
         // `KMutexGuardMultiple`).
         ZX_DEBUG_ASSERT(!assert_nestable ||
                         lockdep::ValidatorLockClassState::IsNestable(entry->id()));

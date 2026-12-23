@@ -23,8 +23,7 @@ const LOCAL_TRACE: u32 = 0;
 pub fn sys_task_create_exception_channel(
     handle: HandleValue,
     options: u32,
-    out: &mut HandleValue,
-) -> Result<(), Status> {
+) -> Result<HandleValue, Status> {
     ltracef!("handle {:#x}, options {:#x}\n", handle.raw_value(), options);
 
     if (options & !ZX_EXCEPTION_CHANNEL_DEBUGGER) != 0 {
@@ -120,37 +119,30 @@ pub fn sys_task_create_exception_channel(
     // We don't need to remove the task channel if this fails. Exception
     // channels are built to handle the userspace peer closing so it will just
     // follow that path if we fail to copy the userspace endpoint out.
-    *out = up.make_and_add_handle(
+    up.make_and_add_handle(
         user_handle,
         rights & (ZX_RIGHT_TRANSFER | ZX_RIGHT_WAIT | ZX_RIGHT_READ),
-    )?;
-    Ok(())
+    )
 }
 
 // zx_status_t zx_exception_get_thread
 #[syscall]
-pub fn sys_exception_get_thread(
-    handle: HandleValue,
-    thread: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_exception_get_thread(handle: HandleValue) -> Result<HandleValue, Status> {
     let up = ProcessDispatcher::get_current();
     let exception = up.handle_table().get_dispatcher::<ExceptionDispatcher>(&up, handle)?;
     let thread_handle = exception.make_thread_handle()?;
-    *thread = up.handle_table().map_handle_to_value(thread_handle.as_ref());
+    let thread = up.handle_table().map_handle_to_value(thread_handle.as_ref());
     up.handle_table().add_handle(thread_handle);
-    Ok(())
+    Ok(thread)
 }
 
 // zx_status_t zx_exception_get_process
 #[syscall]
-pub fn sys_exception_get_process(
-    handle: HandleValue,
-    process: &mut HandleValue,
-) -> Result<(), Status> {
+pub fn sys_exception_get_process(handle: HandleValue) -> Result<HandleValue, Status> {
     let up = ProcessDispatcher::get_current();
     let exception = up.handle_table().get_dispatcher::<ExceptionDispatcher>(&up, handle)?;
     let process_handle = exception.make_process_handle()?;
-    *process = up.handle_table().map_handle_to_value(process_handle.as_ref());
+    let process = up.handle_table().map_handle_to_value(process_handle.as_ref());
     up.handle_table().add_handle(process_handle);
-    Ok(())
+    Ok(process)
 }

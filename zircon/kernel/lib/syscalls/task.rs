@@ -56,13 +56,12 @@ pub fn sys_task_kill(handle: HandleValue) -> Result<(), Status> {
 }
 
 #[syscall]
-pub fn sys_task_suspend(handle: HandleValue, token: &mut HandleValue) -> Result<(), Status> {
+pub fn sys_task_suspend(handle: HandleValue) -> Result<HandleValue, Status> {
     ltracef!("handle {:#x}\n", handle.raw_value());
 
     let task = ProcessDispatcher::with_current(|up| {
         up.handle_table().get_dispatcher_with_rights::<Dispatcher>(up, handle, ZX_RIGHT_WRITE)
     })?;
     let (new_token, rights) = SuspendTokenDispatcher::create(task)?;
-    *token = ProcessDispatcher::with_current(|up| up.make_and_add_handle(new_token, rights))?;
-    Ok(())
+    ProcessDispatcher::with_current(|up| up.make_and_add_handle(new_token, rights))
 }
