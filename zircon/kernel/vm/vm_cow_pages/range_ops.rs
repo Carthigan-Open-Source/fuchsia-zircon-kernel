@@ -627,6 +627,7 @@ impl VmCowPages {
                         (end - offset) / (::page::SIZE as u64),
                         deferred.as_mut(),
                         page_request,
+                        None,
                     )
                 };
 
@@ -946,7 +947,7 @@ impl VmCowPages {
         // `require_owned_page` for a call from a callback of a raw traversal of `self.page_list`
         // is met.
         let result =
-            unsafe { cursor.as_mut().require_owned_page(true, 1, deferred, page_request) }?;
+            unsafe { cursor.as_mut().require_owned_page(true, 1, deferred, page_request, None) }?;
         debug_assert_eq!(result.page, slot_page);
         // Zero the page we looked up.
         // SAFETY: `result.page` is a valid allocated page in `self.page_list` with a writable
@@ -1990,7 +1991,7 @@ impl VmCowPages {
         if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object lock, which
             // `token` witnesses.
-            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != ARCH_MMU_FLAG_CACHED
+            && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } != CachePolicy::Cached
         {
             core::hint::cold_path();
             pages.finalize();
@@ -2174,8 +2175,9 @@ impl VmCowPages {
                         // (iteration stops on `Status::SHOULD_WAIT`, and the recovery
                         // `remove_pages_ptr` below only visits slots already populated with owned
                         // pages).
-                        let result =
-                            unsafe { cursor.require_owned_page(true, 1, deferred, page_request) };
+                        let result = unsafe {
+                            cursor.require_owned_page(true, 1, deferred, page_request, None)
+                        };
                         let result = match result {
                             Ok(result) => result,
                             Err(status) => {
@@ -2366,6 +2368,7 @@ impl VmCowPages {
                                     (gap_len - offset) / (::page::SIZE as u64),
                                     deferred.as_mut(),
                                     page_request,
+                                    None,
                                 )
                             };
                             if let Err(err) = result {

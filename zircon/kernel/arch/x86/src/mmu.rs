@@ -45,11 +45,9 @@ use crate::kernel::mp::{self, CPU_MASK_ALL, MpIpiTarget};
 use crate::kernel::types::{AtomicCpuMask, PAddr, VAddr, cpu_mask_t, cpu_num_to_mask};
 use crate::ksync_kernel::TrackedMutex;
 use crate::vm::arch_vm_aspace::{
-    ARCH_ASPACE_FLAG_GUEST, ARCH_ASPACE_FLAG_KERNEL, ARCH_MMU_FLAG_CACHE_MASK,
-    ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
-    ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING, ArchAspaceFlags, ArchMmuFlags,
-    ArchUnmapOptions, ExistingEntryAction, NonTerminalAction, PageAllocFn, TerminalAction,
+    ARCH_ASPACE_FLAG_GUEST, ARCH_ASPACE_FLAG_KERNEL, ArchAspaceFlags, ArchMmuFlags,
+    ArchUnmapOptions, CachePolicy, ExistingEntryAction, NonTerminalAction, PageAllocFn,
+    TerminalAction,
 };
 use crate::vm::page::{VmPageDoublyLinkedList, VmPagePtr};
 use crate::vm::page_state::VmPageState;
@@ -1183,7 +1181,7 @@ zr::static_assert!((X86_MMU_PG_PTE_PAT & X86_PG_FRAME) == 0);
 zr::static_assert!((X86_LARGE_FLAGS_MASK & !X86_MMU_PG_LARGE_PAT & X86_PG_FRAME) == 0);
 zr::static_assert!((X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0);
 
-/// Encodes `ARCH_MMU_FLAG_CACHE_*` flags into x86-64 PAT PTE bits for `level`
+/// Encodes the cache policy of `flags` into x86-64 PAT PTE bits for `level`
 /// (shared by [`MmuPolicy`] and [`NptPolicy`]).
 ///
 /// # Safety-usable invariant
@@ -1195,38 +1193,36 @@ zr::static_assert!((X86_LARGE_FLAGS_MASK & X86_LARGE_PAGE_FRAME) == 0);
 #[inline]
 fn pat_flags_from_mmu_flags(level: PageTableLevel, flags: ArchMmuFlags) -> PtFlags {
     if level != PageTableLevel::PtL {
-        match flags & ARCH_MMU_FLAG_CACHE_MASK {
-            ARCH_MMU_FLAG_CACHED => X86_MMU_LARGE_PAT_WRITEBACK,
-            ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_UNCACHED => X86_MMU_LARGE_PAT_UNCACHABLE,
-            ARCH_MMU_FLAG_WRITE_COMBINING => X86_MMU_LARGE_PAT_WRITE_COMBINING,
-            _ => panic_unexpected_flags(PtFlags::from(flags)),
+        match flags.cache {
+            CachePolicy::Cached => X86_MMU_LARGE_PAT_WRITEBACK,
+            CachePolicy::UncachedDevice | CachePolicy::Uncached => X86_MMU_LARGE_PAT_UNCACHABLE,
+            CachePolicy::WriteCombining => X86_MMU_LARGE_PAT_WRITE_COMBINING,
         }
     } else {
-        match flags & ARCH_MMU_FLAG_CACHE_MASK {
-            ARCH_MMU_FLAG_CACHED => X86_MMU_PTE_PAT_WRITEBACK,
-            ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_UNCACHED => X86_MMU_PTE_PAT_UNCACHABLE,
-            ARCH_MMU_FLAG_WRITE_COMBINING => X86_MMU_PTE_PAT_WRITE_COMBINING,
-            _ => panic_unexpected_flags(PtFlags::from(flags)),
+        match flags.cache {
+            CachePolicy::Cached => X86_MMU_PTE_PAT_WRITEBACK,
+            CachePolicy::UncachedDevice | CachePolicy::Uncached => X86_MMU_PTE_PAT_UNCACHABLE,
+            CachePolicy::WriteCombining => X86_MMU_PTE_PAT_WRITE_COMBINING,
         }
     }
 }
 
-/// Decodes x86-64 PAT bits in `flags` for `level` into `ARCH_MMU_FLAG_*` cache flags
+/// Decodes x86-64 PAT bits in `flags` for `level` into a `CachePolicy`
 /// (shared by [`MmuPolicy`] and [`NptPolicy`]).
 #[inline]
-fn mmu_cache_flags_from_pat(level: PageTableLevel, flags: PtFlags) -> ArchMmuFlags {
+fn mmu_cache_flags_from_pat(level: PageTableLevel, flags: PtFlags) -> CachePolicy {
     if level != PageTableLevel::PtL {
         match flags & X86_MMU_LARGE_PAT_MASK {
-            X86_MMU_LARGE_PAT_WRITEBACK => ARCH_MMU_FLAG_CACHED,
-            X86_MMU_LARGE_PAT_UNCACHABLE => ARCH_MMU_FLAG_UNCACHED,
-            X86_MMU_LARGE_PAT_WRITE_COMBINING => ARCH_MMU_FLAG_WRITE_COMBINING,
+            X86_MMU_LARGE_PAT_WRITEBACK => CachePolicy::Cached,
+            X86_MMU_LARGE_PAT_UNCACHABLE => CachePolicy::Uncached,
+            X86_MMU_LARGE_PAT_WRITE_COMBINING => CachePolicy::WriteCombining,
             _ => panic_unexpected_flags(flags),
         }
     } else {
         match flags & X86_MMU_PTE_PAT_MASK {
-            X86_MMU_PTE_PAT_WRITEBACK => ARCH_MMU_FLAG_CACHED,
-            X86_MMU_PTE_PAT_UNCACHABLE => ARCH_MMU_FLAG_UNCACHED,
-            X86_MMU_PTE_PAT_WRITE_COMBINING => ARCH_MMU_FLAG_WRITE_COMBINING,
+            X86_MMU_PTE_PAT_WRITEBACK => CachePolicy::Cached,
+            X86_MMU_PTE_PAT_UNCACHABLE => CachePolicy::Uncached,
+            X86_MMU_PTE_PAT_WRITE_COMBINING => CachePolicy::WriteCombining,
             _ => panic_unexpected_flags(flags),
         }
     }
@@ -1303,7 +1299,7 @@ unsafe impl PageTablePolicy for MmuPolicy {
 
     #[inline]
     fn allowed_flags(&self, flags: ArchMmuFlags) -> bool {
-        (flags & ARCH_MMU_FLAG_PERM_READ) != 0
+        flags.read
     }
 
     #[inline]
@@ -1335,16 +1331,16 @@ unsafe impl PageTablePolicy for MmuPolicy {
     fn terminal_flags(&self, level: PageTableLevel, flags: ArchMmuFlags) -> PtFlags {
         let mut terminal_flags: PtFlags = 0;
 
-        if (flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+        if flags.write {
             terminal_flags |= X86_MMU_PG_RW;
         }
-        if (flags & ARCH_MMU_FLAG_PERM_USER) != 0 {
+        if flags.user {
             terminal_flags |= X86_MMU_PG_U;
         }
         if *self == Self::Kernel {
             terminal_flags |= X86_MMU_PG_G;
         }
-        if (flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0 {
+        if !flags.execute {
             terminal_flags |= X86_MMU_PG_NX;
         }
 
@@ -1373,19 +1369,14 @@ unsafe impl PageTablePolicy for MmuPolicy {
 
     #[inline]
     fn pt_flags_to_mmu_flags(&self, flags: PtFlags, level: PageTableLevel) -> ArchMmuFlags {
-        let mut mmu_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-
-        if (flags & X86_MMU_PG_RW) != 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE;
+        ArchMmuFlags {
+            cache: mmu_cache_flags_from_pat(level, flags),
+            user: (flags & X86_MMU_PG_U) != 0,
+            read: true,
+            write: (flags & X86_MMU_PG_RW) != 0,
+            execute: (flags & X86_MMU_PG_NX) == 0,
+            ..Default::default()
         }
-        if (flags & X86_MMU_PG_U) != 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_USER;
-        }
-        if (flags & X86_MMU_PG_NX) == 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-        }
-
-        mmu_flags | mmu_cache_flags_from_pat(level, flags)
     }
 }
 
@@ -1542,7 +1533,7 @@ unsafe impl PageTablePolicy for EptPolicy {
 
     #[inline]
     fn allowed_flags(&self, flags: ArchMmuFlags) -> bool {
-        (flags & ARCH_MMU_FLAG_PERM_READ) != 0
+        flags.read
     }
 
     #[inline]
@@ -1573,23 +1564,22 @@ unsafe impl PageTablePolicy for EptPolicy {
     fn terminal_flags(&self, _level: PageTableLevel, flags: ArchMmuFlags) -> PtFlags {
         let mut terminal_flags: PtFlags = 0;
 
-        if (flags & ARCH_MMU_FLAG_PERM_READ) != 0 {
+        if flags.read {
             terminal_flags |= X86_EPT_R;
         }
-        if (flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+        if flags.write {
             terminal_flags |= X86_EPT_W;
         }
-        if (flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+        if flags.execute {
             terminal_flags |= X86_EPT_X;
         }
 
-        match flags & ARCH_MMU_FLAG_CACHE_MASK {
-            ARCH_MMU_FLAG_CACHED => terminal_flags |= X86_EPT_WB,
-            ARCH_MMU_FLAG_UNCACHED_DEVICE | ARCH_MMU_FLAG_UNCACHED => {
+        match flags.cache {
+            CachePolicy::Cached => terminal_flags |= X86_EPT_WB,
+            CachePolicy::UncachedDevice | CachePolicy::Uncached => {
                 terminal_flags |= X86_EPT_UC;
             }
-            ARCH_MMU_FLAG_WRITE_COMBINING => terminal_flags |= X86_EPT_WC,
-            _ => panic_unexpected_flags(PtFlags::from(flags)),
+            CachePolicy::WriteCombining => terminal_flags |= X86_EPT_WC,
         }
 
         terminal_flags
@@ -1618,26 +1608,20 @@ unsafe impl PageTablePolicy for EptPolicy {
 
     #[inline]
     fn pt_flags_to_mmu_flags(&self, flags: PtFlags, _level: PageTableLevel) -> ArchMmuFlags {
-        let mut mmu_flags: ArchMmuFlags = 0;
-
-        if (flags & X86_EPT_R) != 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_READ;
-        }
-        if (flags & X86_EPT_W) != 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE;
-        }
-        if (flags & X86_EPT_X) != 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-        }
-
-        match flags & X86_EPT_MEMORY_TYPE_MASK {
-            X86_EPT_WB => mmu_flags |= ARCH_MMU_FLAG_CACHED,
-            X86_EPT_UC => mmu_flags |= ARCH_MMU_FLAG_UNCACHED,
-            X86_EPT_WC => mmu_flags |= ARCH_MMU_FLAG_WRITE_COMBINING,
+        let cache = match flags & X86_EPT_MEMORY_TYPE_MASK {
+            X86_EPT_WB => CachePolicy::Cached,
+            X86_EPT_UC => CachePolicy::Uncached,
+            X86_EPT_WC => CachePolicy::WriteCombining,
             _ => panic_unexpected_flags(flags),
-        }
+        };
 
-        mmu_flags
+        ArchMmuFlags {
+            cache,
+            read: (flags & X86_EPT_R) != 0,
+            write: (flags & X86_EPT_W) != 0,
+            execute: (flags & X86_EPT_X) != 0,
+            ..Default::default()
+        }
     }
 }
 
@@ -1726,7 +1710,7 @@ unsafe impl PageTablePolicy for NptPolicy {
 
     #[inline]
     fn allowed_flags(&self, flags: ArchMmuFlags) -> bool {
-        (flags & ARCH_MMU_FLAG_PERM_READ) != 0
+        flags.read
     }
 
     #[inline]
@@ -1762,10 +1746,10 @@ unsafe impl PageTablePolicy for NptPolicy {
         // meaningless for per-ASID nested translations and is intentionally left clear.
         let mut terminal_flags: PtFlags = X86_MMU_PG_U;
 
-        if (flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+        if flags.write {
             terminal_flags |= X86_MMU_PG_RW;
         }
-        if (flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0 {
+        if !flags.execute {
             terminal_flags |= X86_MMU_PG_NX;
         }
 
@@ -1793,18 +1777,15 @@ unsafe impl PageTablePolicy for NptPolicy {
 
     #[inline]
     fn pt_flags_to_mmu_flags(&self, flags: PtFlags, level: PageTableLevel) -> ArchMmuFlags {
-        // Omit `ARCH_MMU_FLAG_PERM_USER` even though `X86_MMU_PG_U` is unconditionally set in
+        // Omit `ArchMmuFlags::user` even though `X86_MMU_PG_U` is unconditionally set in
         // hardware NPT entries so `ArchVmAspace::query()` round-trips mapped flags cleanly.
-        let mut mmu_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ;
-
-        if (flags & X86_MMU_PG_RW) != 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE;
+        ArchMmuFlags {
+            cache: mmu_cache_flags_from_pat(level, flags),
+            read: true,
+            write: (flags & X86_MMU_PG_RW) != 0,
+            execute: (flags & X86_MMU_PG_NX) == 0,
+            ..Default::default()
         }
-        if (flags & X86_MMU_PG_NX) == 0 {
-            mmu_flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-        }
-
-        mmu_flags | mmu_cache_flags_from_pat(level, flags)
     }
 }
 
@@ -2788,7 +2769,7 @@ impl X86ArchVmAspace {
         _end: VAddr,
         _align: usize,
         _size: usize,
-        _mmu_flags: ArchMmuFlags,
+        _mmu_flags: Option<ArchMmuFlags>,
     ) -> VAddr {
         self.canary.assert();
         VAddr(page::round_up(base.0))
@@ -3523,7 +3504,7 @@ mod tests {
                 aspace.map(
                     VAddr(TEST_VIRTUAL_ADDRESS),
                     &[pa],
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ArchMmuFlags { read: true, write: true, ..Default::default() },
                     ExistingEntryAction::Error,
                 )
             });
@@ -3700,7 +3681,7 @@ mod tests {
         for addr in (base..end).step_by(page::SIZE) {
             let res = kernel_arch_aspace.query(addr);
             if let Ok((_paddr, mmu_flags)) = res {
-                expect_eq!(0, mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE);
+                expect_false!(mmu_flags.execute);
             } else {
                 expect_err!(res, Status::NOT_FOUND);
             }
@@ -4106,8 +4087,8 @@ mod tests {
 
         expect_false!(NptPolicy::SUPPORTS_UNIFIED);
         expect_eq!(PageTableLevel::Pml4L as u8, npt.top_level() as u8);
-        expect_true!(npt.allowed_flags(ARCH_MMU_FLAG_PERM_READ));
-        expect_false!(npt.allowed_flags(ARCH_MMU_FLAG_PERM_WRITE));
+        expect_true!(npt.allowed_flags(ArchMmuFlags { read: true, ..Default::default() }));
+        expect_false!(npt.allowed_flags(ArchMmuFlags { write: true, ..Default::default() }));
 
         expect_true!(npt.supports_page_size(PageTableLevel::PdL));
         expect_eq!(supports_huge_pages(), npt.supports_page_size(PageTableLevel::PdpL));
@@ -4150,23 +4131,23 @@ mod tests {
         expect_eq!(0u64, interm & (X86_MMU_PG_PS | X86_MMU_PG_G));
 
         let perms = [
-            ARCH_MMU_FLAG_PERM_READ,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ArchMmuFlags { read: true, ..Default::default() },
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
+            ArchMmuFlags { read: true, execute: true, ..Default::default() },
+            ArchMmuFlags { read: true, write: true, execute: true, ..Default::default() },
         ];
         let caches = [
-            (ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_CACHED),
-            (ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED),
-            (ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_UNCACHED),
-            (ARCH_MMU_FLAG_WRITE_COMBINING, ARCH_MMU_FLAG_WRITE_COMBINING),
+            (CachePolicy::Cached, CachePolicy::Cached),
+            (CachePolicy::Uncached, CachePolicy::Uncached),
+            (CachePolicy::UncachedDevice, CachePolicy::Uncached),
+            (CachePolicy::WriteCombining, CachePolicy::WriteCombining),
         ];
         let levels = [PageTableLevel::PtL, PageTableLevel::PdL, PageTableLevel::PdpL];
 
         for level in levels {
             for perm in perms {
                 for (cache_in, cache_expected) in caches {
-                    let flags = perm | cache_in;
+                    let flags = ArchMmuFlags { cache: cache_in, ..perm };
                     let pte = npt.terminal_flags(level, flags);
 
                     // Mandatory U/S on every NPT PTE; never G.
@@ -4174,20 +4155,17 @@ mod tests {
                     expect_eq!(0u64, pte & X86_MMU_PG_G);
 
                     // RW and NX match requested permissions.
-                    expect_eq!((perm & ARCH_MMU_FLAG_PERM_WRITE) != 0, (pte & X86_MMU_PG_RW) != 0);
-                    expect_eq!(
-                        (perm & ARCH_MMU_FLAG_PERM_EXECUTE) == 0,
-                        (pte & X86_MMU_PG_NX) != 0
-                    );
+                    expect_eq!(perm.write, (pte & X86_MMU_PG_RW) != 0);
+                    expect_eq!(!perm.execute, (pte & X86_MMU_PG_NX) != 0);
 
-                    // PAT bits match MmuPolicy with PERM_USER set.
-                    let mmu_pte = mmu.terminal_flags(level, flags | ARCH_MMU_FLAG_PERM_USER);
+                    // PAT bits match MmuPolicy with `ArchMmuFlags::user` set.
+                    let mmu_pte = mmu.terminal_flags(level, ArchMmuFlags { user: true, ..flags });
                     expect_eq!(mmu_pte, pte);
 
-                    // Query round-trip omits ARCH_MMU_FLAG_PERM_USER and preserves exact flags.
+                    // Query round-trip omits `ArchMmuFlags::user` and preserves exact flags.
                     let round_trip = npt.pt_flags_to_mmu_flags(pte, level);
-                    expect_eq!(0, round_trip & ARCH_MMU_FLAG_PERM_USER);
-                    expect_eq!(perm | cache_expected, round_trip);
+                    expect_false!(round_trip.user);
+                    expect_true!(ArchMmuFlags { cache: cache_expected, ..perm } == round_trip);
                 }
             }
         }
@@ -4195,11 +4173,12 @@ mod tests {
         // Splitting 2 MiB large pages clears `PS`, relocates `LARGE_PAT` -> `PTE_PAT`, preserves
         // `U/S`/`RW`/`NX`, keeps `G` clear, and round-trips cleanly at `PtL`.
         for (cache_flag, expect_pat) in [
-            (ARCH_MMU_FLAG_WRITE_COMBINING, true),
-            (ARCH_MMU_FLAG_CACHED, false),
-            (ARCH_MMU_FLAG_UNCACHED, false),
+            (CachePolicy::WriteCombining, true),
+            (CachePolicy::Cached, false),
+            (CachePolicy::Uncached, false),
         ] {
-            let expected = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | cache_flag;
+            let expected =
+                ArchMmuFlags { cache: cache_flag, read: true, write: true, ..Default::default() };
             let large = npt.terminal_flags(PageTableLevel::PdL, expected) | X86_MMU_PG_PS;
             expect_eq!(expect_pat, (large & X86_MMU_PG_LARGE_PAT) != 0);
             let split = npt.split_flags(PageTableLevel::PdL, large);
@@ -4209,13 +4188,13 @@ mod tests {
             expect_true!((split & X86_MMU_PG_RW) != 0);
             expect_true!((split & X86_MMU_PG_NX) != 0);
             expect_eq!(0u64, split & X86_MMU_PG_G);
-            expect_eq!(expected, npt.pt_flags_to_mmu_flags(split, PageTableLevel::PtL));
+            expect_true!(expected == npt.pt_flags_to_mmu_flags(split, PageTableLevel::PtL));
         }
 
         // Splitting a 1 GiB huge page keeps PS and LARGE_PAT intact for child 2 MiB entries.
         let huge_wc = npt.terminal_flags(
             PageTableLevel::PdpL,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_WRITE_COMBINING,
+            ArchMmuFlags { cache: CachePolicy::WriteCombining, read: true, ..Default::default() },
         ) | X86_MMU_PG_PS;
         let split_2m = npt.split_flags(PageTableLevel::PdpL, huge_wc);
         expect_eq!(huge_wc, split_2m);
@@ -4312,8 +4291,7 @@ mod tests {
                     guest_pt.destroy(VAddr(0), TEST_SIZE);
                 }
             });
-            let rw_cached =
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+            let rw_cached = ArchMmuFlags { read: true, write: true, ..Default::default() };
             // SAFETY: `guest_pt` is initialized, non-unified, and local/inactive in the booted
             // kernel (CPL 0 after MMU init); `pa_a` and `pa_b` are valid PMM pages owned by this
             // test; and `[HIGH_GPA_VADDR, HIGH_GPA_VADDR + 8 KiB)` lies within `[0, TEST_SIZE)`.
@@ -4330,7 +4308,7 @@ mod tests {
                 // SAFETY: `guest_pt` is initialized, non-unified, and `va` is in `[0, TEST_SIZE)`.
                 let (got_pa, got_flags) = unwrap_ok!(unsafe { guest_pt.query_vaddr(va) });
                 expect_eq!(expected_pa.0, got_pa.0);
-                expect_eq!(rw_cached, got_flags);
+                expect_true!(rw_cached == got_flags);
             }
             let get_inv = || match kind {
                 PageTableKind::Npt => NPT_TLB_INVALIDATIONS.sum_across_all_cpus(),
@@ -4403,12 +4381,15 @@ mod tests {
         });
 
         // Map a 4 KiB page and inspect every hardware PTE level for mandatory U/S and no G.
-        let single_flags = ARCH_MMU_FLAG_PERM_READ
-            | ARCH_MMU_FLAG_PERM_WRITE
-            | ARCH_MMU_FLAG_PERM_EXECUTE
-            | ARCH_MMU_FLAG_UNCACHED;
-        let ro_cached = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_CACHED;
-        let rw_cached = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        let single_flags = ArchMmuFlags {
+            cache: CachePolicy::Uncached,
+            read: true,
+            write: true,
+            execute: true,
+            ..Default::default()
+        };
+        let ro_cached = ArchMmuFlags { read: true, ..Default::default() };
+        let rw_cached = ArchMmuFlags { read: true, write: true, ..Default::default() };
         // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel
         // (CPL 0 after MMU init); `pa` is a valid pinned VMO page; `1 * page::SIZE` does not
         // overflow; and `[SINGLE_VADDR, SINGLE_VADDR + 4 KiB)` lies within `[0, TEST_SIZE)`.
@@ -4428,11 +4409,11 @@ mod tests {
             /*expect_unaccessed=*/ false,
         ));
 
-        // Verify query round-trip omits ARCH_MMU_FLAG_PERM_USER.
+        // Verify query round-trip omits `ArchMmuFlags::user`.
         // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
         let (q_pa, q_flags) = unwrap_ok!(unsafe { pt.query_vaddr(SINGLE_VADDR) });
         expect_eq!(pa.0, q_pa.0);
-        expect_eq!(single_flags, q_flags);
+        expect_true!(single_flags == q_flags);
 
         // Exercise `harvest_accessed` at `PtL`: clearing `X86_MMU_PG_A` must preserve `U/S`,
         // permissions, and PAT bits while keeping `G` clear and bumping `NPT_TLB_INVALIDATIONS`.
@@ -4473,7 +4454,7 @@ mod tests {
         // SAFETY: `pt` is initialized, non-unified, and `SINGLE_VADDR` is in `[0, TEST_SIZE)`.
         let (q_pa2, q_flags2) = unwrap_ok!(unsafe { pt.query_vaddr(SINGLE_VADDR) });
         expect_eq!(pa.0, q_pa2.0);
-        expect_eq!(ro_cached, q_flags2);
+        expect_true!(ro_cached == q_flags2);
         // SAFETY: `pt` is initialized (non-zero `phys()`), non-destroyed, non-unified, local, and
         // inactive with no concurrent walker or mutator.
         let protected_pt = unwrap_some!(unsafe { walk_pt::<4>(&pt, SINGLE_VADDR) });
@@ -4492,7 +4473,8 @@ mod tests {
 
         // Map a 2 MiB write-combining large page on unowned synthetic `LARGE_PADDR`, harvest its
         // `PdL` accessed bit, then split it via `protect_pages` on page 0.
-        let wc_ro = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_WRITE_COMBINING;
+        let wc_ro =
+            ArchMmuFlags { cache: CachePolicy::WriteCombining, read: true, ..Default::default() };
         // SAFETY: `pt` is initialized, non-unified, and local/inactive in the booted kernel (CPL 0
         // after MMU init); `[LARGE_VADDR, LARGE_VADDR + 2 MiB)` lies within `[0, TEST_SIZE)`.
         // Per `X86PageTable::map_pages_contiguous`'s inactive-table contract, `LARGE_PADDR` is an
@@ -4551,7 +4533,7 @@ mod tests {
             // SAFETY: `pt` is initialized, non-unified, and `va` is in `[0, TEST_SIZE)`.
             let (got_pa, got_flags) = unwrap_ok!(unsafe { pt.query_vaddr(va) });
             expect_eq!(expected_pa.0, got_pa.0);
-            expect_eq!(expected_flags, got_flags);
+            expect_true!(expected_flags == got_flags);
         }
 
         // Directly inspect the split 4 KiB PTE at untouched even index `2` (bit 12 == 0 in
@@ -4606,7 +4588,7 @@ mod tests {
             let (got_pa, got_flags) =
                 unwrap_ok!(unsafe { pt.query_vaddr(VAddr(HUGE_VADDR.0 + huge_inner_off)) });
             expect_eq!(HUGE_PADDR.0 + huge_inner_off, got_pa.0);
-            expect_eq!(wc_ro, got_flags);
+            expect_true!(wc_ro == got_flags);
 
             // Split the 1 GiB `PdpL` entry into 512 2 MiB `PdL` entries by protecting the first
             // 2 MiB slice.
@@ -4656,7 +4638,7 @@ mod tests {
                 let (got_pa, got_flags) =
                     unwrap_ok!(unsafe { pt.query_vaddr(VAddr(HUGE_VADDR.0 + off)) });
                 expect_eq!(HUGE_PADDR.0 + off, got_pa.0);
-                expect_eq!(expected_flags, got_flags);
+                expect_true!(expected_flags == got_flags);
             }
 
             // Unmap the entire 1 GiB range and verify invalidation count increment and `NOT_FOUND`.
@@ -4759,7 +4741,7 @@ mod tests {
             // and `ARCH_UNMAP_OPTION_NONE` does not harvest.
             let _ = unsafe { aspace.unmap(VAddr(0), 1, ARCH_UNMAP_OPTION_NONE) };
         });
-        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        let flags = ArchMmuFlags { read: true, write: true, ..Default::default() };
         // SAFETY: `aspace` is initialized, non-unified, and local/inactive in the booted kernel
         // (CPL 0 after MMU init); `pa` is a valid PMM page owned by this test; and
         // `[0, page::SIZE)` lies within `[0, TEST_GUEST_SIZE)`.
@@ -4767,7 +4749,7 @@ mod tests {
 
         let (got_pa, got_flags) = unwrap_ok!(aspace.query(VAddr(0)));
         expect_eq!(pa.0, got_pa.0);
-        expect_eq!(flags, got_flags);
+        expect_true!(flags == got_flags);
 
         let npt_inv_before_unmap = NPT_TLB_INVALIDATIONS.sum_across_all_cpus();
         let ept_inv_before_unmap = EPT_TLB_INVALIDATIONS.sum_across_all_cpus();
@@ -4894,9 +4876,13 @@ mod tests {
         const TEST_SIZE: usize = 4 * page::SIZE;
         const TEST_ADDR: VAddr = VAddr(page::SIZE);
         const RW_CACHED: ArchMmuFlags =
-            ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
-        const RW_UNCACHED: ArchMmuFlags =
-            ARCH_MMU_FLAG_UNCACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
+        const RW_UNCACHED: ArchMmuFlags = ArchMmuFlags {
+            read: true,
+            write: true,
+            cache: CachePolicy::Uncached,
+            ..ArchMmuFlags::new()
+        };
 
         // SAFETY: `test_paf` is `None` (default PMM allocator).
         stack_pin_init!(let pt = unsafe { X86PageTable::new_init(TestEptPolicy::new(), None) });
@@ -5044,7 +5030,7 @@ mod tests {
             }
         });
 
-        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        let flags = ArchMmuFlags { read: true, write: true, ..Default::default() };
         // SAFETY: `pt` is initialized, non-unified, and local in the booted kernel (CPL 0 with
         // `CR4.PGE == 1`); `VADDR_PDP1_ANCHOR` is canonical; and `pa_anchor` is owned by this test.
         assert_ok!(unsafe {
@@ -5304,7 +5290,7 @@ mod tests {
             }
         });
 
-        let flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_CACHED;
+        let flags = ArchMmuFlags { read: true, write: true, ..Default::default() };
         // SAFETY: `pt` is initialized, non-unified, and local in the booted kernel (CPL 0 with
         // `CR4.PGE == 1`); `VADDR_PD1` is canonical; and `pa_0` is owned by this test.
         assert_ok!(unsafe { pt.map_pages(VADDR_PD1, &[pa_0], flags, ExistingEntryAction::Error) });
@@ -5480,10 +5466,8 @@ mod tests {
         // SAFETY: Fresh pinned user aspace with initialized, disjoint `shared` and `restricted`.
         assert_ok!(unsafe { unified.init_unified(&shared, &restricted) });
 
-        let exec_flags = ARCH_MMU_FLAG_PERM_USER
-            | ARCH_MMU_FLAG_PERM_READ
-            | ARCH_MMU_FLAG_PERM_EXECUTE
-            | ARCH_MMU_FLAG_CACHED;
+        let exec_flags =
+            ArchMmuFlags { user: true, read: true, execute: true, ..Default::default() };
         // SAFETY: `restricted` is initialized and non-unified, `RESTRICTED_VADDR` lies within its
         // bounds, and `restricted_pa` is a valid PMM page owned by this test.
         assert_ok!(unsafe {

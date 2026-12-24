@@ -1022,20 +1022,10 @@ mod tests {
         ArchExceptionContext, Iframe, arch_fill_in_exception_context, cause_to_string,
         format_iframe,
     };
+    use fbl::StringBuffer;
     use unittest::{assert_eq, assert_true};
     use zerocopy::FromZeros;
     use zx_types::zx_exception_report_t;
-
-    struct TestBuffer {
-        written: usize,
-    }
-
-    impl core::fmt::Write for TestBuffer {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            self.written += s.len();
-            Ok(())
-        }
-    }
 
     /// Test scause code decoding to descriptive strings.
     #[test]
@@ -1056,9 +1046,9 @@ mod tests {
     #[test]
     fn test_format_iframe() {
         let frame = Iframe::default();
-        let mut buf = TestBuffer { written: 0 };
+        let mut buf = StringBuffer::<128>::new();
         assert_true!(format_iframe(&mut buf, &frame).is_ok());
-        assert_true!(buf.written > 100);
+        assert_true!(buf.len() > 100);
     }
 
     /// Test exception context filling into exception report.

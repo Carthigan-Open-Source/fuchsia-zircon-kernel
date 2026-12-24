@@ -14,6 +14,7 @@
 namespace memalloc {
 
 static_assert(std::is_trivially_destructible_v<PoolIteratorState>);
+static_assert(std::is_trivially_destructible_v<Pool::List::iterator>);
 
 extern "C" {
 
@@ -21,17 +22,38 @@ void cpp_new_pool(Pool* pool) { new (pool) Pool(); }
 
 void cpp_destroy_pool(Pool* pool) { pool->~Pool(); }
 
-void cpp_new_range_iteration_context(Range* ranges, size_t size,
-                                     internal::RangeIterationContext* out) {
-  new (out) internal::RangeIterationContext(std::span<Range>(ranges, size));
+void cpp_list_cursor_front(Pool::List* list, Pool::List::iterator* out) {
+  new (out) Pool::List::iterator(list->begin());
 }
 
-bool cpp_pool_init(Pool* pool, internal::RangeIterationContext* state, size_t state_count,
-                   uint64_t default_min_addr, uint64_t default_max_addr) {
-  return pool
-      ->InitInternal(std::span<internal::RangeIterationContext>(state, state_count),
-                     default_min_addr, default_max_addr)
-      .is_ok();
+Pool::Node* cpp_list_cursor_get(const Pool::List::iterator* cursor) {
+  return static_cast<Pool::Node*>(cursor->CopyPointer());
+}
+
+void cpp_list_cursor_move_next(Pool::List::iterator* cursor) { ++(*cursor); }
+
+void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator* cursor,
+                                   Pool::Node* node) {
+  list->insert(*cursor, node);
+}
+
+void cpp_list_cursor_insert_after(Pool::List* list, const Pool::List::iterator* cursor,
+                                  Pool::Node* node) {
+  list->insert_after(*cursor, node);
+}
+
+Pool::Node* cpp_list_pop_back(Pool::List* list) {
+  return static_cast<Pool::Node*>(list->pop_back());
+}
+
+void cpp_list_push_back(Pool::List* list, Pool::Node* node) { list->push_back(node); }
+
+void cpp_pool_access_callback(Pool* pool, uint64_t addr, uint64_t size) {
+  pool->AccessCallbackInternal(addr, size);
+}
+
+uint8_t* cpp_pool_bookkeeping_pointer(Pool* pool, uint64_t addr, uint64_t size) {
+  return reinterpret_cast<uint8_t*>(pool->BookkeepingPointerInternal(addr, size));
 }
 
 bool cpp_pool_empty(const Pool* pool) { return pool->empty(); }

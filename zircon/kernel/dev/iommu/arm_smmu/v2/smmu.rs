@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use debug::dprintf;
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    NameArray, Recyclable, RefPtr, TrackingSize, pin_make_ref_counted,
+    NameArray, Recyclable, RefPtr, StringBuffer, TrackingSize, pin_make_ref_counted,
 };
 use kalloc::Box;
 use kalloc::prelude::*;
@@ -239,12 +239,12 @@ impl FaultBufferLock {
 #[cfg(not(is_kernel))]
 ksync::declare_singleton_lock!(FaultBufferLock, SmmuRawMutex);
 
-/// Size in bytes of the global buffer used to render context fault reports.
+/// Maximum length in bytes of a context fault report. A longer one is truncated.
 const FAULT_BUFFER_LEN: usize = 1024;
 
-/// Global buffer used to render a context fault report before printing it in one piece.
+/// Global buffer used to render a context fault report before printing it.
 struct FaultBuffer {
-    buf: core::cell::UnsafeCell<[u8; FAULT_BUFFER_LEN]>,
+    buf: core::cell::UnsafeCell<StringBuffer<{ FAULT_BUFFER_LEN + 1 }>>,
 }
 
 // SAFETY: Access to `FaultBuffer` is synchronized via `FaultBufferLock`.
@@ -252,13 +252,13 @@ unsafe impl Sync for FaultBuffer {}
 
 impl FaultBuffer {
     const fn new() -> Self {
-        Self { buf: core::cell::UnsafeCell::new([0u8; FAULT_BUFFER_LEN]) }
+        Self { buf: core::cell::UnsafeCell::new(StringBuffer::new()) }
     }
 
     fn get_mut<'a>(
         &'a self,
         _token: &'a mut LockToken<'_, FaultBufferLock>,
-    ) -> &'a mut [u8; FAULT_BUFFER_LEN] {
+    ) -> &'a mut StringBuffer<{ FAULT_BUFFER_LEN + 1 }> {
         // SAFETY: Synchronized by the mutable `LockToken` for `FaultBufferLock`, which is borrowed
         // for as long as the returned reference is live.
         unsafe { &mut *self.buf.get() }
@@ -266,38 +266,6 @@ impl FaultBuffer {
 }
 
 static FAULT_BUFFER: FaultBuffer = FaultBuffer::new();
-
-/// `core::fmt::Write` adapter which renders into a fixed byte buffer, silently truncating (on a
-/// character boundary) once the buffer is full.
-struct FaultReportWriter<'a> {
-    buf: &'a mut [u8],
-    len: usize,
-}
-
-impl<'a> FaultReportWriter<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
-        Self { buf, len: 0 }
-    }
-
-    fn as_str(&self) -> &str {
-        // SAFETY: `write_str` only ever appends whole UTF-8 characters to `self.buf[..self.len]`.
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
-    }
-}
-
-impl core::fmt::Write for FaultReportWriter<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let avail = self.buf.len() - self.len;
-        let mut to_copy = s.len().min(avail);
-        // Never split a multi-byte character when truncating.
-        while !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
 
 /// The cookie registered with the interrupt controller for one global or context interrupt
 /// vector: which SMMU the vector belongs to, and its index in that SMMU's vector table.
@@ -3084,16 +3052,15 @@ impl SmmuV2 {
 
         {
             // Render our report into the global fault buffer while holding the global fault buffer
-            // lock, then emit it with a single console write so that the lines of one report
-            // cannot be interleaved with other output. Sharing a global fault buffer allows us to
-            // render the string without needing a large stack allocation.
+            // lock, then print it. Sharing a global fault buffer allows us to render the string
+            // without needing a large stack allocation.
             //
             // It is assumed that systems will not be taking large numbers of concurrent SMMU
             // faults, meaning that this lock should never be anything resembling a significant
             // choke point.
             ksync::lock!(let mut fault_guard = FaultBufferLock::lock());
-            let mut f =
-                FaultReportWriter::new(FAULT_BUFFER.get_mut(fault_guard.as_mut().token_mut()));
+            let f = FAULT_BUFFER.get_mut(fault_guard.as_mut().token_mut());
+            f.clear();
 
             let yes_no = |flag: u32| if flag != 0 { "yes" } else { "no" };
             let _ = writeln!(
@@ -3137,7 +3104,7 @@ impl SmmuV2 {
                 );
             }
 
-            SmmuEnv::print_driver_oops_report(f.as_str());
+            SmmuEnv::print_driver_oops_report(f.valid_utf8_prefix());
         }
     }
 
@@ -4129,37 +4096,5 @@ impl SmmuV2 {
     }
 }
 
-/// Stack-allocated buffer for formatting register dump tags and fault lines in `no_std`.
-pub(crate) struct TagBuf {
-    buf: [u8; 160],
-    len: usize,
-}
-
-impl TagBuf {
-    pub(crate) const fn new() -> Self {
-        Self { buf: [0u8; 160], len: 0 }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.len = 0;
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        // SAFETY: `write_str` only appends valid UTF-8 bytes into `self.buf[..self.len]`.
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
-    }
-}
-
-impl core::fmt::Write for TagBuf {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let bytes = s.as_bytes();
-        let avail = self.buf.len().saturating_sub(self.len);
-        let mut to_copy = bytes.len().min(avail);
-        while !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&bytes[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
+/// Buffer for formatting register dump tags and fault lines, of up to 160 bytes.
+pub(crate) type TagBuf = StringBuffer<161>;

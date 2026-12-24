@@ -10,4 +10,4 @@
 
 mod depth_printer;
 
-pub use depth_printer::{ConsoleSink, DepthPrinter};
+pub use depth_printer::DepthPrinter;

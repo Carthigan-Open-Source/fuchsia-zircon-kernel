@@ -461,7 +461,7 @@ mod tests {
         MappingsOnly, VmAddressRegionEnumerator, VmAddressRegionEnumeratorType, VmarsAndMappings,
     };
     use crate::kernel::types::VAddr;
-    use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_READ;
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_address_region::{
@@ -563,7 +563,7 @@ mod tests {
                         vmar::flag::CAN_MAP_READ | vmar::flag::SPECIFIC,
                         VmObjectPaged::into_vm_object(vmo.clone()),
                         0,
-                        ARCH_MMU_FLAG_PERM_READ,
+                        ArchMmuFlags { read: true, ..Default::default() },
                     )?;
                 } else {
                     vmar.create_sub_vmar(

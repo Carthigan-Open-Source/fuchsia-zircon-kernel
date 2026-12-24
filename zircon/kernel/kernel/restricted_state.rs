@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::arch_rs::ArchSavedNormalState;
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
@@ -56,7 +56,7 @@ fn create_vmo_mapping() -> Result<VmoMapping, Status> {
         VmAspace::kernel_aspace().root_vmar().expect("kernel aspace root VMAR must be initialized");
 
     let base_vmo = VmObjectPaged::into_vm_object(vmo.clone());
-    let arch_mmu_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+    let arch_mmu_flags = ArchMmuFlags { read: true, write: true, ..Default::default() };
 
     let map_result = kernel_vmar
         .create_vm_mapping_no_overwrite(0, STATE_VMO_SIZE, 0, 0, base_vmo, 0, arch_mmu_flags)

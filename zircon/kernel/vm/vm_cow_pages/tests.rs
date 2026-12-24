@@ -249,6 +249,7 @@ mod vm_cow_pages_rs {
                         1,
                         deferred.as_mut(),
                         page_req.as_ref(),
+                        None,
                     )
                 });
                 expect_true!(owned.writable);
@@ -272,7 +273,13 @@ mod vm_cow_pages_rs {
                 // of `vmo` itself above, runs no raw traversal of its page list and holds no
                 // reference into it.
                 let readable = unwrap_ok!(unsafe {
-                    cursor.as_mut().require_page(false, 1, deferred.as_mut(), page_req.as_ref())
+                    cursor.as_mut().require_page(
+                        false,
+                        1,
+                        deferred.as_mut(),
+                        page_req.as_ref(),
+                        None,
+                    )
                 });
                 expect_false!(readable.writable);
             }

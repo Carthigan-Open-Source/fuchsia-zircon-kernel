@@ -5,10 +5,8 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_RWX_MASK, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE,
     ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_HARVEST, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags,
-    ArchVmAspace, ExistingEntryAction,
+    ArchVmAspace, CachePolicy, ExistingEntryAction,
 };
 use super::attribution::AttributionCounts;
 use super::fault::{self, flag as pf_flag};
@@ -34,9 +32,9 @@ use crate::kernel::types::{PAddr, VAddr};
 use crate::ksync_kernel::CriticalMutexOrderedPolicy;
 use crate::ktrace::ArgValue;
 use ::page as kernel_page;
-use bitflags::bitflags;
 use core::cell::{Cell, UnsafeCell};
 use core::cmp::{max, min};
+use core::fmt::Write;
 use core::hint;
 use core::marker::PhantomPinned;
 use core::mem::{self, ManuallyDrop, MaybeUninit, offset_of};
@@ -44,6 +42,7 @@ use core::ops::Deref;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, Ordering};
+use debug::dprintf::KernelConsoleWriter;
 use debug::{ltracef, tracef};
 use fbl::{BoundedVec, Canary, HasRefCount, Recyclable, RefCounted, RefPtr, UninitRecyclable};
 use kalloc::AllocError;
@@ -73,15 +72,6 @@ pub struct FlagsRange {
     pub mmu_flags: ArchMmuFlags,
     /// The end of the region.
     pub region_top: u64,
-}
-
-bitflags! {
-    #[repr(transparent)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct UnmapOptions: u8 {
-        const ONLY_HAS_ZERO_PAGES = 1 << 0;
-        const HARVEST = 1 << 1;
-    }
 }
 
 /// Whether `VmMapping::destroy_locked_object` unmaps the mapping from the arch aspace.
@@ -151,10 +141,6 @@ pub struct VmMapping {
     /// `Some` while the mapping's state is `LifeCycleState::NotReady` or `LifeCycleState::Alive`.
     object: ManuallyDrop<UnsafeCell<Option<RefPtr<VmObject>>>>,
     object_offset: u64,
-    /// Pointer to a `CurrentlyFaulting` object if the mapping is presently handling a page fault.
-    /// This is protected specifically by the `object` lock so that `aspace_unmap_locked_object` can
-    /// inspect it.
-    currently_faulting: KCell<Option<NonNull<CurrentlyFaulting<'static>>>, VmObjectLockClass>,
     /// This can be read with either lock held, but requires both locks to write it.
     rest_protection_ranges: UnsafeCell<ProtectionRanges>,
     /// Makes `VmMapping` `!Unpin`, as no other field does.
@@ -316,9 +302,9 @@ impl ProtectionRangesCursorMut<'_> {
 }
 
 #[inline]
-fn map_insert_error(err: InsertError<ArchMmuFlags>) -> Status {
+fn map_insert_error(err: InsertError) -> Status {
     hint::cold_path();
-    debug_assert!(matches!(err, InsertError::OutOfMemory(_)));
+    debug_assert!(matches!(err, InsertError::OutOfMemory));
     Status::NO_MEMORY
 }
 
@@ -411,7 +397,6 @@ impl VmMapping {
             // A new mapping is `NotReady` and has an object.
             object: ManuallyDrop::new(UnsafeCell::new(Some(vmo))),
             object_offset: vmo_offset,
-            currently_faulting: KCell::new(None),
             rest_protection_ranges: UnsafeCell::new(ranges()),
             _pin: PhantomPinned,
         })
@@ -648,30 +633,6 @@ impl VmMapping {
         self.object_reset.load(Ordering::Relaxed)
     }
 
-    fn currently_faulting<'s>(
-        &'s self,
-        token: &LockToken<'_, VmObjectLockClass>,
-    ) -> Option<NonNull<CurrentlyFaulting<'s>>> {
-        // SAFETY: The object lock is held.
-        let faulting = *unsafe { self.currently_faulting.get(token) };
-        faulting.map(NonNull::cast::<CurrentlyFaulting<'s>>)
-    }
-
-    /// # Safety
-    ///
-    /// `faulting` is `None`, or points to a `CurrentlyFaulting` for this mapping that stays live
-    /// and is not moved until `currently_faulting` is next set. Until then, the object lock stays
-    /// held, no `&mut` to it exists, and it is not written except through its `Cell` fields.
-    unsafe fn set_currently_faulting(
-        &self,
-        token: &mut LockToken<'_, VmObjectLockClass>,
-        faulting: Option<NonNull<CurrentlyFaulting<'_>>>,
-    ) {
-        // SAFETY: The object lock is held.
-        *unsafe { self.currently_faulting.get_mut(token) } =
-            faulting.map(NonNull::cast::<CurrentlyFaulting<'static>>);
-    }
-
     /// Returns the underlying VMO backing this mapping while the `aspace` lock is held, or `None`
     /// if the mapping is `LifeCycleState::Dead`.
     pub(super) fn vmo_locked(
@@ -795,26 +756,35 @@ impl VmMapping {
         Some((VAddr(base), virtual_len))
     }
 
+    /// The checks of `aspace_unmap_locked_object`, for a mapping that skips the unmap. They are
+    /// only for debug builds, the canary too, so that the skip adds no code to a release build.
+    #[inline(always)]
+    pub(super) fn debug_assert_unmap_skipped_locked_object(
+        &self,
+        token: &LockToken<'_, VmObjectLockClass>,
+    ) {
+        debug_assert!(self.canary.valid());
+        debug_assert!(self.state_locked_object(token) == LifeCycleState::Alive);
+        // SAFETY: The object lock is held, so the pointer is not modified.
+        debug_assert!(unsafe { (*self.object.get()).is_some() });
+    }
+
     /// Unmap any pages that map the passed in vmo range from the arch aspace.
     /// May not intersect with this range.
-    /// If `UnmapOptions::ONLY_HAS_ZERO_PAGES` is set in `options` then the caller is asserting that
-    /// it knows that any mappings in the region will only be for the shared zero page.
     ///
     /// # Safety
     ///
     /// This mapping is in its VMO's mapping list, `offset` and `len` are page aligned, and nothing
     /// may access the pages that map `[offset, offset + len)` of the VMO in this mapping, or the
     /// rest of any large page they partly cover, in a way that relies on them staying mapped, and
-    /// no Rust reference into that memory may be live. If `UnmapOptions::ONLY_HAS_ZERO_PAGES` is
-    /// set in `options`, any mappings of that range only map the shared zero page. If
-    /// `UnmapOptions::HARVEST` is set in `options`, any pages mapped in that range are valid
-    /// PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`.
+    /// no Rust reference into that memory may be live. If `harvest` is true, any pages mapped in
+    /// that range are valid PMM-managed `VmPage`s eligible for `PageQueues::mark_accessed`.
     pub(super) unsafe fn aspace_unmap_locked_object(
         &self,
         token: &LockToken<'_, VmObjectLockClass>,
         offset: u64,
         len: u64,
-        options: UnmapOptions,
+        harvest: bool,
     ) {
         self.canary.assert();
 
@@ -833,24 +803,6 @@ impl VmMapping {
         // assert, but cannot be expressed nicely with regular annotations.
         // SAFETY: The object lock is held.
         debug_assert!(unsafe { (*self.object.get()).is_some() });
-
-        // In the case of unmapping known instances of the zero page check if this range intersects
-        // with an in progress fault. If it does we can skip the unmap with the knowledge that the
-        // mapping will be updated later. This is safe since the zero page is, by definition, only
-        // mapped read only, and is never modified so delaying the update of the mapping cannot
-        // cause either any users to see incorrect data, or users to be able to modify an old
-        // mapping.
-        if options.contains(UnmapOptions::ONLY_HAS_ZERO_PAGES)
-            && let Some(currently_faulting) = self.currently_faulting(token)
-        {
-            // SAFETY: `currently_faulting` points to a live `CurrentlyFaulting`, to which no `&mut`
-            // exists and which is not written except through its `Cell` fields while this
-            // reference is live.
-            let currently_faulting = unsafe { currently_faulting.as_ref() };
-            if currently_faulting.unmap_range(offset, len) {
-                return;
-            }
-        }
 
         ltracef!(
             "region {:p} obj_offset {:#x} size {}, offset {:#x} len {:#x}\n",
@@ -872,14 +824,14 @@ impl VmMapping {
         debug_assert!(self.is_faultable_or_dynamic());
 
         let mut aspace_op = aspace.enlarge_arch_unmap();
-        if options.contains(UnmapOptions::HARVEST) {
+        if harvest {
             aspace_op |= ARCH_UNMAP_OPTION_HARVEST;
         }
 
         // SAFETY: `[base, base + new_len)` is part of this mapping and lies within its aspace,
         // nothing relies on it, or on the rest of any large page it partly covers, staying
         // mapped, and no Rust reference into that memory is live. `aspace_op` has
-        // `ARCH_UNMAP_OPTION_HARVEST` only if `options` has `UnmapOptions::HARVEST`, and then any
+        // `ARCH_UNMAP_OPTION_HARVEST` only if `harvest` is true, and then any
         // pages mapped in that range are valid PMM-managed `VmPage`s eligible for
         // `PageQueues::mark_accessed`.
         let status = unsafe {
@@ -961,12 +913,12 @@ impl VmMapping {
             new_len as usize,
             |region_base, region_len, mut mmu_flags| {
                 // If this range doesn't currently support being writable then we can skip.
-                if (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0 {
+                if !mmu_flags.write {
                     return Err(Status::NEXT);
                 }
 
                 // Build new mmu flags without writing.
-                mmu_flags &= !ARCH_MMU_FLAG_PERM_WRITE;
+                mmu_flags.write = false;
 
                 // SAFETY: `region_base` and `region_len` are page aligned, and
                 // `[region_base, region_base + region_len)` is part of this mapping and its
@@ -1174,7 +1126,8 @@ impl VmMapping {
             let mut range_start = base;
 
             loop {
-                let current = it.get().map(|(key, &flags)| (key, flags));
+                // Do not copy the flags here: they are not needed if this is `None`.
+                let current = it.get();
                 // The current range ends at either `last` or just before the next transition
                 // point, whichever is earlier. A transition is after `range_start`, so this
                 // cannot underflow.
@@ -1207,7 +1160,7 @@ impl VmMapping {
                 // Move to the next transition point. `key <= last`, so the range ended just
                 // before `key`.
                 range_start = key;
-                flags = next_flags;
+                flags = *next_flags;
                 it.move_next();
             }
             Ok(())
@@ -1298,28 +1251,28 @@ impl VmMapping {
         /// Outlined slow path for non-empty `rest_protection_ranges`.
         #[cold]
         #[inline(never)]
-        fn flags_range_at_addr_slow(
+        fn flags_range_at_addr_slow<'a>(
             this: &VmMapping,
-            rest_protection_ranges: &ProtectionRanges,
-            first_flags: ArchMmuFlags,
+            rest_protection_ranges: &'a ProtectionRanges,
             va: usize,
-        ) -> FlagsRange {
+        ) -> (Option<&'a ArchMmuFlags>, usize) {
             // Find the last transition at or before `va`, which gives the flags of the range that
             // includes `va`.
             let it = rest_protection_ranges.find_le(va);
-            let flags = match it.get() {
-                Some((_, &flags)) => flags,
-                None => first_flags,
-            };
+            let flags = it.get().map(|(_, flags)| flags);
             // The next transition after it is the end of that range.
             let top = match it.peek_next() {
                 Some((key, _)) => key,
                 None => this.base().0.wrapping_add(this.size()),
             };
-            FlagsRange { mmu_flags: flags, region_top: top as u64 }
+            (flags, top)
         }
 
-        flags_range_at_addr_slow(self, rest_protection_ranges, first_region_arch_mmu_flags(), va)
+        let (flags, top) = flags_range_at_addr_slow(self, rest_protection_ranges, va);
+        FlagsRange {
+            mmu_flags: flags.copied().unwrap_or_else(first_region_arch_mmu_flags),
+            region_top: top as u64,
+        }
     }
 
     /// Helper for protect and unmap.
@@ -1340,10 +1293,10 @@ impl VmMapping {
         // This can never be used to set a WRITE permission since it does not ask the underlying VMO
         // to perform the copy-on-write step. The underlying VMO might also support dirty tracking,
         // which requires write permission faults in order to track pages as dirty when written.
-        assert!((new_arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0);
+        assert!(!new_arch_mmu_flags.write);
         // If not removing all permissions do the protect, otherwise skip straight to unmapping the
         // entire region.
-        if (new_arch_mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) != 0 {
+        if new_arch_mmu_flags.has_access() {
             // SAFETY: The permissions of `[base, base + size)` may be changed to
             // `new_arch_mmu_flags`.
             let status = unsafe {
@@ -1562,9 +1515,9 @@ impl VmMapping {
     ///
     /// `self` is `Alive`. `size` is not zero, `base` and `size` are page aligned,
     /// `[base, base + size)` is within this mapping and may have its permissions changed, and
-    /// `new_arch_mmu_flags` has no cache flags and is valid for this mapping. Nothing may access
-    /// that range, or the rest of any large page it partly covers, in a way that relies on it
-    /// staying mapped, and no Rust reference into that memory may be live.
+    /// `new_arch_mmu_flags` has the `Cached` policy and is valid for this mapping. Nothing may
+    /// access that range, or the rest of any large page it partly covers, in a way that relies on
+    /// it staying mapped, and no Rust reference into that memory may be live.
     pub(super) unsafe fn protect_locked(
         &self,
         aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
@@ -1574,7 +1527,7 @@ impl VmMapping {
     ) -> Result<(), Status> {
         // Assert a few things that should already have been checked by the caller.
         debug_assert!(size != 0 && kernel_page::is_aligned(base) && kernel_page::is_aligned(size));
-        debug_assert!((new_arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) == 0);
+        debug_assert!(new_arch_mmu_flags.cache == CachePolicy::Cached);
         debug_assert!(self.is_valid_mapping_flags(new_arch_mmu_flags));
 
         // SAFETY: This function's `# Safety` requires `self` to be `Alive`.
@@ -1590,7 +1543,7 @@ impl VmMapping {
         // Persist our current caching mode. Every protect region will have the same caching mode so
         // we can acquire this from any region.
         let first_flags = self.first_region_arch_mmu_flags_locked(aspace_token);
-        let new_arch_mmu_flags = new_arch_mmu_flags | (first_flags & ARCH_MMU_FLAG_CACHE_MASK);
+        let new_arch_mmu_flags = ArchMmuFlags { cache: first_flags.cache, ..new_arch_mmu_flags };
 
         // This will get called by `enumerate_protection_ranges_locked` below for every existing
         // unique protection range that gets changed and allows us to fine tune the protect action
@@ -1608,12 +1561,12 @@ impl VmMapping {
             // individual mapping may be the result of a read fault and still need to have a
             // copy-on-write step performed. This could also map a dirty tracked VMO which requires
             // write permission faults to track pages as dirty when written.
-            if (new_arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+            if new_arch_mmu_flags.write {
                 // Whatever happens, we're not going to be protecting the arch aspace to have write
                 // mappings, so this has to be a user aspace so that we can lazily take write faults
                 // in the future.
                 assert!(self.aspace().is_user() || self.aspace().is_guest_physical());
-                flags &= !ARCH_MMU_FLAG_PERM_WRITE;
+                flags.write = false;
                 VM_MAPPINGS_PROTECT_NO_WRITE.add(1);
                 // If the new flags without write permission are the same as the old flags, then
                 // skip the protect step since it will be a no-op.
@@ -1650,8 +1603,8 @@ impl VmMapping {
         let is_end = self.size().wrapping_sub(base.wrapping_sub(self.base().0)) == size;
 
         /// Outlined slow path for non-empty `rest_protection_ranges`. Returns the flags before
-        /// `base`, at `base` and at `base + size`, and whether transitions exist at `base` and at
-        /// `base + size`, as `(flags_before, flags_at_base, base_exists, end_exists, flags_end)`.
+        /// `base`, whether a transition exists at `base`, the flags at `base + size`, and whether a
+        /// transition exists there, as `(flags_before, base_exists, flags_end, end_exists)`.
         // Its cursors would otherwise give `protect_locked` a larger stack frame.
         #[cold]
         #[inline(never)]
@@ -1661,32 +1614,31 @@ impl VmMapping {
             base: usize,
             size: usize,
             is_end: bool,
-        ) -> (ArchMmuFlags, ArchMmuFlags, bool, bool, ArchMmuFlags) {
+        ) -> (ArchMmuFlags, bool, ArchMmuFlags, bool) {
             let it_base = rest_protection_ranges.find_le(base);
-            let (flags_before, flags_at_base, base_exists) = match it_base.get() {
-                Some((addr, &flags)) if addr == base => {
-                    let prev_flags = it_base.peek_prev().map_or(first_flags, |(_addr, &f)| f);
-                    (prev_flags, flags, true)
+            let (flags_before, base_exists) = match it_base.get() {
+                Some((addr, _flags)) if addr == base => {
+                    (it_base.peek_prev().map_or(first_flags, |(_addr, &f)| f), true)
                 }
-                Some((_addr, &flags)) => (flags, flags, false),
-                None => (first_flags, first_flags, false),
+                Some((_addr, &flags)) => (flags, false),
+                None => (first_flags, false),
             };
 
             // No transition is at the end of the mapping, and the flags after it are not used.
-            let (end_exists, flags_end) = if is_end {
-                (false, first_flags)
+            let (flags_end, end_exists) = if is_end {
+                (first_flags, false)
             } else {
                 let it_end = rest_protection_ranges.find_le(base + size);
                 match it_end.get() {
-                    Some((addr, &flags)) => (addr == base + size, flags),
-                    None => (false, first_flags),
+                    Some((addr, &flags)) => (flags, addr == base + size),
+                    None => (first_flags, false),
                 }
             };
-            (flags_before, flags_at_base, base_exists, end_exists, flags_end)
+            (flags_before, base_exists, flags_end, end_exists)
         }
-        let (flags_before, flags_at_base, base_exists, end_exists, flags_end) =
+        let (flags_before, base_exists, flags_end, end_exists) =
             if rest_protection_ranges.is_empty() {
-                (first_flags, first_flags, false, false, first_flags)
+                (first_flags, false, first_flags, false)
             } else {
                 find_protection_ranges_around_slow(
                     rest_protection_ranges,
@@ -1709,11 +1661,12 @@ impl VmMapping {
 
         // Perform any required insertions first. By inserting the *old* flags initially, we make
         // the insertion a structural change only (a no-op for effective permissions). This allows
-        // us to handle OOM errors before we begin any non-reversible mutations.
+        // us to handle OOM errors before we begin any non-reversible mutations. If there is no
+        // transition at `base`, the old flags there are `flags_before`.
         if insert_base && insert_end {
             // Insert both near each other, so the second insert starts at the first.
             let mut cursor = rest_protection_ranges.lower_bound_mut(base);
-            cursor.insert_range_hint(base, flags_at_base)?;
+            cursor.insert_range_hint(base, flags_before)?;
             if let Err(status) = cursor.insert_range_hint(base + size, flags_end) {
                 hint::cold_path();
                 // `cursor` is unchanged by the failed insert, so it is still at `base`.
@@ -1721,7 +1674,7 @@ impl VmMapping {
                 return Err(status);
             }
         } else if insert_base {
-            rest_protection_ranges.insert_range(base, flags_at_base)?;
+            rest_protection_ranges.insert_range(base, flags_before)?;
         } else if insert_end {
             rest_protection_ranges.insert_range(base + size, flags_end)?;
         }
@@ -1893,7 +1846,7 @@ impl VmMapping {
                 this.flags(),
                 vmo,
                 this.object_offset(),
-                0,
+                ArchMmuFlags::default(),
                 Mergeable::Yes,
             ) else {
                 hint::cold_path();
@@ -1913,7 +1866,7 @@ impl VmMapping {
             let (right_first_mmu_flags, right_prot_ranges) = if left.is_some() {
                 this.copy_protection_ranges_locked(aspace_token, base + size, this.size() - offset)?
             } else {
-                (0, ProtectionRanges::new())
+                (ArchMmuFlags::default(), ProtectionRanges::new())
             };
             right_ranges = right_prot_ranges;
             // SAFETY: `this` is `Alive` (checked above).
@@ -2209,8 +2162,8 @@ impl VmMapping {
         // any arbitrary one in each of the mappings. Note that this check is technically
         // redundant, since a VMO can only have one kind of cacheability and we already know this
         // is the same VMO, but some extra paranoia here does not hurt.
-        if (self.first_region_arch_mmu_flags_locked(token) & ARCH_MMU_FLAG_CACHE_MASK)
-            != (right.first_region_arch_mmu_flags_locked(token) & ARCH_MMU_FLAG_CACHE_MASK)
+        if self.first_region_arch_mmu_flags_locked(token).cache
+            != right.first_region_arch_mmu_flags_locked(token).cache
         {
             hint::cold_path();
             return false;
@@ -2280,7 +2233,7 @@ impl VmMapping {
             this.flags(),
             vmo,
             this.object_offset(),
-            0,
+            ArchMmuFlags::default(),
             Mergeable::Yes,
         ) else {
             hint::cold_path();
@@ -2591,7 +2544,12 @@ impl VmMapping {
                 for _ in 0..(depth + 1) {
                     kprint::kprint!("  ");
                 }
-                kprint::kprint!(" [{:#x} {:#x}] mmufl {:#x}\n", base, base + (len - 1), mmu_flags);
+                let _ = writeln!(
+                    &mut KernelConsoleWriter,
+                    " [{:#x} {:#x}] mmufl {mmu_flags}",
+                    base,
+                    base + (len - 1)
+                );
                 Err(Status::NEXT)
             },
         );
@@ -2713,28 +2671,36 @@ impl VmMapping {
         let object = unsafe { self.live_object_locked_unchecked(aspace_token) };
         // SAFETY: `object_token` witnesses `object`'s own object lock.
         let cache_policy = unsafe { object.get_mapping_cache_policy_locked(object_token) };
-        let mut arch_mmu_flags = self.first_region_arch_mmu_flags_locked(aspace_token);
-        if (arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) != cache_policy {
-            // Warn in the event that we somehow receive a VMO that has a cache
-            // policy set while also holding cache policy flags within the arch
-            // flags. The only path that should be able to achieve this is if
-            // something in the kernel maps into their aspace incorrectly.
-            if (arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) != 0 {
-                tracef!(
-                    "warning: mapping has conflicting cache policies: \
-                     vmo {:#02x} arch_mmu_flags {:#02x}.\n",
-                    cache_policy,
-                    arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK
-                );
-                // Clear the existing cache policy and use the new one.
-                arch_mmu_flags &= !ARCH_MMU_FLAG_CACHE_MASK;
+        let arch_mmu_flags = self.first_region_arch_mmu_flags_locked(aspace_token);
+        if arch_mmu_flags.cache != cache_policy {
+            // Warn in the event that we somehow receive a VMO that has a cache policy set while
+            // also holding a cache policy within the arch flags. The only path that should be able
+            // to achieve this is if something in the kernel maps into their aspace incorrectly.
+            if arch_mmu_flags.cache != CachePolicy::Cached {
+                // Only reached if the kernel creates the mapping incorrectly.
+                #[cold]
+                #[inline(never)]
+                fn warn_conflicting_cache_policy(vmo: CachePolicy, mmu: CachePolicy) {
+                    tracef!(
+                        "warning: mapping has conflicting cache policies: \
+                         vmo {:#02x} arch_mmu_flags {:#02x}.\n",
+                        vmo.to_zx_cache_policy(),
+                        mmu.to_zx_cache_policy()
+                    );
+                }
+                warn_conflicting_cache_policy(cache_policy, arch_mmu_flags.cache);
             }
+            // Clear the existing cache policy and use the new one.
+            let new_arch_mmu_flags = ArchMmuFlags { cache: cache_policy, ..arch_mmu_flags };
             // If we are changing the cache policy then this can only happen if this is a new
             // mapping region and not a new mapping occurring as a result of an unmap split. In the
             // case of a new mapping region we know there cannot yet be any protection ranges.
             debug_assert!(self.rest_protection_ranges_locked(aspace_token).is_empty());
-            arch_mmu_flags |= cache_policy;
-            self.set_first_region_arch_mmu_flags_locked(aspace_token, object_token, arch_mmu_flags);
+            self.set_first_region_arch_mmu_flags_locked(
+                aspace_token,
+                object_token,
+                new_arch_mmu_flags,
+            );
         }
         Ok(())
     }
@@ -3135,7 +3101,7 @@ impl VmMapping {
         if dirty_tracked && !strip_write_for_dirty_tracking && !commit {
             hint::cold_path();
             self.enumerate_protection_ranges_locked(token, range_base, len, |_, _, mmu_flags| {
-                if (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+                if mmu_flags.write {
                     return Err(Status::INVALID_ARGS);
                 }
                 Err(Status::NEXT)
@@ -3156,16 +3122,16 @@ impl VmMapping {
                 // order to trigger write permission faults when writes occur, enabling us to track
                 // when pages are dirtied.
                 if strip_write_for_dirty_tracking {
-                    mmu_flags &= !ARCH_MMU_FLAG_PERM_WRITE;
+                    mmu_flags.write = false;
                 }
 
                 // If there are no access permissions on this region then mapping has no effect, so
                 // skip.
-                if (mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) == 0 {
+                if !mmu_flags.has_access() {
                     return Err(Status::NEXT);
                 }
 
-                let writing = (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0;
+                let writing = mmu_flags.write;
                 debug_assert!(!(dirty_tracked && writing && !commit));
 
                 let map_offset = (base - self.base().0) as u64;
@@ -3271,6 +3237,7 @@ impl VmMapping {
                                     1,
                                     deferred.as_mut(),
                                     page_request.as_ref(),
+                                    None,
                                 )
                             };
                             match result {
@@ -3397,10 +3364,10 @@ impl VmMapping {
     /// # Safety
     ///
     /// `size` is not zero, `base` and `size` are page aligned, `[base, base + size)` is within
-    /// this mapping and may have its permissions changed, and `new_arch_mmu_flags` has no cache
-    /// flags and is valid for this mapping. Nothing may access that range, or the rest of any large
-    /// page it partly covers, in a way that relies on it staying mapped, and no Rust reference into
-    /// that memory may be live.
+    /// this mapping and may have its permissions changed, and `new_arch_mmu_flags` has the `Cached`
+    /// policy and is valid for this mapping. Nothing may access that range, or the rest of any
+    /// large page it partly covers, in a way that relies on it staying mapped, and no Rust
+    /// reference into that memory may be live.
     #[cfg(ktest)]
     pub unsafe fn debug_protect(
         &self,
@@ -3415,7 +3382,7 @@ impl VmMapping {
         }
         // SAFETY: `self` is `Alive` (checked above). `size` is not zero, `base` and `size` are page
         // aligned, `[base, base + size)` is within this mapping and may have its permissions
-        // changed, and `new_arch_mmu_flags` has no cache flags and is valid for this mapping.
+        // changed, and `new_arch_mmu_flags` has the `Cached` policy and is valid for this mapping.
         // Nothing relies on that range, or on the rest of any large page it partly covers, staying
         // mapped, and no Rust reference into that memory is live.
         unsafe { self.protect_locked(guard.as_mut().token_mut(), base, size, new_arch_mmu_flags) }
@@ -3544,13 +3511,12 @@ impl VmMapping {
         //  * our object == `Some(paged)` since it's not `None`
         //  * our object cannot transition to `None` since we hold its lock.
         //
-        // SAFETY: `paged` is this mapping's object, `object_token` witnesses ownership of
-        // `paged`'s own lock (acquired above as `guard`), and this mapping has no other
-        // `CurrentlyFaulting`. `va` is page-aligned and within this mapping, `additional_pages` is
-        // less than `usize::MAX`, `deferred` was made for `paged`, and `page_request` does not hold
-        // an active request. This mapping's aspace is a user or guest-physical aspace. This
-        // function took the lock of `paged` itself just above, runs no raw traversal of its page
-        // list and holds no reference into it.
+        // SAFETY: `paged` is this mapping's object, and `object_token` witnesses ownership of
+        // `paged`'s own lock (acquired above as `guard`). `va` is page-aligned and within this
+        // mapping, `additional_pages` is less than `usize::MAX`, `deferred` was made for `paged`,
+        // and `page_request` does not hold an active request. This mapping's aspace is a user or
+        // guest-physical aspace. This function took the lock of `paged` itself just above, runs no
+        // raw traversal of its page list and holds no reference into it.
         unsafe {
             self.page_fault_locked_object(
                 object_token,
@@ -3589,11 +3555,11 @@ impl VmMapping {
         }
         // See comment in `page_fault_paged` for explanation.
         //
-        // SAFETY: `phys` is this mapping's object, `object_token` witnesses ownership of `phys`'s
-        // own lock (acquired above as `guard`), and this mapping has no other `CurrentlyFaulting`.
-        // `va` is page-aligned and within this mapping, `additional_pages` is less than
-        // `usize::MAX`, and `phys` is not paged, so the clauses for a paged object do not apply.
-        // This mapping's aspace is a user or guest-physical aspace.
+        // SAFETY: `phys` is this mapping's object, and `object_token` witnesses ownership of
+        // `phys`'s own lock (acquired above as `guard`). `va` is page-aligned and within this
+        // mapping, `additional_pages` is less than `usize::MAX`, and `phys` is not paged, so the
+        // clauses for a paged object do not apply. This mapping's aspace is a user or
+        // guest-physical aspace.
         unsafe {
             self.page_fault_locked_object(
                 object_token,
@@ -3643,13 +3609,12 @@ impl VmMapping {
     ///
     /// # Safety
     ///
-    /// `object` is this mapping's object, `token` witnesses ownership of `object`'s own VMO lock,
-    /// and this mapping has no other `CurrentlyFaulting`. `va` is page-aligned and within this
-    /// mapping, and `additional_pages` is less than `usize::MAX`. If `object` is paged, `deferred`
-    /// is `Some` and was made for it, and `page_request` does not hold an active request.
-    /// `self.aspace()` is a user or guest-physical aspace. If `object` is paged, no reference into
-    /// its page list is live across the call, and this is not called from a callback of a raw
-    /// traversal of that page list.
+    /// `object` is this mapping's object, and `token` witnesses ownership of `object`'s own VMO
+    /// lock. `va` is page-aligned and within this mapping, and `additional_pages` is less than
+    /// `usize::MAX`. If `object` is paged, `deferred` is `Some` and was made for it, and
+    /// `page_request` does not hold an active request. `self.aspace()` is a user or guest-physical
+    /// aspace. If `object` is paged, no reference into its page list is live across the call, and
+    /// this is not called from a callback of a raw traversal of that page list.
     #[inline(always)]
     #[expect(clippy::too_many_arguments)]
     unsafe fn page_fault_locked_object<T: PageFaultObject>(
@@ -3688,39 +3653,30 @@ impl VmMapping {
         // Build the mmu flags we need to have based on the page fault. This strategy of building
         // the flags and then comparing all at once allows the compiler to provide much better code
         // gen.
-        let mut needed_mmu_flags: ArchMmuFlags = 0;
-        if (pf_flags & pf_flag::USER) != 0 {
-            needed_mmu_flags |= ARCH_MMU_FLAG_PERM_USER;
-        }
         let write = (pf_flags & pf_flag::WRITE) != 0;
-        if write {
-            needed_mmu_flags |= ARCH_MMU_FLAG_PERM_WRITE;
-        } else {
-            needed_mmu_flags |= ARCH_MMU_FLAG_PERM_READ;
-        }
-        if (pf_flags & pf_flag::INSTRUCTION) != 0 {
-            needed_mmu_flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-        }
+        let needed_mmu_flags = ArchMmuFlags {
+            user: (pf_flags & pf_flag::USER) != 0,
+            read: !write,
+            write,
+            execute: (pf_flags & pf_flag::INSTRUCTION) != 0,
+            ..Default::default()
+        };
         // Check that all the needed flags are present.
-        if (range.mmu_flags & needed_mmu_flags) != needed_mmu_flags {
+        if !range.mmu_flags.has_permissions(needed_mmu_flags) {
             hint::cold_path();
-            if (pf_flags & pf_flag::USER) != 0 && (range.mmu_flags & ARCH_MMU_FLAG_PERM_USER) == 0 {
+            if (pf_flags & pf_flag::USER) != 0 && !range.mmu_flags.user {
                 // user page fault on non user mapped region
                 ltracef!("permission failure: user fault on non user region\n");
             }
-            if (pf_flags & pf_flag::WRITE) != 0 && (range.mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0
-            {
+            if (pf_flags & pf_flag::WRITE) != 0 && !range.mmu_flags.write {
                 // write to a non-writable region
                 ltracef!("permission failure: write fault on non-writable region\n");
             }
-            if (pf_flags & pf_flag::WRITE) == 0 && (range.mmu_flags & ARCH_MMU_FLAG_PERM_READ) == 0
-            {
+            if (pf_flags & pf_flag::WRITE) == 0 && !range.mmu_flags.read {
                 // read to a non-readable region
                 ltracef!("permission failure: read fault on non-readable region\n");
             }
-            if (pf_flags & pf_flag::INSTRUCTION) != 0
-                && (range.mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) == 0
-            {
+            if (pf_flags & pf_flag::INSTRUCTION) != 0 && !range.mmu_flags.execute {
                 // instruction fetch from a no execute region
                 ltracef!("permission failure: execute fault on no execute region\n");
             }
@@ -3817,8 +3773,6 @@ impl VmMapping {
                 // Fault requested pages.
                 let mut offset = 0;
                 while offset < num_required_pages * kernel_page::SIZE {
-                    let mut curr_mmu_flags = range.mmu_flags;
-
                     let num_curr_pages = num_required_pages - (offset / kernel_page::SIZE);
                     // SAFETY: `deferred` was made for the VMO that `cursor` was made for,
                     // `num_curr_pages` is non-zero and at most the number of pages left in the
@@ -3833,6 +3787,7 @@ impl VmMapping {
                             num_curr_pages as u64,
                             deferred.as_mut(),
                             page_request,
+                            Some(currently_faulting),
                         )
                     };
                     let result = match result {
@@ -3862,18 +3817,15 @@ impl VmMapping {
                     // we map or modify the page without any write permissions. This ensures we will
                     // fault again if a write is attempted so we can potentially replace this page
                     // with a copy or a new one, or update the page's dirty state.
-                    if !write && !result.writable {
-                        // we read faulted, so only map with read permissions
-                        curr_mmu_flags &= !ARCH_MMU_FLAG_PERM_WRITE;
-                    }
+                    let writable = range.mmu_flags.write && (write || result.writable);
 
                     // SAFETY: The state of `result.page` is valid to inspect.
                     let paddr = unsafe { result.page.paddr() };
                     // SAFETY: `paddr` is valid to map at `va + offset` until `coalescer` is
                     // dropped.
-                    if let Err(status) = unsafe {
-                        coalescer.append_or_adjust_mapping(va + offset, paddr, curr_mmu_flags)
-                    } {
+                    if let Err(status) =
+                        unsafe { coalescer.append_or_adjust_mapping(va + offset, paddr, writable) }
+                    {
                         hint::cold_path();
                         // Flush any existing pages in the coalescer.
                         let _ = coalescer.flush();
@@ -3894,7 +3846,7 @@ impl VmMapping {
                     // Acquire any additional pages, but only if they already exist as the user has
                     // not attempted to use these pages yet.
                     if extra_pages > 0 {
-                        let writable = (coalescer.mmu_flags() & ARCH_MMU_FLAG_PERM_WRITE) != 0;
+                        let writable = coalescer.mmu_flags().write;
                         let slots = coalescer.next_page_slots();
                         // SAFETY: `extra_pages` is at most `N - coalescer.phys.len()`, which is the
                         // length of `slots` by the safety-usable invariants of `BoundedVec::len`
@@ -3944,11 +3896,12 @@ impl VmMapping {
             }
             (status, coalescer.total_mapped() as u32)
         };
-        // SAFETY: `vmo_offset` and `currently_faulting_len` are page aligned, the range is in the
-        // range of the VMO that this mapping maps, and this mapping has no other
-        // `CurrentlyFaulting`. `self.aspace()` is a user or guest-physical aspace, and until this
-        // returns nothing relies on the pages that map the range, or on the rest of any large page
-        // they partly cover, staying mapped, and no Rust reference into that memory is live.
+        // SAFETY: `token` is for the lock of `object`, which this mapping maps. `vmo_offset` and
+        // `currently_faulting_len` are page aligned, and the range is in the range of the VMO
+        // that this mapping maps. `self.aspace()` is a user or guest-physical aspace, and until
+        // this returns nothing relies on the pages that map the range, or on the rest of any
+        // large page they partly cover, staying mapped, and no Rust reference into that memory is
+        // live.
         unsafe { CurrentlyFaulting::scoped(self, token, vmo_offset, currently_faulting_len, fault) }
     }
 
@@ -3990,7 +3943,7 @@ impl VmMapping {
                 }
                 // If the mapping is already possible to write to (even if disabled by current
                 // protections), then writing is already safe.
-                if this.is_valid_mapping_flags(ARCH_MMU_FLAG_PERM_WRITE) {
+                if this.is_valid_mapping_flags(ArchMmuFlags { write: true, ..Default::default() }) {
                     return Ok(None);
                 }
                 // A physical VMO cannot be cloned and so we cannot make this safe, just allow the
@@ -4198,8 +4151,11 @@ unsafe impl PageFaultObject for VmObjectPhysical {
 /// Creating this object creates a contract where the caller will either update the mapping for this
 /// location and call `mapping_updated`, or this object will automatically unmap the location if
 /// necessary.
+///
+/// An unmap is only skipped if it is part of a `RangeChange::UnmapZeroPage` for this
+/// `CurrentlyFaulting` and is for its mapping.
 #[repr(C)]
-struct CurrentlyFaulting<'a> {
+pub(in crate::vm) struct CurrentlyFaulting<'a> {
     /// Reference back to the original mapping.
     mapping: &'a VmMapping,
     /// The offset, in object space, of the page fault.
@@ -4219,11 +4175,12 @@ enum CurrentlyFaultingState {
 impl<'a> CurrentlyFaulting<'a> {
     /// # Safety
     ///
-    /// `object_offset` and `len` are page aligned, `[object_offset, object_offset + len)` is in the
-    /// range of the VMO that `mapping` maps, `mapping` has no other `CurrentlyFaulting`, and until
-    /// this returns nothing may access the pages that map the range in `mapping`, or the rest of
-    /// any large page they partly cover, in a way that relies on them staying mapped, and no Rust
-    /// reference into that memory may be live.
+    /// `token` is for the lock of the VMO that `mapping` maps, and the aspace of `mapping` is a
+    /// user or guest-physical aspace. `object_offset` and `len` are page aligned,
+    /// `[object_offset, object_offset + len)` is in the range of that VMO that `mapping` maps, and
+    /// until this returns nothing may access the pages that map the range in `mapping`, or the
+    /// rest of any large page they partly cover, in a way that relies on them staying mapped, and
+    /// no Rust reference into that memory may be live.
     unsafe fn scoped<'t, R>(
         mapping: &'a VmMapping,
         token: &mut LockToken<'t, VmObjectLockClass>,
@@ -4237,33 +4194,36 @@ impl<'a> CurrentlyFaulting<'a> {
             len,
             state: Cell::new(CurrentlyFaultingState::NoUnmapNeeded),
         };
-        debug_assert!(mapping.currently_faulting(token).is_none());
-        // SAFETY: `currently_faulting` is a `CurrentlyFaulting` for `mapping` that stays live and
-        // is not moved until `currently_faulting` is reset to `None` below. Until then, the object
-        // lock stays held, no `&mut` to `currently_faulting` exists, and it is not written except
-        // through its `Cell` fields.
-        unsafe { mapping.set_currently_faulting(token, Some(NonNull::from(&currently_faulting))) };
         let result = f(&currently_faulting, token);
         // If the caller did not call `mapping_updated`, and an unmap was skipped, then we must
         // unmap the range ourselves. We only do the unmap here if a prior unmap was skipped to
         // avoid needless unmaps due to transient errors such as needing to wait on a page request.
         if currently_faulting.state.get() == CurrentlyFaultingState::UnmapSkipped {
-            // SAFETY: `object_offset` and `len` are page aligned,
-            // `[object_offset, object_offset + len)` is in the range of the VMO that `mapping`
-            // maps, and nothing relies on the pages that map that range in `mapping`, or on the
-            // rest of any large page they partly cover, staying mapped, and no Rust reference into
-            // that memory is live.
+            // SAFETY: Per `# Safety`, `token` is for the lock of the VMO that `mapping` maps, and
+            // the aspace of `mapping` is a user or guest-physical aspace. `object_offset` and
+            // `len` are page aligned, `[object_offset, object_offset + len)` is in the range of
+            // that VMO that `mapping` maps, and nothing relies on the pages that map that range in
+            // `mapping`, or on the rest of any large page they partly cover, staying mapped, and
+            // no Rust reference into that memory is live.
             unsafe { currently_faulting.unmap_skipped(token) };
         }
-        // SAFETY: `faulting` is `None`.
-        unsafe { mapping.set_currently_faulting(token, None) };
         result
     }
 
-    /// Called to say that the given range needs to be unmapped. This returns true if updating the
-    /// range will be handled by the faulting thread and that the unmap can therefore be skipped.
-    /// Returns false if the caller should unmap themselves.
-    fn unmap_range(&self, object_offset: u64, len: u64) -> bool {
+    /// Called to say that the given range of the VMO needs to be unmapped from `mapping`. This
+    /// returns true if updating the range will be handled by the faulting thread and that the
+    /// unmap can therefore be skipped. Returns false if the caller should unmap themselves.
+    pub(in crate::vm) fn skip_unmap(
+        &self,
+        mapping: &VmMapping,
+        object_offset: u64,
+        len: u64,
+    ) -> bool {
+        // Offsets are in the VMO, which other mappings can map as well, and the faulting thread
+        // only updates its own.
+        if !ptr::eq(self.mapping, mapping) {
+            return false;
+        }
         debug_assert!(self.state.get() != CurrentlyFaultingState::Completed);
         if range_check::intersects_offset_len(object_offset, len, self.object_offset, self.len) {
             self.state.set(CurrentlyFaultingState::UnmapSkipped);
@@ -4281,9 +4241,10 @@ impl<'a> CurrentlyFaulting<'a> {
 
     /// # Safety
     ///
-    /// `self.object_offset` and `self.len` are page aligned,
-    /// `[self.object_offset, self.object_offset + self.len)` is in the range of the VMO that
-    /// `self.mapping` maps, and nothing may access the pages that map that range in
+    /// `token` is for the lock of the VMO that `self.mapping` maps, and the aspace of
+    /// `self.mapping` is a user or guest-physical aspace. `self.object_offset` and `self.len` are
+    /// page aligned, `[self.object_offset, self.object_offset + self.len)` is in the range of that
+    /// VMO that `self.mapping` maps, and nothing may access the pages that map that range in
     /// `self.mapping`, or the rest of any large page they partly cover, in a way that relies on
     /// them staying mapped, and no Rust reference into that memory may be live.
     #[cold]
@@ -4293,10 +4254,11 @@ impl<'a> CurrentlyFaulting<'a> {
             self.mapping.object_range_to_vaddr_range(token, self.object_offset, self.len).unwrap();
         assert!(new_len == self.len);
         let aspace = self.mapping.aspace();
-        // SAFETY: `[base, base + new_len)` maps the range of the VMO given to `scoped` in
-        // `self.mapping` and lies within `aspace`, nothing relies on it, or on the rest of any
-        // large page it partly covers, staying mapped, and no Rust reference into that memory is
-        // live.
+        // SAFETY: `aspace` is a user or guest-physical aspace, and the lock of the VMO that
+        // `self.mapping` maps is held, so that the mapping is still in `aspace`.
+        // `[base, base + new_len)` maps the range of the VMO given to `scoped` in `self.mapping`
+        // and lies within `aspace`, nothing relies on it, or on the rest of any large page it
+        // partly covers, staying mapped, and no Rust reference into that memory is live.
         let status = unsafe {
             aspace.arch_aspace().unmap(
                 base.0,
@@ -4338,7 +4300,7 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
     ) -> Self {
         const { assert!(N > 0) };
         // Mapping is only valid if there is at least some access in the flags.
-        debug_assert!((mmu_flags & ARCH_MMU_FLAG_PERM_RWX_MASK) != 0);
+        debug_assert!(mmu_flags.has_access());
         Self {
             mapping,
             // `phys` is empty.
@@ -4372,6 +4334,9 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
         Ok(())
     }
 
+    /// Add a page to the mapping run, mapped writable if `writable` is set. The other flags are
+    /// those passed to `new`.
+    ///
     /// # Safety
     ///
     /// `paddr` is valid to map at `vaddr` until `self` is dropped.
@@ -4380,13 +4345,13 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
         &mut self,
         vaddr: usize,
         paddr: PAddr,
-        mmu_flags: ArchMmuFlags,
+        writable: bool,
     ) -> Result<(), Status> {
         // If this isn't the expected vaddr or mmu_flags have changed, flush the run we have first.
-        if !(self.can_append(vaddr) && mmu_flags == self.mmu_flags) {
+        if !(self.can_append(vaddr) && writable == self.mmu_flags.write) {
             self.flush()?;
             self.base = vaddr;
-            self.mmu_flags = mmu_flags;
+            self.mmu_flags.write = writable;
         }
 
         // SAFETY: Either `can_append` held, so `phys` is not full and `phys.len() < N` by the
@@ -4436,6 +4401,14 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
     /// Submit any outstanding mappings to the MMU.
     #[inline(always)]
     fn flush(&mut self) -> Result<(), Status> {
+        // Bit layout of `mmu_flags` in the "map_page" trace event. The low two bits are the cache
+        // policy. Do not change these values.
+        const PERM_USER: u32 = 1 << 2;
+        const PERM_READ: u32 = 1 << 3;
+        const PERM_WRITE: u32 = 1 << 4;
+        const PERM_EXECUTE: u32 = 1 << 5;
+        const NS: u32 = 1 << 6;
+
         // Out of line so that each caller of `flush` does not get its own copy of the non-empty
         // case.
         #[inline(never)]
@@ -4447,7 +4420,12 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
                 "map_page",
                 "va" => ArgValue::Pointer(this.base),
                 "count" => this.phys.len() as u64,
-                "mmu_flags" => this.mmu_flags as u32,
+                "mmu_flags" => this.mmu_flags.cache.to_zx_cache_policy()
+                    | if this.mmu_flags.user { PERM_USER } else { 0 }
+                    | if this.mmu_flags.read { PERM_READ } else { 0 }
+                    | if this.mmu_flags.write { PERM_WRITE } else { 0 }
+                    | if this.mmu_flags.execute { PERM_EXECUTE } else { 0 }
+                    | if this.mmu_flags.non_secure { NS } else { 0 },
             );
 
             let phys: &[PAddr] = &this.phys;
@@ -4455,7 +4433,7 @@ impl<'a, const N: usize> VmMappingCoalescer<'a, N> {
             // Assert that we're not accidentally mapping the zero page writable. Unless called from
             // a kernel aspace, as the zero page can be mapped writable from the kernel aspace.
             debug_assert!(
-                (this.mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0
+                !this.mmu_flags.write
                     || !phys.contains(&vm_get_zero_page_paddr())
                     || !this.mapping.aspace().is_user()
             );
@@ -4533,5 +4511,168 @@ impl<const N: usize> Drop for VmMappingCoalescer<'_, N> {
     fn drop(&mut self) {
         // Make sure no outstanding mappings.
         debug_assert!(self.phys.is_empty());
+    }
+}
+
+/// Kernel unit tests for `VmMapping`.
+#[cfg(ktest)]
+#[unittest::suite(name = "vm_mapping_tests")]
+mod tests {
+    use super::CurrentlyFaulting;
+    use crate::ksync_kernel::CriticalMutexOrderedPolicy;
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
+    use crate::vm::fault::flag as pf_flag;
+    use crate::vm::page_source::MultiPageRequest;
+    use crate::vm::pmm::ALLOC_FLAG_ANY;
+    use crate::vm::scanner::AutoVmScannerDisable;
+    use crate::vm::vm::vm_get_zero_page_paddr;
+    use crate::vm::vm_aspace::{Type as AspaceType, VmAspace};
+    use crate::vm::vm_object::{
+        Resizability, SnapshotType, VmObject, VmObjectInterface, VmObjectLockClass,
+    };
+    use crate::vm::vm_object_paged::VmObjectPaged;
+    use core::mem::DropGuard;
+    use fbl::NameArray;
+    use ksync::LockToken;
+    use page::SIZE as PAGE_SIZE;
+    use pin_init::{stack_pin_init, stack_try_pin_init};
+    use unittest::{expect_err, expect_ok, expect_true, unwrap_ok, unwrap_some};
+    use zx_status::Status;
+
+    /// Tests that only the faulting mapping skips the zero page unmap, and is unmapped on failure.
+    #[test]
+    fn currently_faulting_zero_page_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let fresh = VmObjectPaged::into_vm_object(unwrap_ok!(VmObjectPaged::create(
+            ALLOC_FLAG_ANY,
+            0,
+            PAGE_SIZE as u64
+        )));
+        // A clone that sees the zero page through a marker in its hidden parent.
+        let root = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE as u64));
+        unwrap_ok!(root.write(0, &0u32.to_ne_bytes()));
+        let clone = unwrap_ok!(root.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::Modified,
+            0,
+            PAGE_SIZE as u64,
+            false,
+        ));
+        let hidden =
+            unwrap_some!(root.debug_get_cow_pages().and_then(|cow| cow.debug_get_parent()));
+        let zero_page = unwrap_some!(hidden.debug_get_page(0));
+        // SAFETY: This test runs in blockable thread context with no locks or
+        // `ChainLockTransaction` held.
+        expect_true!(unsafe { hidden.dedup_zero_page(zero_page, 0) });
+        expect_true!(hidden.debug_is_marker(0));
+        let (reference, _) =
+            unwrap_ok!(clone.create_child_reference(Resizability::NonResizable, 0, 0, false));
+
+        // What the faulting mapping and the other mapping map. In the second case the fault forks
+        // a marker, and a range change reaches the faulting mapping through a reference.
+        for (faulting_vmo, other_vmo) in [(fresh.clone(), fresh), (reference, clone)] {
+            let paged = unwrap_some!(VmObject::downcast_paged(faulting_vmo.clone()));
+            let user = DropGuard::new(
+                unwrap_some!(VmAspace::create(
+                    AspaceType::User,
+                    &const { NameArray::from_bytes(b"vmm_cur_fault") }
+                )),
+                |aspace| {
+                    let _ = aspace.destroy();
+                },
+            );
+            let rw_flags =
+                ArchMmuFlags { user: true, read: true, write: true, ..Default::default() };
+            let faulting =
+                unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE,
+                    0,
+                    0,
+                    faulting_vmo.clone(),
+                    0,
+                    rw_flags,
+                ));
+            let other = unwrap_ok!(
+                unwrap_some!(user.root_vmar())
+                    .create_vm_mapping_no_overwrite(0, PAGE_SIZE, 0, 0, other_vmo, 0, rw_flags)
+            );
+
+            // Map the shared zero page into both mappings with a read fault.
+            for base in [faulting.base, other.base] {
+                // SAFETY: `user` is an unused user aspace, and this kernel unittest runs on an
+                // initialized `Thread` in blockable thread context (`!blocking_disallowed()`) with
+                // interrupts enabled, no locks or `ChainLockTransaction` held, and no aliasing
+                // references to any installed `DeferredDeleteScope`.
+                expect_ok!(unsafe { user.soft_fault(base, pf_flag::USER) });
+                let (paddr, _) = unwrap_ok!(user.arch_aspace().query(base));
+                expect_true!(paddr == vm_get_zero_page_paddr());
+            }
+
+            // Do what a write fault on `faulting` does up to the point where it has its page, and
+            // then let it fail: the mapping is not updated and `mapping_updated` is not called.
+            let (writable, faulting_query, other_query) = {
+                stack_pin_init!(let page_request = MultiPageRequest::new());
+                stack_pin_init!(let deferred = paged.make_deferred_ops());
+                ksync::lock!(let mut guard = paged
+                    .lock_ref()
+                    .lock_policy_with::<CriticalMutexOrderedPolicy>(paged.lock_order() as usize));
+                let token = guard.as_mut().token_mut();
+                let fault =
+                    |currently_faulting: &CurrentlyFaulting<'_>,
+                     token: &mut LockToken<'_, VmObjectLockClass>| {
+                        let writable = {
+                            // SAFETY: `token` is for the lock of `paged`, whose cow pages are
+                            // alive and not hidden. The range is page aligned and not empty.
+                            let cursor = unsafe {
+                                paged.get_lookup_cursor_locked(token, 0, PAGE_SIZE as u64)
+                            };
+                            stack_try_pin_init!(let cursor = cursor);
+                            match cursor {
+                                Ok(mut cursor) => {
+                                    // SAFETY: `deferred` was made for `paged`, the cursor has one
+                                    // page left, and `page_request` does not hold an active
+                                    // request. No reference into the page list of `paged` is live,
+                                    // and no traversal of it is running.
+                                    let result = unsafe {
+                                        cursor.as_mut().require_page(
+                                            true,
+                                            1,
+                                            deferred.as_mut(),
+                                            page_request.as_ref(),
+                                            Some(currently_faulting),
+                                        )
+                                    };
+                                    result.map(|result| result.writable)
+                                }
+                                Err(status) => Err(status),
+                            }
+                        };
+                        (
+                            writable,
+                            user.arch_aspace().query(faulting.base),
+                            user.arch_aspace().query(other.base),
+                        )
+                    };
+                // SAFETY: The range is page aligned and is the page that `faulting` maps. `token`
+                // is for the lock of the VMO that it maps. `user` is an unused user aspace, so that
+                // nothing relies on the page staying mapped and no Rust reference into it is live.
+                unsafe {
+                    CurrentlyFaulting::scoped(&faulting.mapping, token, 0, PAGE_SIZE as u64, fault)
+                }
+            };
+
+            // The zero page was forked for the write.
+            expect_true!(unwrap_ok!(writable));
+            // While the fault was in progress, its own mapping still had the zero page, as the
+            // unmap was skipped there, and the other mapping of the page was unmapped.
+            let (paddr, _) = unwrap_ok!(faulting_query);
+            expect_true!(paddr == vm_get_zero_page_paddr());
+            expect_err!(other_query.map(|_| ()), Status::NOT_FOUND);
+            // The fault did not update its mapping, so the skipped unmap was done when it ended.
+            expect_err!(user.arch_aspace().query(faulting.base).map(|_| ()), Status::NOT_FOUND);
+
+            expect_ok!(DropGuard::dismiss(user).destroy());
+        }
     }
 }

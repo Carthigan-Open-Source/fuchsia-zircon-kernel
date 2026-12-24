@@ -10,10 +10,7 @@ use super::process_dispatcher::ProcessDispatcher;
 use super::singleton::get_root_job_dispatcher;
 use super::vm_object_dispatcher::{VmObjectDispatcher, VmoOwnership, vmo_to_info_entry};
 use crate::ktrace::{Koid, kernel_object_always};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_INVALID, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::vm_address_region::{VmAddressRegion, VmAspaceGuard, VmEnumerator};
 use crate::vm::vm_aspace::VmAspace;
@@ -120,17 +117,14 @@ fn c_name(name: &[u8]) -> &CStr {
 }
 
 fn arch_mmu_flags_to_vm_flags(arch_mmu_flags: ArchMmuFlags) -> u32 {
-    if (arch_mmu_flags & ARCH_MMU_FLAG_INVALID) != 0 {
-        return 0;
-    }
     let mut ret = 0;
-    if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_READ) != 0 {
+    if arch_mmu_flags.read {
         ret |= ZX_VM_PERM_READ;
     }
-    if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+    if arch_mmu_flags.write {
         ret |= ZX_VM_PERM_WRITE;
     }
-    if (arch_mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+    if arch_mmu_flags.execute {
         ret |= ZX_VM_PERM_EXECUTE;
     }
     ret
@@ -1958,7 +1952,7 @@ static_command!(
 mod tests {
     use super::{dump_orphaned_mapped_vmos, orphaned_mapped_vmo_bytes, socket_type_str};
     use crate::object::socket_dispatcher::SocketDispatcher;
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER};
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::pmm::ALLOC_FLAG_ANY;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_aspace::{Type, VmAspace};
@@ -2034,7 +2028,7 @@ mod tests {
                 0,
                 clone1_vmo.clone(),
                 page_size,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                ArchMmuFlags { read: true, user: true, ..Default::default() },
             ));
 
             expect_true!(clone1_vmo.is_mapped_by_user());

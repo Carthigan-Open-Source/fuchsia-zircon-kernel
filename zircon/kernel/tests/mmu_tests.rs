@@ -29,8 +29,8 @@ mod mmu_tests {
     use crate::kernel::types::PAddr;
     use crate::platform_rs::timer::{DurationMono, InstantMono};
     use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_UNMAP_OPTION_ENLARGE,
-        ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ArchVmAspace, ExistingEntryAction,
+        ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchMmuFlags, ArchVmAspace,
+        ExistingEntryAction,
     };
     use crate::vm::page::{VmPage, VmPageDoublyLinkedList, VmPagePtr};
     use crate::vm::pmm;
@@ -62,7 +62,8 @@ mod mmu_tests {
         let err = unsafe { aspace.init() };
         expect_ok!(err, "init aspace");
 
-        let arch_rw_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        let arch_rw_flags: ArchMmuFlags =
+            ArchMmuFlags { read: true, write: true, ..Default::default() };
 
         // We want our region to be misaligned by at least a page, and for
         // it to straddle the PDP.
@@ -118,7 +119,8 @@ mod mmu_tests {
             let err = unsafe { aspace.init() };
             expect_ok!(err, "init aspace");
 
-            let arch_rw_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            let arch_rw_flags: ArchMmuFlags =
+                ArchMmuFlags { read: true, write: true, ..Default::default() };
 
             // We want our region to be misaligned by a page, and for it to
             // straddle the PDP
@@ -178,7 +180,8 @@ mod mmu_tests {
             let err = unsafe { aspace.init() };
             expect_ok!(err, "init aspace");
 
-            let arch_rw_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            let arch_rw_flags: ArchMmuFlags =
+                ArchMmuFlags { read: true, write: true, ..Default::default() };
 
             // SAFETY: Mapping physical address 0 into an isolated, unactivated test `ArchVmAspace`.
             let err = unsafe {
@@ -188,12 +191,17 @@ mod mmu_tests {
 
             // SAFETY: Updating protections in an isolated, unactivated test `ArchVmAspace`.
             let err = unsafe {
-                aspace.protect(target_vaddr, 1, ARCH_MMU_FLAG_PERM_READ, ARCH_UNMAP_OPTION_ENLARGE)
+                aspace.protect(
+                    target_vaddr,
+                    1,
+                    ArchMmuFlags { read: true, ..Default::default() },
+                    ARCH_UNMAP_OPTION_ENLARGE,
+                )
             };
             expect_ok!(err, "protect single page");
 
             for (j, &query_vaddr) in target_vaddrs.iter().enumerate() {
-                let mut mmu_flags: ArchMmuFlags = 0;
+                let mut mmu_flags = ArchMmuFlags::default();
                 let mut pa = PAddr(0);
                 expect_ok!(aspace.query(query_vaddr).map(|(p, f)| {
                     pa = p;
@@ -201,7 +209,13 @@ mod mmu_tests {
                 }));
                 expect_eq!(query_vaddr - VA, pa.0);
 
-                expect_eq!(if i == j { ARCH_MMU_FLAG_PERM_READ } else { arch_rw_flags }, mmu_flags);
+                expect_true!(
+                    if i == j {
+                        ArchMmuFlags { read: true, ..Default::default() }
+                    } else {
+                        arch_rw_flags
+                    } == mmu_flags
+                );
             }
 
             // SAFETY: Unmapping from an isolated, unactivated test `ArchVmAspace`.
@@ -288,7 +302,8 @@ mod mmu_tests {
             let err = unsafe { aspace.init() };
             expect_ok!(err, "init aspace");
 
-            let arch_rw_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            let arch_rw_flags: ArchMmuFlags =
+                ArchMmuFlags { read: true, write: true, ..Default::default() };
 
             // Use `map_contiguous` to create a mapping that should get backed by a large page.
             // SAFETY: Mapping physical address 0 into an isolated, unactivated test `ArchVmAspace`.
@@ -523,7 +538,8 @@ mod mmu_tests {
             let err = unsafe { aspace.init() };
             assert_ok!(err, "init aspace");
 
-            let arch_rw_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            let arch_rw_flags: ArchMmuFlags =
+                ArchMmuFlags { read: true, write: true, ..Default::default() };
 
             // SAFETY: `aspace` is an initialized, non-unified, unactivated user `ArchVmAspace`, the
             // `MAPPING_PAGE_COUNT` pages at `MAPPING_START` lie within its range, and
@@ -594,7 +610,8 @@ mod mmu_tests {
         let err = unsafe { aspace.init() };
         assert_ok!(err);
 
-        let arch_rw_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        let arch_rw_flags: ArchMmuFlags =
+            ArchMmuFlags { read: true, write: true, ..Default::default() };
 
         let mut page_addresses = [PAddr(0); NUM_PAGES];
         for (i, addr) in page_addresses.iter_mut().enumerate() {
@@ -606,8 +623,8 @@ mod mmu_tests {
         // page at `MAP_BASE + MID_PAGE * PAGE_SIZE` lies within its range.
         // `page_addresses[MID_PAGE]` is a page-aligned synthetic address, not a PMM page. Mapping
         // it is acceptable: `aspace` is never activated, so nothing accesses memory through the
-        // mapping, and the flags lack `ARCH_MMU_FLAG_PERM_EXECUTE`, so `map` does not sync the
-        // icache through the physmap for it.
+        // mapping, and `execute` is false, so `map` does not sync the icache through the physmap
+        // for it.
         let err = unsafe {
             aspace.map(
                 MAP_BASE + MID_PAGE * PAGE_SIZE,
@@ -622,9 +639,8 @@ mod mmu_tests {
         // SAFETY: `aspace` is an initialized, non-unified, unactivated user `ArchVmAspace`, and the
         // `NUM_PAGES` pages at `MAP_BASE` lie within its range. `page_addresses` holds page-aligned
         // synthetic addresses, not PMM pages. Mapping them is acceptable: `aspace` is never
-        // activated, so nothing accesses memory through the mappings, and the flags lack
-        // `ARCH_MMU_FLAG_PERM_EXECUTE`, so `map` does not sync the icache through the physmap for
-        // them.
+        // activated, so nothing accesses memory through the mappings, and `execute` is false, so
+        // `map` does not sync the icache through the physmap for them.
         let err = unsafe {
             aspace.map(MAP_BASE, &page_addresses, arch_rw_flags, ExistingEntryAction::Skip)
         };
@@ -633,14 +649,14 @@ mod mmu_tests {
         // Validate all the pages.
         for (i, &expected_paddr) in page_addresses.iter().enumerate() {
             let mut paddr = PAddr(0);
-            let mut mmu_flags: ArchMmuFlags = 0;
+            let mut mmu_flags = ArchMmuFlags::default();
             let err = aspace.query(MAP_BASE + i * PAGE_SIZE).map(|(p, f)| {
                 paddr = p;
                 mmu_flags = f;
             });
             expect_ok!(err);
             expect_eq!(paddr.0, expected_paddr.0);
-            expect_eq!(mmu_flags, arch_rw_flags);
+            expect_true!(mmu_flags == arch_rw_flags);
         }
         // SAFETY: Unmapping from an isolated, unactivated test `ArchVmAspace`.
         let err = unsafe { aspace.unmap(MAP_BASE, NUM_PAGES, ARCH_UNMAP_OPTION_ENLARGE) };
@@ -651,13 +667,13 @@ mod mmu_tests {
         // page at `MAP_BASE + MID_PAGE * PAGE_SIZE` lies within its range.
         // `page_addresses[MID_PAGE]` is a page-aligned synthetic address, not a PMM page. Mapping
         // it is acceptable: `aspace` is never activated, so nothing accesses memory through the
-        // mapping, and the flags lack `ARCH_MMU_FLAG_PERM_EXECUTE`, so `map` does not sync the
-        // icache through the physmap for it.
+        // mapping, and `execute` is false, so `map` does not sync the icache through the physmap
+        // for it.
         let err = unsafe {
             aspace.map(
                 MAP_BASE + MID_PAGE * PAGE_SIZE,
                 slice::from_ref(&page_addresses[MID_PAGE]),
-                ARCH_MMU_FLAG_PERM_READ,
+                ArchMmuFlags { read: true, ..Default::default() },
                 ExistingEntryAction::Error,
             )
         };
@@ -665,16 +681,15 @@ mod mmu_tests {
         // SAFETY: `aspace` is an initialized, non-unified, unactivated user `ArchVmAspace`, and the
         // `NUM_PAGES` pages at `MAP_BASE` lie within its range. `page_addresses` holds page-aligned
         // synthetic addresses, not PMM pages. Mapping them is acceptable: `aspace` is never
-        // activated, so nothing accesses memory through the mappings, and the flags lack
-        // `ARCH_MMU_FLAG_PERM_EXECUTE`, so `map` does not sync the icache through the physmap for
-        // them.
+        // activated, so nothing accesses memory through the mappings, and `execute` is false, so
+        // `map` does not sync the icache through the physmap for them.
         let err = unsafe {
             aspace.map(MAP_BASE, &page_addresses, arch_rw_flags, ExistingEntryAction::Skip)
         };
         expect_ok!(err);
         for (i, &expected_paddr) in page_addresses.iter().enumerate() {
             let mut paddr = PAddr(0);
-            let mut mmu_flags: ArchMmuFlags = 0;
+            let mut mmu_flags = ArchMmuFlags::default();
             let err = aspace.query(MAP_BASE + i * PAGE_SIZE).map(|(p, f)| {
                 paddr = p;
                 mmu_flags = f;
@@ -682,9 +697,9 @@ mod mmu_tests {
             expect_ok!(err);
             expect_eq!(paddr.0, expected_paddr.0);
             if i == MID_PAGE {
-                expect_eq!(mmu_flags, ARCH_MMU_FLAG_PERM_READ);
+                expect_true!(mmu_flags == ArchMmuFlags { read: true, ..Default::default() });
             } else {
-                expect_eq!(mmu_flags, arch_rw_flags);
+                expect_true!(mmu_flags == arch_rw_flags);
             }
         }
         // SAFETY: Unmapping from an isolated, unactivated test `ArchVmAspace`.
@@ -696,14 +711,13 @@ mod mmu_tests {
         // SAFETY: `aspace` is an initialized, non-unified, unactivated user `ArchVmAspace`, and the
         // page at `MAP_BASE + MID_PAGE * PAGE_SIZE` lies within its range. `other_paddr` is a
         // page-aligned synthetic address, not a PMM page. Mapping it is acceptable: `aspace` is
-        // never activated, so nothing accesses memory through the mapping, and the flags lack
-        // `ARCH_MMU_FLAG_PERM_EXECUTE`, so `map` does not sync the icache through the physmap for
-        // it.
+        // never activated, so nothing accesses memory through the mapping, and `execute` is false,
+        // so `map` does not sync the icache through the physmap for it.
         let err = unsafe {
             aspace.map(
                 MAP_BASE + MID_PAGE * PAGE_SIZE,
                 slice::from_ref(&other_paddr),
-                ARCH_MMU_FLAG_PERM_READ,
+                ArchMmuFlags { read: true, ..Default::default() },
                 ExistingEntryAction::Error,
             )
         };
@@ -711,26 +725,25 @@ mod mmu_tests {
         // SAFETY: `aspace` is an initialized, non-unified, unactivated user `ArchVmAspace`, and the
         // `NUM_PAGES` pages at `MAP_BASE` lie within its range. `page_addresses` holds page-aligned
         // synthetic addresses, not PMM pages. Mapping them is acceptable: `aspace` is never
-        // activated, so nothing accesses memory through the mappings, and the flags lack
-        // `ARCH_MMU_FLAG_PERM_EXECUTE`, so `map` does not sync the icache through the physmap for
-        // them.
+        // activated, so nothing accesses memory through the mappings, and `execute` is false, so
+        // `map` does not sync the icache through the physmap for them.
         let err = unsafe {
             aspace.map(MAP_BASE, &page_addresses, arch_rw_flags, ExistingEntryAction::Skip)
         };
         expect_ok!(err);
         for (i, &expected_paddr) in page_addresses.iter().enumerate() {
             let mut paddr = PAddr(0);
-            let mut mmu_flags: ArchMmuFlags = 0;
+            let mut mmu_flags = ArchMmuFlags::default();
             let err = aspace.query(MAP_BASE + i * PAGE_SIZE).map(|(p, f)| {
                 paddr = p;
                 mmu_flags = f;
             });
             expect_ok!(err);
             if i == MID_PAGE {
-                expect_eq!(mmu_flags, ARCH_MMU_FLAG_PERM_READ);
+                expect_true!(mmu_flags == ArchMmuFlags { read: true, ..Default::default() });
                 expect_eq!(paddr.0, other_paddr.0);
             } else {
-                expect_eq!(mmu_flags, arch_rw_flags);
+                expect_true!(mmu_flags == arch_rw_flags);
                 expect_eq!(paddr.0, expected_paddr.0);
             }
         }
@@ -775,7 +788,7 @@ mod mmu_tests {
                 ));
 
                 let arch_rw_flags: ArchMmuFlags =
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+                    ArchMmuFlags { read: true, write: true, ..Default::default() };
 
                 let mapping_result = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
                     0,
@@ -891,7 +904,8 @@ mod mmu_tests {
         });
 
         let arch_aspace = aspace.arch_aspace();
-        let arch_rw_flags: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        let arch_rw_flags: ArchMmuFlags =
+            ArchMmuFlags { read: true, write: true, ..Default::default() };
 
         let vmar = unwrap_some!(aspace.root_vmar());
 

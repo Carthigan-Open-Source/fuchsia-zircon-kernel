@@ -38,7 +38,10 @@ use core::mem::{MaybeUninit, align_of, size_of};
 use core::ops::Deref;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
-use fbl::{Recyclable, RefPtr, UninitRecyclable, UniquePtr, pin_make_ref_counted, ref_counted};
+use fbl::{
+    Recyclable, RefPtr, StringBuffer, UninitRecyclable, UniquePtr, pin_make_ref_counted,
+    ref_counted,
+};
 use kalloc::prelude::*;
 use kprint::kprintln;
 use lazy_init::LazyInit;
@@ -472,31 +475,6 @@ impl LockedOwnedWaitQueue {
     }
 }
 
-struct FixedStringBuffer<const N: usize> {
-    bytes: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> FixedStringBuffer<N> {
-    const fn new() -> Self {
-        Self { bytes: [0; N], len: 0 }
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-}
-
-impl<const N: usize> Write for FixedStringBuffer<N> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let avail = N.saturating_sub(self.len);
-        let to_copy = core::cmp::min(avail, s.len());
-        self.bytes[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
-
 trait LoopIterValue {
     fn format_iter_val(&self, out: &mut dyn Write);
 }
@@ -550,10 +528,10 @@ impl<T: LoopIterValue> Drop for LoopIterPrinter<T> {
             return;
         };
 
-        let mut buffer = FixedStringBuffer::<256>::new();
+        let mut buffer = StringBuffer::<257>::new();
         let _ = write!(&mut buffer, "Test failed with {} == ", field_name);
         self.iter_val.format_iter_val(&mut buffer);
-        kprintln!("{:s}", buffer.as_str());
+        kprintln!("{:s}", buffer.valid_utf8_prefix());
     }
 }
 
@@ -1429,12 +1407,12 @@ where
             );
             for (i, pt) in pressure_threads.iter().enumerate() {
                 let pressure_snapshot = pt.snapshot();
-                let mut name = FixedStringBuffer::<32>::new();
+                let mut name = StringBuffer::<33>::new();
                 let _ = write!(&mut name, "pressure_thread{}", i + 1);
                 kprintln!(
                     "\t{:<10s}\t{:<20s}  {:>14}  {:>14}  {:>14}  {:>14}  {:>6}  {:>14}",
                     "",
-                    name.as_str(),
+                    name.valid_utf8_prefix(),
                     pressure_snapshot.remaining_time_slice_ns.raw_value(),
                     pressure_snapshot.time_slice_ns.raw_value(),
                     pressure_snapshot.start_time.raw_value(),

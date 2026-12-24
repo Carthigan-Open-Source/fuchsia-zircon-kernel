@@ -8,7 +8,8 @@ use crate::structures::{
     AcpiDbg2Table, AcpiFacs, AcpiFadt, AcpiHpetTable, AcpiMadtTable, AcpiRsdp, AcpiRsdpV2,
     AcpiRsdt, AcpiSdtHeader, AcpiSignature, AcpiSratTable, AcpiXsdt, VariableSized,
 };
-use kprint::{kprint, kprintln};
+use debug::KernelConsoleWriter;
+use kprint::kprintln;
 use zx_status::Status;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -399,15 +400,7 @@ impl<'a> AcpiParser<'a> {
 
     // Print tables to debug output.
     pub fn dump_tables(&self) {
-        struct StdoutWriter;
-
-        impl core::fmt::Write for StdoutWriter {
-            fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                kprint!("{:s}", s);
-                Ok(())
-            }
-        }
-        let mut writer = StdoutWriter;
+        let mut writer = KernelConsoleWriter;
         kprintln!("root table at paddr 0x{:x}:", self.root_table_addr);
         if let Some(xsdt) = self.xsdt {
             // SAFETY: xsdt is a valid reference. xsdt.size() returns the size of the table.

@@ -62,7 +62,7 @@ impl<const N: usize> StringBuffer<N> {
     ///
     /// The capacity is `N - 1` because we need 1 byte for the null terminator.
     pub const fn capacity(&self) -> usize {
-        N - 1
+        N.saturating_sub(1)
     }
 
     /// Returns a reference to the contents as a CStr.
@@ -72,6 +72,15 @@ impl<const N: usize> StringBuffer<N> {
     /// Returns an error if the buffer contains interior null bytes.
     pub fn as_cstr(&self) -> Result<&CStr, FromBytesWithNulError> {
         CStr::from_bytes_with_nul(&self.data[..=self.length])
+    }
+
+    /// Returns the longest prefix of the contents that is valid UTF-8.
+    ///
+    /// Writes truncate at a byte, so the last character of a full buffer can be incomplete. This
+    /// leaves it out. If other bytes in the buffer are not valid UTF-8, the result ends before the
+    /// first of them.
+    pub fn valid_utf8_prefix(&self) -> &str {
+        self.utf8_chunks().next().map_or("", |chunk| chunk.valid())
     }
 
     /// Clears the string buffer.
@@ -144,13 +153,28 @@ impl<const N: usize> StringBuffer<N> {
     ///
     /// The result is truncated if the appended content does not fit completely.
     pub fn append(&mut self, data: &[u8]) -> &mut Self {
-        let remaining = self.capacity() - self.length;
-        let len = core::cmp::min(data.len(), remaining);
-        self.data[self.length..self.length + len].copy_from_slice(&data[..len]);
-        self.length += len;
-        self.data[self.length] = 0;
+        append_slice(&mut self.length, &mut self.data, data);
         self
     }
+}
+
+/// Implements [`StringBuffer::append`]. It is not generic over `N`, so all sizes can share one
+/// copy. `data` is the whole backing array. The clamp and the checked accesses change nothing
+/// while `length < data.len()`; they spare the generated code a panic path.
+// Outlined because the compiler otherwise copies it into the functions of every size.
+#[inline(never)]
+fn append_slice(length: &mut usize, data: &mut [u8], src: &[u8]) {
+    let cap = data.len().saturating_sub(1);
+    let cur = (*length).min(cap);
+    let take = src.len().min(cap - cur);
+    if let Some(dst) = data.get_mut(cur..cur + take) {
+        dst.copy_from_slice(&src[..take]);
+    }
+    let next = cur + take;
+    if let Some(nul) = data.get_mut(next) {
+        *nul = 0;
+    }
+    *length = next;
 }
 
 impl<const N: usize> Default for StringBuffer<N> {
@@ -173,13 +197,14 @@ impl<const N: usize> Deref for StringBuffer<N> {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        &self.data[..self.length]
+        // `length < N` always holds. The `min` only spares a panic path, here and in `deref_mut`.
+        &self.data[..self.length.min(N.saturating_sub(1))]
     }
 }
 
 impl<const N: usize> DerefMut for StringBuffer<N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.data[..self.length]
+        &mut self.data[..self.length.min(N.saturating_sub(1))]
     }
 }
 
@@ -334,6 +359,47 @@ mod tests {
         let mut sb: StringBuffer<11> = StringBuffer::new();
         sb.set(b"a\0b");
         assert!(sb.as_cstr().is_err());
+    }
+
+    #[test]
+    fn test_valid_utf8_prefix() {
+        let mut sb: StringBuffer<6> = StringBuffer::new(); // Capacity 5
+        assert_eq!(sb.valid_utf8_prefix(), "");
+
+        sb.append("h\u{e9}".as_bytes());
+        assert_eq!(sb.valid_utf8_prefix(), "h\u{e9}");
+
+        sb.append(b"llo");
+        assert_eq!(&sb[..], "h\u{e9}ll".as_bytes()); // Truncated
+        assert_eq!(sb.valid_utf8_prefix(), "h\u{e9}ll");
+    }
+
+    #[test]
+    fn test_valid_utf8_prefix_incomplete_character() {
+        // Characters of 2, 3 and 4 bytes, cut after each possible number of bytes.
+        for s in ["\u{e9}", "\u{20ac}", "\u{1f600}"] {
+            for kept in 1..s.len() {
+                let mut sb: StringBuffer<6> = StringBuffer::new(); // Capacity 5
+                sb.resize(5 - kept, b'x');
+                write!(sb, "{s}").unwrap();
+                assert_eq!(sb.len(), 5);
+                assert_eq!(sb.valid_utf8_prefix(), &"xxxxx"[..5 - kept]);
+
+                // The buffer is full, so text written later does not follow the gap.
+                write!(sb, "y").unwrap();
+                assert_eq!(sb.valid_utf8_prefix(), &"xxxxx"[..5 - kept]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_valid_utf8_prefix_invalid_utf8() {
+        let mut sb: StringBuffer<11> = StringBuffer::new();
+        sb.set(b"ab\xffcd");
+        assert_eq!(sb.valid_utf8_prefix(), "ab");
+
+        sb.set(b"\xffab");
+        assert_eq!(sb.valid_utf8_prefix(), "");
     }
 
     #[test]

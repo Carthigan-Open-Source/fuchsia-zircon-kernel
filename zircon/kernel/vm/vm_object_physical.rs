@@ -4,7 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::arch_vm_aspace::{ARCH_MMU_FLAG_UNCACHED, ArchMmuFlags};
+use super::arch_vm_aspace::CachePolicy;
 use super::page::VmPagePtr;
 use super::page_source::MultiPageRequest;
 use super::stream_size_manager::StreamSizeManager;
@@ -25,7 +25,6 @@ use kalloc::AllocError;
 use ksync::{KCell, KMutex, LockClass, LockToken, guarded};
 use pin_init::{pin_data, pin_init, pinned_drop};
 use zx_status::Status;
-use zx_types::ZX_CACHE_POLICY_MASK;
 
 const LOCAL_TRACE: u32 = 0;
 
@@ -188,7 +187,7 @@ impl VmObjectPhysical {
     }
 
     /// Allocates and constructs a `VmObjectPhysical` on the kernel heap with `cache_policy`
-    /// initialized to the physical default `ARCH_MMU_FLAG_UNCACHED`, returning `None` if memory is
+    /// initialized to the physical default `CachePolicy::Uncached`, returning `None` if memory is
     /// exhausted.
     ///
     /// Allocates from the kernel heap (available after `LK_INIT_LEVEL_HEAP` in heap-allocation
@@ -210,23 +209,19 @@ impl VmObjectPhysical {
     fn alloc(base: PAddr, size: u64, is_slice: bool, parent_user_id: u64) -> Option<RefPtr<Self>> {
         debug_assert!(kernel_page::is_page_rounded(size as usize));
         // Physical VMOs should default to uncached access.
-        const {
-            assert!((ARCH_MMU_FLAG_UNCACHED & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags)) == 0);
-        }
         let vmo = RefPtr::pin_init(pin_init!(Self {
             // SAFETY: `vmo` is at offset 0 of `VmObjectPhysical` (asserted above);
             // `RefPtr::pin_init` allocates pinned kernel-heap storage (post-`LK_INIT_LEVEL_HEAP`)
             // via `allocate_exposed::<VmObjectPhysical>()` (`kalloc::DefaultAllocator`, exposing
             // full enclosing allocation provenance) and adopts `vmo.ref_count` before returning;
             // `options == 0` has `VmObject::PAGED` clear matching `VmObjectPhysical`;
-            // `ARCH_MMU_FLAG_UNCACHED` is asserted within `ZX_CACHE_POLICY_MASK` above and is the
-            // authorized default unmapped cache policy for physical VMOs; the deferred-deletion
-            // drain loop unlinks `vmo.delete_node` before calling
+            // `CachePolicy::Uncached` is the authorized default unmapped cache policy for physical
+            // VMOs; the deferred-deletion drain loop unlinks `vmo.delete_node` before calling
             // `VmObjectPhysical::destroy_deferred`, which then unlinks `vmo` from `ALL_VMOS`
             // (guarded against unlinked nodes in release builds) and any parent's `children_list`
             // before dropping `vmo` (while `vmo` cannot have active mappings or children when its
             // last strong reference drops because each holds a strong `RefPtr`).
-            vmo <- unsafe { VmObject::init(0, ARCH_MMU_FLAG_UNCACHED) },
+            vmo <- unsafe { VmObject::init(0, CachePolicy::Uncached) },
             lock <- KMutex::init(),
             size,
             base,
@@ -314,19 +309,18 @@ impl VmObjectPhysical {
     /// - `this` is the sole, unpublished `RefPtr<Self>` returned by [`Self::alloc`] (carrying full
     ///   enclosing write provenance, not yet linked into any child list or global list, and
     ///   inaccessible to any other thread).
-    /// - `cache_policy` contains only bits within `ZX_CACHE_POLICY_MASK`.
     /// - `cache_policy` upholds `VmObject::cache_policy`'s invariant (either the default unmapped
     ///   policy for a newly created physical VMO, or a policy already authorized for `this`'s
     ///   physical range).
     #[inline]
-    unsafe fn init_cache_policy(this: &mut RefPtr<Self>, cache_policy: ArchMmuFlags) {
+    unsafe fn init_cache_policy(this: &mut RefPtr<Self>, cache_policy: CachePolicy) {
         let raw: *mut Self = RefPtr::as_ptr(this).cast_mut();
         // SAFETY: Per `# Safety`, `raw` was returned by `Self::alloc` (non-null, aligned, live,
         // initialized `VmObjectPhysical` carrying full enclosing write provenance). `vmo` is at
         // offset 0 of `VmObjectPhysical`, so `&raw mut (*raw).vmo` is in-bounds and aligned for
         // `VmObject` without forming `&mut Self`. `&mut RefPtr<Self>` plus `# Safety` guarantee
         // exclusive unpublished access with no overlapping borrows of `cache_policy`. The
-        // `cache_policy` mask and invariant preconditions are forwarded from `# Safety`.
+        // `cache_policy` invariant precondition is forwarded from `# Safety`.
         unsafe {
             VmObject::init_cache_policy(&raw mut (*raw).vmo, cache_policy);
         }
@@ -469,12 +463,7 @@ impl VmObjectInterface for VmObjectPhysical {
     }
 
     #[inline]
-    unsafe fn set_mapping_cache_policy(&self, cache_policy: ArchMmuFlags) -> Result<(), Status> {
-        if (cache_policy & !(ZX_CACHE_POLICY_MASK as ArchMmuFlags)) != 0 {
-            core::hint::cold_path();
-            return Err(Status::INVALID_ARGS);
-        }
-
+    unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status> {
         ksync::lock!(let mut guard = self.lock_ref().lock());
 
         // If the cache policy is already configured on this VMO and matches
@@ -507,11 +496,10 @@ impl VmObjectInterface for VmObjectPhysical {
             }
         }
 
-        // SAFETY: `guard` holds `self.lock_ref()` exclusively on the current thread,
-        // `cache_policy` was verified to contain only `ZX_CACHE_POLICY_MASK` bits above, we
-        // verified above that `self` has no active mappings, children, or parent (and no child or
-        // mapping can be added while `self.lock_ref()` is held), and mapping-attribute safety is
-        // forwarded from `# Safety`.
+        // SAFETY: `guard` holds `self.lock_ref()` exclusively on the current thread, we verified
+        // above that `self` has no active mappings, children, or parent (and no child or mapping
+        // can be added while `self.lock_ref()` is held), and mapping-attribute safety is forwarded
+        // from `# Safety`.
         unsafe {
             self.vmo.set_cache_policy_locked(guard.as_mut().token_mut(), cache_policy);
         }
@@ -573,9 +561,8 @@ impl VmObjectInterface for VmObjectPhysical {
             let cache_policy = unsafe { self.vmo.get_mapping_cache_policy_locked(guard.token()) };
             // SAFETY: `vmo` is the sole, unpublished reference just returned by `Self::alloc`
             // (carrying full enclosing write provenance). By `get_mapping_cache_policy_locked`'s
-            // `# Safety-usable invariant`, `cache_policy` contains only `ZX_CACHE_POLICY_MASK`
-            // bits and is already authorized for `self`'s enclosing physical range (of which `vmo`
-            // is a subrange).
+            // `# Safety-usable invariant`, `cache_policy` is already authorized for `self`'s
+            // enclosing physical range (of which `vmo` is a subrange).
             unsafe {
                 Self::init_cache_policy(&mut vmo, cache_policy);
             }

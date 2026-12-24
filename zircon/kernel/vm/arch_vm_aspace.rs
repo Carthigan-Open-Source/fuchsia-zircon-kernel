@@ -4,10 +4,16 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
+use core::fmt::{self, Write};
 use core::pin::Pin;
+use core::str::FromStr;
 
 use pin_init::{PinInit, pin_data, pin_init};
 use zx_status::Status;
+use zx_types::{
+    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE,
+    ZX_CACHE_POLICY_WRITE_COMBINING,
+};
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch_rs::arm64::ArmArchVmAspace;
@@ -28,30 +34,150 @@ pub type PageAllocFn = unsafe extern "C" fn(
     pa: *mut PAddr,
 ) -> Result<(), Status>;
 
-// TODO(https://fxbug.dev/529507187): Use bitflags! or equivalent once available.
-pub type ArchMmuFlags = u8;
+/// Cache policy of a mapping. Do not rely on the numeric values: they may change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CachePolicy {
+    #[default]
+    Cached,
+    Uncached,
+    /// Only exists on some arches, otherwise `Uncached`
+    UncachedDevice,
+    /// Only exists on some arches, otherwise `Uncached`
+    WriteCombining,
+}
 
-#[expect(clippy::identity_op)]
-pub const ARCH_MMU_FLAG_CACHED: ArchMmuFlags = 0 << 0;
-pub const ARCH_MMU_FLAG_UNCACHED: ArchMmuFlags = 1 << 0;
-/// Only exists on some arches, otherwise behaves as [`ARCH_MMU_FLAG_UNCACHED`].
-#[expect(clippy::identity_op)]
-pub const ARCH_MMU_FLAG_UNCACHED_DEVICE: ArchMmuFlags = 2 << 0;
-/// Only exists on some arches, otherwise behaves as [`ARCH_MMU_FLAG_UNCACHED`].
-#[expect(clippy::identity_op)]
-pub const ARCH_MMU_FLAG_WRITE_COMBINING: ArchMmuFlags = 3 << 0;
-#[expect(clippy::identity_op)]
-pub const ARCH_MMU_FLAG_CACHE_MASK: ArchMmuFlags = 3 << 0;
-pub const ARCH_MMU_FLAG_PERM_USER: ArchMmuFlags = 1 << 2;
-pub const ARCH_MMU_FLAG_PERM_READ: ArchMmuFlags = 1 << 3;
-pub const ARCH_MMU_FLAG_PERM_WRITE: ArchMmuFlags = 1 << 4;
-pub const ARCH_MMU_FLAG_PERM_EXECUTE: ArchMmuFlags = 1 << 5;
-pub const ARCH_MMU_FLAG_PERM_RWX_MASK: ArchMmuFlags =
-    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
-/// Non-secure memory.
-pub const ARCH_MMU_FLAG_NS: ArchMmuFlags = 1 << 6;
-/// Indicates that flags are not specified.
-pub const ARCH_MMU_FLAG_INVALID: ArchMmuFlags = 1 << 7;
+/// Permissions and cache policy of a mapping.
+// Align to 8 bytes so that all fields can be loaded or stored at once.
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Default, Eq)]
+pub struct ArchMmuFlags {
+    pub cache: CachePolicy,
+    pub user: bool,
+    pub read: bool,
+    pub write: bool,
+    pub execute: bool,
+    /// Non-secure memory.
+    pub non_secure: bool,
+}
+
+impl CachePolicy {
+    /// Returns the `ZX_CACHE_POLICY_*` value for this policy. These values never change.
+    pub const fn to_zx_cache_policy(self) -> u32 {
+        match self {
+            Self::Cached => ZX_CACHE_POLICY_CACHED,
+            Self::Uncached => ZX_CACHE_POLICY_UNCACHED,
+            Self::UncachedDevice => ZX_CACHE_POLICY_UNCACHED_DEVICE,
+            Self::WriteCombining => ZX_CACHE_POLICY_WRITE_COMBINING,
+        }
+    }
+}
+
+impl ArchMmuFlags {
+    /// Returns flags with no permissions and the `Cached` policy.
+    #[inline(always)]
+    pub const fn new() -> Self {
+        Self {
+            cache: CachePolicy::Cached,
+            user: false,
+            read: false,
+            write: false,
+            execute: false,
+            non_secure: false,
+        }
+    }
+
+    /// Returns true if read, write or execute is set. Ignores the other fields.
+    #[inline(always)]
+    pub const fn has_access(self) -> bool {
+        self.read || self.write || self.execute
+    }
+
+    /// Returns true if read is set and write and execute are not. Ignores the other fields.
+    #[inline(always)]
+    pub const fn is_read_only(self) -> bool {
+        self.read && !self.write && !self.execute
+    }
+
+    /// Returns true if every flag set in `needed` is set in `self`. Ignores the cache policy.
+    #[inline(always)]
+    pub(super) const fn has_permissions(self, needed: Self) -> bool {
+        // In this form the compiler tests all flags at once instead of branching on each one.
+        (self.user & needed.user) == needed.user
+            && (self.read & needed.read) == needed.read
+            && (self.write & needed.write) == needed.write
+            && (self.execute & needed.execute) == needed.execute
+            && (self.non_secure & needed.non_secure) == needed.non_secure
+    }
+}
+
+impl PartialEq for ArchMmuFlags {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        // `&` compiles to fewer branches here than `&&` on arm64.
+        (self.cache == other.cache)
+            & (self.user == other.user)
+            & (self.read == other.read)
+            & (self.write == other.write)
+            & (self.execute == other.execute)
+            & (self.non_secure == other.non_secure)
+    }
+}
+
+/// Prints one letter per flag, such as "urw-" or "-rw-D". `FromStr` parses the same letters.
+///
+/// `N` is non-secure, `U` is uncached, `D` is uncached device and `W` is write combining.
+impl fmt::Display for ArchMmuFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_char(if self.user { 'u' } else { '-' })?;
+        f.write_char(if self.read { 'r' } else { '-' })?;
+        f.write_char(if self.write { 'w' } else { '-' })?;
+        f.write_char(if self.execute { 'x' } else { '-' })?;
+        if self.non_secure {
+            f.write_char('N')?;
+        }
+        match self.cache {
+            CachePolicy::Cached => Ok(()),
+            CachePolicy::Uncached => f.write_char('U'),
+            CachePolicy::UncachedDevice => f.write_char('D'),
+            CachePolicy::WriteCombining => f.write_char('W'),
+        }
+    }
+}
+
+/// Prints the same text as `Display`.
+impl fmt::Debug for ArchMmuFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+/// Parses the letters printed by `Display`, in any order. Ignores `-`. At most one letter can be a
+/// cache policy.
+impl FromStr for ArchMmuFlags {
+    type Err = Status;
+
+    fn from_str(s: &str) -> Result<Self, Status> {
+        let mut flags = Self::new();
+        for c in s.chars() {
+            match c {
+                '-' => {}
+                'u' => flags.user = true,
+                'r' => flags.read = true,
+                'w' => flags.write = true,
+                'x' => flags.execute = true,
+                'N' => flags.non_secure = true,
+                'U' | 'D' | 'W' if flags.cache != CachePolicy::Cached => {
+                    return Err(Status::INVALID_ARGS);
+                }
+                'U' => flags.cache = CachePolicy::Uncached,
+                'D' => flags.cache = CachePolicy::UncachedDevice,
+                'W' => flags.cache = CachePolicy::WriteCombining,
+                _ => return Err(Status::INVALID_ARGS),
+            }
+        }
+        Ok(flags)
+    }
+}
 
 // TODO(https://fxbug.dev/529507187): Use bitflags! or equivalent once available.
 pub type ArchAspaceFlags = u8;
@@ -70,12 +196,6 @@ pub const ARCH_UNMAP_OPTION_NONE: ArchUnmapOptions = 0;
 pub const ARCH_UNMAP_OPTION_ENLARGE: ArchUnmapOptions = 1 << 0;
 /// Requests that the accessed bit be harvested, and the page queues updated.
 pub const ARCH_UNMAP_OPTION_HARVEST: ArchUnmapOptions = 1 << 1;
-
-/// Returns true if the MMU flags specify an uncached memory type.
-#[inline]
-pub const fn arch_mmu_flags_uncached(mmu_flags: ArchMmuFlags) -> bool {
-    (mmu_flags & (ARCH_MMU_FLAG_UNCACHED | ARCH_MMU_FLAG_UNCACHED_DEVICE)) != 0
-}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,11 +690,7 @@ impl ArchVmAspace {
         {
             self.inner.query(VAddr(vaddr))
         }
-        #[cfg(target_arch = "aarch64")]
-        {
-            self.inner.query(vaddr).map(|(paddr, flags)| (PAddr(paddr as usize), flags))
-        }
-        #[cfg(target_arch = "riscv64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             self.inner.query(vaddr)
         }
@@ -587,7 +703,7 @@ impl ArchVmAspace {
         end: usize,
         align: usize,
         size: usize,
-        mmu_flags: ArchMmuFlags,
+        mmu_flags: Option<ArchMmuFlags>,
     ) -> usize {
         #[cfg(target_arch = "x86_64")]
         {

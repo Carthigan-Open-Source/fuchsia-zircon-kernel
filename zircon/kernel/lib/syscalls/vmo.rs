@@ -8,10 +8,7 @@ use crate::object::{
     HandleValue, InitialMutability, ProcessDispatcher, VmObjectDispatcher, validate_ranged_resource,
 };
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_UNCACHED,
-    ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING,
-};
+use crate::vm::arch_vm_aspace::CachePolicy;
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_object::{SupplyOptions, VmObject, VmObjectInterface};
 use crate::vm::vm_object_paged::VmObjectPaged;
@@ -21,22 +18,16 @@ use pin_init::stack_pin_init;
 use syscalls_macro::syscall;
 use zx_status::Status;
 use zx_types::{
-    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_MASK, ZX_CACHE_POLICY_UNCACHED,
-    ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING, ZX_HANDLE_INVALID,
-    ZX_OBJ_TYPE_VMO, ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_NEW_VMO, ZX_RIGHT_DUPLICATE,
-    ZX_RIGHT_EXECUTE, ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_MAP, ZX_RIGHT_READ, ZX_RIGHT_RESIZE,
-    ZX_RIGHT_SET_PROPERTY, ZX_RIGHT_WRITE, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_VMEX_BASE,
-    ZX_VMO_CHILD_NO_WRITE, ZX_VMO_CHILD_REFERENCE, ZX_VMO_CHILD_RESIZABLE, ZX_VMO_CHILD_SNAPSHOT,
+    ZX_CACHE_POLICY_CACHED, ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE,
+    ZX_CACHE_POLICY_WRITE_COMBINING, ZX_HANDLE_INVALID, ZX_OBJ_TYPE_VMO,
+    ZX_POL_AMBIENT_MARK_VMO_EXEC, ZX_POL_NEW_VMO, ZX_RIGHT_DUPLICATE, ZX_RIGHT_EXECUTE,
+    ZX_RIGHT_GET_PROPERTY, ZX_RIGHT_MAP, ZX_RIGHT_READ, ZX_RIGHT_RESIZE, ZX_RIGHT_SET_PROPERTY,
+    ZX_RIGHT_WRITE, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_VMEX_BASE, ZX_VMO_CHILD_NO_WRITE,
+    ZX_VMO_CHILD_REFERENCE, ZX_VMO_CHILD_RESIZABLE, ZX_VMO_CHILD_SNAPSHOT,
     ZX_VMO_CHILD_SNAPSHOT_AT_LEAST_ON_WRITE, ZX_VMO_CHILD_SNAPSHOT_MODIFIED,
 };
 
 const LOCAL_TRACE: u32 = 0;
-
-zr::static_assert!(ZX_CACHE_POLICY_CACHED == ARCH_MMU_FLAG_CACHED as u32);
-zr::static_assert!(ZX_CACHE_POLICY_UNCACHED == ARCH_MMU_FLAG_UNCACHED as u32);
-zr::static_assert!(ZX_CACHE_POLICY_UNCACHED_DEVICE == ARCH_MMU_FLAG_UNCACHED_DEVICE as u32);
-zr::static_assert!(ZX_CACHE_POLICY_WRITE_COMBINING == ARCH_MMU_FLAG_WRITE_COMBINING as u32);
-zr::static_assert!(ZX_CACHE_POLICY_MASK == ARCH_MMU_FLAG_CACHE_MASK as u32);
 
 #[syscall]
 pub fn sys_vmo_create(size: u64, options: u32) -> Result<HandleValue, Status> {
@@ -288,9 +279,13 @@ pub fn sys_vmo_op_range(
 #[syscall]
 pub fn sys_vmo_set_cache_policy(handle: HandleValue, cache_policy: u32) -> Result<(), Status> {
     // Sanity check the cache policy.
-    if (cache_policy & !ZX_CACHE_POLICY_MASK) != 0 {
-        return Err(Status::INVALID_ARGS);
-    }
+    let cache_policy = match cache_policy {
+        ZX_CACHE_POLICY_CACHED => CachePolicy::Cached,
+        ZX_CACHE_POLICY_UNCACHED => CachePolicy::Uncached,
+        ZX_CACHE_POLICY_UNCACHED_DEVICE => CachePolicy::UncachedDevice,
+        ZX_CACHE_POLICY_WRITE_COMBINING => CachePolicy::WriteCombining,
+        _ => return Err(Status::INVALID_ARGS),
+    };
 
     // lookup the dispatcher from handle.
     let vmo = ProcessDispatcher::with_current(|up| {
@@ -300,8 +295,8 @@ pub fn sys_vmo_set_cache_policy(handle: HandleValue, cache_policy: u32) -> Resul
     // SAFETY: `VmObjectPaged` enforces physmap cache maintenance and rejects pinned, discardable,
     // and pager-backed VMOs; physical VMO handles are only minted after privileged MMIO resource
     // validation, trusting the holder to select hardware-valid cache attributes for the region.
-    // Both types reject invalid policy bits and policy changes on VMOs with existing mappings,
-    // children, or parents (with matching policies on physical VMOs treated as a no-op).
+    // Both types reject policy changes on VMOs with existing mappings, children, or parents (with
+    // matching policies on physical VMOs treated as a no-op).
     unsafe { vmo.set_mapping_cache_policy(cache_policy)? };
     Ok(())
 }

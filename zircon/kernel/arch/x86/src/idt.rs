@@ -16,7 +16,7 @@ use super::x86::x86_lidt;
 use crate::arch_rs::curr_cpu_num;
 use crate::kernel::mp;
 use crate::kernel::types::VAddr;
-use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_READ;
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::vm::vaddr_to_paddr;
 use crate::vm::vm_aspace::{Commit, VmAspace};
 
@@ -268,7 +268,7 @@ pub(super) unsafe fn idt_setup_readonly() {
                 page::SHIFT as u8,
                 paddr,
                 Commit::No,
-                ARCH_MMU_FLAG_PERM_READ,
+                ArchMmuFlags { read: true, ..Default::default() },
             )
             .expect("Failed to allocate read-only IDT")
     };

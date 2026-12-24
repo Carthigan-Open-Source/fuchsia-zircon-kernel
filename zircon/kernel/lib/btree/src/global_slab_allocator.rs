@@ -467,11 +467,9 @@ mod tests {
         }
         assert_true!(tree.debug_validate_tree());
 
-        // A duplicate key is rejected in place, handing the value back and leaving the tree alone.
+        // A duplicate key is rejected in place, dropping the value and leaving the tree alone.
         match tree.insert(NUM_KEYS / 2, 0xdead) {
-            Err(InsertError::DuplicateKey(value)) => {
-                assert_eq!(0xdead, value);
-            }
+            Err(InsertError::DuplicateKey) => {}
             _ => {
                 assert_true!(false, "duplicate key must be rejected");
             }
@@ -596,12 +594,10 @@ mod tests {
             assert_eq!(key, value.0);
         }
 
-        // A rejected duplicate is handed back intact and dropped by us, not by the tree.
+        // A rejected duplicate is dropped inside `insert`.
         let duplicate = unwrap_some!(kalloc::Box::try_new(Tracked(7, &drops)).ok());
         match tree.insert(7, duplicate) {
-            Err(InsertError::DuplicateKey(value)) => {
-                assert_eq!(7, value.0);
-            }
+            Err(InsertError::DuplicateKey) => {}
             _ => {
                 assert_true!(false, "duplicate key must be rejected");
             }

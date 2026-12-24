@@ -14,9 +14,7 @@ use zx_status::Status;
 
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 use crate::kernel::types::VAddr;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm::vaddr_to_paddr;
 use crate::vm::vm_aspace::{Commit, VmAspace};
 
@@ -278,7 +276,12 @@ unsafe extern "C" fn mem_test(argc: c_int, argv: *const CmdArgs, _flags: u32) ->
                 None,
                 0,
                 Commit::Yes,
-                ARCH_MMU_FLAG_UNCACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags {
+                    cache: CachePolicy::Uncached,
+                    read: true,
+                    write: true,
+                    ..Default::default()
+                },
             )
         };
         let ptr: *mut c_void = match status {

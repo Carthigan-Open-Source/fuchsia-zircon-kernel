@@ -3,7 +3,9 @@
 // found in the LICENSE file.
 
 #include <errno.h>
+#include <regex.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <zircon/types.h>
 
@@ -141,8 +143,29 @@ static bool fread_fwrite_overflow(void) {
   END_TEST;
 }
 
+static bool regcomp_overflow_checks(void) {
+  BEGIN_TEST;
+
+  regex_t re;
+  const size_t huge_len = 1024000;
+  char* huge_pattern = malloc(huge_len + 1);
+  ASSERT_NE(huge_pattern, NULL, "malloc failed");
+  memset(huge_pattern, 'a', huge_len);
+  huge_pattern[huge_len] = '\0';
+  int rc = regcomp(&re, huge_pattern, REG_EXTENDED);
+  free(huge_pattern);
+  ASSERT_EQ(rc, REG_ESPACE, "oversized pattern should return REG_ESPACE");
+
+  ASSERT_EQ(regcomp(&re, "^a(b+)c$", REG_EXTENDED), 0, "valid regcomp failed");
+  ASSERT_EQ(regexec(&re, "abbbc", 0, NULL, 0), 0, "valid regexec failed");
+  regfree(&re);
+
+  END_TEST;
+}
+
 BEGIN_TEST_CASE(musl_tests)
 RUN_TEST(stdio_handle_to_tid_mapping);
 RUN_TEST(strptime_parse_percent_p);
 RUN_TEST(fread_fwrite_overflow);
+RUN_TEST(regcomp_overflow_checks);
 END_TEST_CASE(musl_tests)

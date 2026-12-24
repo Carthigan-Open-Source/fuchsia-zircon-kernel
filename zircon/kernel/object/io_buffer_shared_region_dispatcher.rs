@@ -11,7 +11,7 @@ use crate::kernel::thread::soft_fault;
 use crate::kernel::types::VAddr;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInIovec, UserInPtr, UserInVector};
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_mapping::VmMapping;
@@ -136,7 +136,7 @@ impl IoBufferSharedRegionDispatcher {
             0,
             VmObjectPaged::into_vm_object(vmo.clone()),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )?;
         let mut unmap_guard = zr::defer(|| {
             let _ = mapping.mapping.destroy();

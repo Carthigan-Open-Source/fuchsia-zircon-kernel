@@ -46,10 +46,12 @@ kernel_bindgen_crate("bindings") {
     "memalloc::Pool::AccessCallback",
     "memalloc::Pool::BookkeepingAddressToPointer",
     "memalloc::Pool::List",
+    "memalloc::Pool::Node",
+    "memalloc::Pool::Node::State",
+    "memalloc::Pool::mutable_iterator",
     "memalloc::PoolIteratorState",
     "memalloc::Range",
     "memalloc::Type",
-    "memalloc::internal::RangeIterationContext",
   ]
   opaque_types = [
     "fbl::.*",
@@ -57,8 +59,9 @@ kernel_bindgen_crate("bindings") {
     "memalloc::Pool::AccessCallback",
     "memalloc::Pool::BookkeepingAddressToPointer",
     "memalloc::Pool::List",
+    "memalloc::Pool::Node::State",
+    "memalloc::Pool::mutable_iterator",
     "memalloc::PoolIteratorState",
-    "memalloc::internal::RangeIterationContext",
   ]
   var_allowlist = [
     "memalloc::Pool_kBookkeepingChunkSize",
@@ -122,6 +125,7 @@ rustc_library("memalloc-rs") {
   sources = [
     "src/algorithm.rs",
     "src/lib.rs",
+    "src/list.rs",
     "src/pool.rs",
     "src/range.rs",
     "src/testing.rs",

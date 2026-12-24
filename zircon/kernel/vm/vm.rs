@@ -5,10 +5,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-use super::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE, ArchMmuFlags,
-};
+use super::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use super::page::VmPagePtr;
 use super::page_state::VmPageState;
 use super::physmap::{is_physmap_addr, paddr_to_physmap, physmap_to_paddr};
@@ -140,25 +137,17 @@ fn to_arch_mmu_flags(
     perms: phys_handoff::MappingPermissions,
     type_: phys_handoff::MappingType,
 ) -> ArchMmuFlags {
-    let mut flags: ArchMmuFlags = 0;
-    match type_ {
-        phys_handoff::MappingType::Normal => {
-            flags |= ARCH_MMU_FLAG_CACHED;
-        }
-        phys_handoff::MappingType::Mmio => {
-            flags |= ARCH_MMU_FLAG_UNCACHED_DEVICE;
-        }
+    let cache = match type_ {
+        phys_handoff::MappingType::Normal => CachePolicy::Cached,
+        phys_handoff::MappingType::Mmio => CachePolicy::UncachedDevice,
+    };
+    ArchMmuFlags {
+        cache,
+        read: perms.readable(),
+        write: perms.writable(),
+        execute: perms.executable(),
+        ..Default::default()
     }
-    if perms.readable() {
-        flags |= ARCH_MMU_FLAG_PERM_READ;
-    }
-    if perms.writable() {
-        flags |= ARCH_MMU_FLAG_PERM_WRITE;
-    }
-    if perms.executable() {
-        flags |= ARCH_MMU_FLAG_PERM_EXECUTE;
-    }
-    flags
 }
 
 /// Reserves each mapping in `mappings` within `vmar` and maps its KASAN shadow when required.
@@ -580,6 +569,8 @@ mod console {
     use crate::vm::physmap::{is_physmap_phys_addr, paddr_to_physmap};
     use crate::vm::vm_aspace::VmAspace;
     use core::ffi::{c_int, c_void};
+    use core::fmt::Write;
+    use debug::dprintf::KernelConsoleWriter;
     use kprint::kprintln;
     use zx_status::Status;
 
@@ -606,6 +597,7 @@ mod console {
             kprintln!("{:s} virt2phys <address>", cmd_name);
             kprintln!("{:s} map <phys> <virt> <count> <flags>", cmd_name);
             kprintln!("{:s} unmap <virt> <count>", cmd_name);
+            kprintln!("flags: letters from \"urwxNUDW\", such as \"rwD\"");
             Status::INTERNAL.into_raw()
         };
         let not_enough_args = || -> c_int {
@@ -645,7 +637,8 @@ mod console {
             match VmAspace::kernel_aspace().arch_aspace().query(args[2].arg_uint as usize) {
                 Ok((pa, mmu_flags)) => {
                     kprintln!("arch_mmu_query returns {}", zx_status::sys::ZX_OK);
-                    kprintln!("\tpa {:#x}, flags {:#x}", pa.0, mmu_flags);
+                    let _ =
+                        writeln!(&mut KernelConsoleWriter, "\tpa {:#x}, flags {mmu_flags}", pa.0);
                 }
                 Err(s) => {
                     kprintln!("arch_mmu_query returns {}", s.into_raw());
@@ -661,6 +654,10 @@ mod console {
                 return -1;
             }
 
+            let Ok(flags) = args[5].as_str().parse::<ArchMmuFlags>() else {
+                kprintln!("invalid flags");
+                return usage();
+            };
             // SAFETY: Console debugging command mapping user-specified physical pages into
             // kernel virtual address space.
             let err = Status::result_into_raw(unsafe {
@@ -668,7 +665,7 @@ mod console {
                     args[3].arg_uint as usize,
                     PAddr(args[2].arg_uint as usize),
                     args[4].arg_uint as u32 as usize,
-                    args[5].arg_uint as ArchMmuFlags,
+                    flags,
                 )
             });
             kprintln!("arch_mmu_map returns {}", err);

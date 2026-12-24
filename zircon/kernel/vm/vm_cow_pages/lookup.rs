@@ -384,6 +384,10 @@ pub struct LookupCursor<'a> {
     /// The current offset in `target`. This will always be <= `end_offset` and is only allowed to
     /// increase. The validity of this range is checked prior to construction by
     /// `get_lookup_cursor_locked`.
+    ///
+    /// # Safety
+    ///
+    /// Page aligned: the range that `new` is given is, and the cursor only moves by whole pages.
     offset: u64,
 
     /// The offset in `target` at which the cursor ceases being valid. The `end_offset` itself will
@@ -500,6 +504,7 @@ impl<'a> LookupCursor<'a> {
     ///   limits or sizes of `target` or of the owner the cursor has locked. Once something else has
     ///   changed one of them, the cursor may only be dropped.
     /// * `target` must be `LifeCycle::Alive` and must not be a hidden node.
+    /// * `range` must be page aligned.
     #[inline]
     pub(super) unsafe fn new(target: &'a VmCowPages, range: VmCowRange) -> impl PinInit<Self> {
         debug_assert!(target.lock_is_held());
@@ -536,6 +541,10 @@ impl<'a> LookupCursor<'a> {
     /// generation `max_request_pages` controls how many pages you intend to lookup, and must not
     /// exceed the remaining window of the cursor.
     ///
+    /// `currently_faulting` is the page fault that the lookup is for, if any. If the lookup forks
+    /// the zero page, the mapping that is faulting can skip the unmap of that page (see
+    /// `RangeChange::UnmapZeroPage`).
+    ///
     /// Unless newly allocated, the returned page has its access time updated unless disabled via
     /// [`disable_mark_accessed`](Self::disable_mark_accessed).
     ///
@@ -565,12 +574,13 @@ impl<'a> LookupCursor<'a> {
     /// then this call begins no add-page transaction and replaces no page: it inserts no node
     /// into the page list of the target, removes none from it, and creates no `&mut VmPageList`
     /// or `&mut VmPageListNode` into it.
-    pub unsafe fn require_owned_page(
+    pub(in crate::vm) unsafe fn require_owned_page(
         mut self: Pin<&mut Self>,
         will_write: bool,
         max_request_pages: u64,
         mut deferred: Pin<&mut DeferredOps<'_>>,
         page_request: Pin<&MultiPageRequest>,
+        currently_faulting: Option<&CurrentlyFaulting<'_>>,
     ) -> Result<RequireResult, Status> {
         // Make sure the cursor is valid.
         self.as_mut().establish_cursor();
@@ -613,8 +623,8 @@ impl<'a> LookupCursor<'a> {
                     // otherwise access `page_request`.
                     let anonymous = unsafe { page_request.get_anonymous() };
                     // SAFETY: `page` is the page at `offset` in `target`, whose lock `this.token`
-                    // proves is held, `offset` is page aligned as the range of the cursor is
-                    // (`get_lookup_cursor_locked`), no reference into `target`'s page list is live
+                    // proves is held, `offset` is page aligned by the safety invariant of the
+                    // cursor's `offset`, no reference into `target`'s page list is live
                     // (`owner_cursor` is a raw pointer and `replace_page_locked` updates the slot
                     // at `offset` in place without otherwise modifying the page list), and per
                     // `# Safety` `deferred` was made for `target`.
@@ -691,6 +701,7 @@ impl<'a> LookupCursor<'a> {
                         DirtyState::Untracked,
                         deferred,
                         anonymous,
+                        currently_faulting,
                     )
                 };
             }
@@ -794,7 +805,8 @@ impl<'a> LookupCursor<'a> {
                 // The allocation list satisfies the contract of `give_alloc_list`, and per
                 // `# Safety` `deferred` was made for `target`. The page list conditions of
                 // `begin_add_page_locked` hold for `target` and the cursor's offset, as for the
-                // first call of `target_allocate_copy_page_as_result` above.
+                // first call of `target_allocate_copy_page_as_result` above. The cursor's offset
+                // is page aligned by its safety invariant.
                 let res_page = unsafe {
                     target.fork_marker_locked(
                         this.token,
@@ -807,6 +819,7 @@ impl<'a> LookupCursor<'a> {
                         zero_fork,
                         deferred,
                         anonymous,
+                        currently_faulting,
                     )
                 }?;
 
@@ -830,6 +843,7 @@ impl<'a> LookupCursor<'a> {
                     if target_page_dirty { DirtyState::Dirty } else { DirtyState::Clean },
                     deferred,
                     anonymous,
+                    currently_faulting,
                 )
             };
         }
@@ -900,7 +914,7 @@ impl<'a> LookupCursor<'a> {
     /// Attempts to lookup the next offset in the VMO and return a page that is readable or
     /// writable based on the `will_write` flag.
     ///
-    /// Cursor advancement, `page_request`, and access-time behavior match
+    /// Cursor advancement, `page_request`, `currently_faulting`, and access-time behavior match
     /// [`require_owned_page`](Self::require_owned_page).
     ///
     /// `max_request_pages` must be non-zero and at most the number of pages left in the range of
@@ -920,19 +934,26 @@ impl<'a> LookupCursor<'a> {
     /// committed (owned by the cursor's target if `will_write`) until the next operation on, or
     /// drop of, this cursor, which holds its owner's lock until then.
     #[inline]
-    pub unsafe fn require_page(
+    pub(in crate::vm) unsafe fn require_page(
         self: Pin<&mut Self>,
         will_write: bool,
         max_request_pages: u64,
         deferred: Pin<&mut DeferredOps<'_>>,
         page_request: Pin<&MultiPageRequest>,
+        currently_faulting: Option<&CurrentlyFaulting<'_>>,
     ) -> Result<RequireResult, Status> {
         // Being writable implies owning the page, so forward to the correct operation.
         if will_write {
             // SAFETY: The caller upholds the contract of `require_owned_page`, which is the same
             // as this function's.
             return unsafe {
-                self.require_owned_page(true, max_request_pages, deferred, page_request)
+                self.require_owned_page(
+                    true,
+                    max_request_pages,
+                    deferred,
+                    page_request,
+                    currently_faulting,
+                )
             };
         }
         self.require_read_page(max_request_pages, deferred, page_request)
@@ -1506,6 +1527,7 @@ impl<'a> LookupCursor<'a> {
     /// Allocates a new page for the target that is a copy of the provided `source` page. On
     /// success page is inserted into target at the current `offset` and the cursor is incremented.
     /// If beginning the insertion fails the cursor is invalidated and `offset` is unchanged.
+    /// `currently_faulting` is the page fault that the copy is for, if any.
     ///
     /// # Safety
     ///
@@ -1531,6 +1553,7 @@ impl<'a> LookupCursor<'a> {
         dirty_state: DirtyState,
         mut deferred: Pin<&mut DeferredOps<'_>>,
         page_request: &mut AnonymousPageRequest,
+        currently_faulting: Option<&CurrentlyFaulting<'_>>,
     ) -> Result<RequireResult, Status> {
         let target: &'a VmCowPages = self.target;
         let offset = self.offset;
@@ -1640,8 +1663,8 @@ impl<'a> LookupCursor<'a> {
         // we can use a more optimal unmap request ourselves. However, if the zero content came from
         // a hidden owner with a pending child range update (e.g. a concurrent `dedup_zero_page`
         // whose deferred unmap has not yet run), mappings in `target` may still point to the old
-        // page rather than the shared zero page, so perform a full `Unmap` instead of
-        // `UnmapZeroPage`.
+        // page rather than the shared zero page, so perform a full `Unmap` that the faulting
+        // mapping does not skip.
         let (owner, owner_token) = self.owner_info.owner.locked_or(target, &self.token);
         let unmap_zero_page = source == vm_get_zero_page()
             && owner.pending_child_range_updates_locked(owner_token) == 0;
@@ -1661,13 +1684,17 @@ impl<'a> LookupCursor<'a> {
         debug_assert!(!old.is_page_or_ref());
         if unmap_zero_page {
             // SAFETY: `self.token` witnesses ownership of `target`'s own lock, and per `# Safety`
-            // `deferred` was made for `target`.
+            // `deferred` was made for `target`. `offset` is the cursor's offset, which is page
+            // aligned by its safety invariant. `out_page` was just allocated and added there, so
+            // it is not pinned. The content of `target` at `offset` was the zero page until now,
+            // and no range update of the owner is pending for its children, so any mapping of it
+            // only maps the shared zero page.
             unsafe {
-                target.range_change_update_locked(
+                target.unmap_forked_zero_page_locked(
                     &self.token,
-                    VmCowRange::new(offset, ::page::SIZE as u64),
-                    RangeChangeOp::UnmapZeroPage,
-                    Some(deferred.as_mut()),
+                    offset,
+                    currently_faulting,
+                    deferred.as_mut(),
                 );
             }
         }
@@ -1700,7 +1727,7 @@ impl<'a> LookupCursor<'a> {
             // SAFETY: `paged` is `target`'s paged backlink so it shares `target`'s object lock,
             // which `self.token` witnesses.
             && unsafe { paged.vmo().get_mapping_cache_policy_locked(&self.token) }
-                != ARCH_MMU_FLAG_CACHED
+                != CachePolicy::Cached
         {
             core::hint::cold_path();
             // SAFETY: Two operations. `out_page.paddr()`: `out_page` was just added to `target`,
@@ -2801,6 +2828,7 @@ impl VmCowPages {
     ///
     /// * `token` must be for the lock of `self`.
     /// * `self` must be `LifeCycle::Alive` and must not be a hidden node.
+    /// * `range` must be page aligned.
     #[inline]
     pub(in crate::vm) unsafe fn get_lookup_cursor_locked<'a>(
         &'a self,

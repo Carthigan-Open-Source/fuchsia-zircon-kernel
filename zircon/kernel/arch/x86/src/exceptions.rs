@@ -1358,35 +1358,18 @@ pub unsafe fn remove_exception_context(thread: *mut Thread) {
 #[unittest::suite(name = "x86_exceptions")]
 mod tests {
     use super::{ArchExceptionContext, CAltHex, Iframe, arch_fill_in_exception_context};
-    use core::fmt::{self, Write};
+    use core::fmt::Write;
+    use fbl::StringBuffer;
     use unittest::{expect_eq, expect_true};
     use zerocopy::FromZeros;
     use zx_types::zx_exception_report_t;
 
-    struct SliceWriter<'a> {
-        buf: &'a mut [u8],
-        pos: usize,
-    }
-
-    impl Write for SliceWriter<'_> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            let bytes = s.as_bytes();
-            let end = self.pos.checked_add(bytes.len()).ok_or(fmt::Error)?;
-            let dst = self.buf.get_mut(self.pos..end).ok_or(fmt::Error)?;
-            dst.copy_from_slice(bytes);
-            self.pos = end;
-            Ok(())
-        }
-    }
-
     /// Verifies `CAltHex` matches C `%#<width>lx` formatting for zero and non-zero values.
     #[test]
     fn test_c_alt_hex() {
-        let mut raw = [0u8; 32];
-        let mut w = SliceWriter { buf: &mut raw, pos: 0 };
+        let mut w = StringBuffer::<33>::new();
         expect_true!(write!(w, "{:8x}|{:8x}", CAltHex(0), CAltHex(0x2a)).is_ok());
-        let len = w.pos;
-        expect_true!(&raw[..len] == b"       0|    0x2a");
+        expect_true!(w.valid_utf8_prefix() == "       0|    0x2a");
     }
 
     /// Verifies `arch_fill_in_exception_context` for hardware and synthetic frames.

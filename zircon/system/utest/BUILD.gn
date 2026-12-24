@@ -43,7 +43,6 @@ group("tests") {
     "dlopen-indirect-deps:tests",
     "inspector:tests",
     "libc:tests",
-    "psutils:tests",
     "trace:tests",
   ]
   if (current_os == "linux") {

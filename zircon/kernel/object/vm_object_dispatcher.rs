@@ -11,7 +11,7 @@ use super::handle::KernelHandle;
 use crate::counters::define_kcounter;
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
-use crate::vm::arch_vm_aspace::ArchMmuFlags;
+use crate::vm::arch_vm_aspace::CachePolicy;
 use crate::vm::stream_size_manager::{Operation as StreamSizeManagerOperation, StreamSizeManager};
 use crate::vm::vm_object::{
     CacheOpType, ChildType, EvictionHint, RangeChangeOp, Resizability, SnapshotType, VmObject,
@@ -182,7 +182,7 @@ pub fn vmo_to_info_entry(
     entry.num_children = vmo.num_children() as usize;
     entry.num_mappings = vmo.num_mappings() as usize;
     entry.share_count = vmo.share_count() as usize;
-    entry.cache_policy = vmo.get_mapping_cache_policy() as u32;
+    entry.cache_policy = vmo.get_mapping_cache_policy().to_zx_cache_policy();
     match vmo.as_typed() {
         VmObjectRef::Paged(paged) => {
             entry.size_bytes = paged.size();
@@ -719,9 +719,7 @@ impl VmObjectDispatcher {
     /// # Safety
     ///
     /// Caller must uphold [`VmObjectInterface::set_mapping_cache_policy`]'s `# Safety` contract.
-    pub unsafe fn set_mapping_cache_policy(&self, cache_policy: u32) -> Result<(), Status> {
-        let cache_policy =
-            ArchMmuFlags::try_from(cache_policy).map_err(|_| Status::INVALID_ARGS)?;
+    pub unsafe fn set_mapping_cache_policy(&self, cache_policy: CachePolicy) -> Result<(), Status> {
         // SAFETY: Forwarded from caller.
         unsafe { self.vmo().set_mapping_cache_policy(cache_policy) }
     }
@@ -1010,6 +1008,7 @@ const fn round_down_page_size(val: u64) -> u64 {
 mod tests {
     use super::{InitialMutability, VmObject, VmObjectDispatcher, VmoOwnership, vmo_to_info_entry};
     use crate::user_copy::UserInOutPtr;
+    use crate::vm::arch_vm_aspace::CachePolicy;
     use crate::vm::stream_size_manager::StreamSizeManager;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use fbl::NameArray;
@@ -1252,17 +1251,13 @@ mod tests {
         unittest::expect_true!((mapping_info.flags & ZX_INFO_VMO_VIA_MAPPING) != 0);
         unittest::expect_eq!(mapping_info.handle_rights, 0);
 
-        // Verify set_mapping_cache_policy rejects invalid flags and updates cache_policy on valid
-        // flags.
+        // Verify set_mapping_cache_policy updates cache_policy.
         // SAFETY: `paged_vmo` is an unmapped, childless RAM-backed paged VMO created in this test.
-        let bad_policy = unsafe { disp.set_mapping_cache_policy(u32::MAX) };
-        unittest::expect_eq!(Status::result_into_raw(bad_policy), Status::INVALID_ARGS.into_raw());
-        // SAFETY: As above, `paged_vmo` is an unmapped, childless RAM-backed paged VMO.
-        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED) });
+        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(CachePolicy::Uncached) });
         let updated_info = disp.get_vmo_info(rights);
         unittest::expect_eq!(updated_info.cache_policy, ZX_CACHE_POLICY_UNCACHED);
         // SAFETY: As above, `paged_vmo` is an unmapped, childless RAM-backed paged VMO.
-        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(ZX_CACHE_POLICY_CACHED) });
+        unittest::assert_ok!(unsafe { disp.set_mapping_cache_policy(CachePolicy::Cached) });
 
         // Commit, zero, and decommit via range_op.
         let null_buf = UserInOutPtr::new(core::ptr::null_mut());

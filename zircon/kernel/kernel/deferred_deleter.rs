@@ -1601,7 +1601,7 @@ pub(crate) mod tests {
     };
     use crate::user_memory::UserMemory;
     use crate::vm::anonymous_page_request::AnonymousPageRequest;
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER};
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::fault::{self, flag as pf_flag};
     use crate::vm::page::VmPagePtr;
     use crate::vm::page_source::{
@@ -2140,8 +2140,9 @@ pub(crate) mod tests {
         stack_pin_init!(let page_request = MultiPageRequest::new());
         let vmo = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 4 * PAGE_SIZE, 0));
         assert_ok!(vmo.decommit_range(0, PAGE_SIZE));
-        // SAFETY: `page_request` holds no active request, and it is waited on below (or canceled
-        // when dropped on an early return) before `vmo` is used with another request.
+        // SAFETY: The offset is 0. `page_request` holds no active request, and it is waited on
+        // below (or canceled when dropped on an early return) before `vmo` is used with another
+        // request.
         let status = unsafe { vmo.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
         assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
 
@@ -2445,7 +2446,7 @@ pub(crate) mod tests {
             0,
             VmObjectPaged::into_vm_object(root_paged.clone()),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+            ArchMmuFlags { read: true, user: true, ..Default::default() },
         ));
         let contig_mapping =
             unwrap_ok!(unwrap_some!(user.root_vmar()).create_vm_mapping_no_overwrite(
@@ -2455,7 +2456,7 @@ pub(crate) mod tests {
                 0,
                 VmObjectPaged::into_vm_object(contig.clone()),
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                ArchMmuFlags { read: true, user: true, ..Default::default() },
             ));
 
         {

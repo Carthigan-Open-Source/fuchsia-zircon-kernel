@@ -164,7 +164,13 @@ impl Guest {
         // normal blockable thread context (asserted above) for `vaddr_to_paddr` on GICv2.
         match gic_get_gicv() {
             Ok(gicv_paddr) => {
-                guest.gpa.map_interrupt_controller(GICV_ADDRESS, gicv_paddr, GICV_SIZE)?;
+                // SAFETY: By `gic_get_gicv`'s safety-usable invariant, the kernel maps
+                // `[gicv_paddr, gicv_paddr + GICV_SIZE)` only as uncached device memory.
+                // `map_interrupt_controller` fails on a range that is not page aligned, so it maps
+                // no other bytes.
+                unsafe {
+                    guest.gpa.map_interrupt_controller(GICV_ADDRESS, gicv_paddr, GICV_SIZE)?;
+                }
             }
             Err(Status::NOT_FOUND) => {}
             Err(status) => return Err(status),
@@ -257,7 +263,7 @@ impl PinnedDrop for Guest {
 mod tests {
     use super::{Guest, MAX_GUEST_VCPUS, VpidAllocator};
     use crate::object::PortDispatcher;
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_address_region::flag as vmar_flag;
@@ -343,7 +349,7 @@ mod tests {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         ));
         // Disable the VM scanner so page harvesting cannot unmap the test mapping concurrently
         // between `map_range` and `arch_aspace().query`.

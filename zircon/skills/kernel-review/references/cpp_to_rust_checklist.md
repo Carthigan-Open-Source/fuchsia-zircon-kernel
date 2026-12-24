@@ -123,12 +123,12 @@ gaps.
     existing in-tree utilities (`core::mem::DropGuard`, `zr::InlineFn` /
     `zr::SendInlineFnMut`, `Box::try_pin_init`, `write_pin_init`,
     `pin_init::pin_init_array_from_fn`, `fbl::Vector::truncate`,
-    `fbl::StringBuffer`, `&CStr` with `{:s}` in `kprint!`,
+    `&CStr` with `{:s}` in `kprint!`,
     `DurationMono::from_seconds(1).into_nanos()`, `div_ceil`, and
     `UnsafeCell::get_mut()` when holding `Pin<&mut Self>`) over hand-rolled
     `Drop` cleanup structs, bespoke `(func, ctx)` closure erasure structs and
-    `extern "C"` trampolines, hand-rolled `unsafe` closures, custom buffer
-    types, hand-written ceiling divisions (`(n + d - 1) / d`), magic numbers
+    `extern "C"` trampolines, hand-rolled `unsafe` closures,
+    hand-written ceiling divisions (`(n + d - 1) / d`), magic numbers
     (`1_000_000_000`), or raw pointer dereferences in `Drop`. (For nullable
     empty C/FFI slices, use `zr::slice_from_raw_parts[_mut]` per
     [unsafe_rust_checklist.md](unsafe_rust_checklist.md).)
@@ -143,6 +143,28 @@ gaps.
     return values (`c_int` / `ssize_t`, e.g., `FILE::write`) directly `as usize`
     without clamping or checking `< 0` (e.g., `max(res, 0) as usize`), which
     sign-extends negative errors into huge unsigned counts.
+4.  **Existing types to format text**: Do not write a custom buffer or console
+    sink implementing `core::fmt::Write`, in tests either (thin test adapters
+    like a shared `RefCell` wrapper are fine). In the kernel, use:
+    *   `fbl::StringBuffer<N>` for a buffer that stores its bytes inline. `N`
+        includes the null terminator. Read it with `valid_utf8_prefix()`,
+        `as_cstr()` or as bytes.
+    *   `fbl::NameArray::from_fmt` for an object name. It also stores its bytes
+        inline.
+    *   `libc::stdio::StringFile` to write into an existing `&mut [u8]`, or to
+        pass a `FILE*` to C++ (`with_file`).
+    *   `debug::KernelConsoleWriter` where a `core::fmt::Write` has to print to
+        the console. Otherwise use `kprint!`.
+    *   `kprint::kformat!`, which is a macro and not a type, to format into a
+        `&mut [u8]` without `core::fmt`.
+
+    Check these points:
+    *   All but `KernelConsoleWriter` drop what does not fit and report no
+        error. They can cut a UTF-8 character in half, so do not use
+        `from_utf8_unchecked` on the result. `StringBuffer::valid_utf8_prefix()`
+        leaves out the incomplete character.
+    *   A large inline buffer in a local variable uses that much kernel stack.
+        If there is existing memory to write to, use `StringFile`.
 
 ## Behavioral, debug-switch, branch-hint, and control-flow parity
 

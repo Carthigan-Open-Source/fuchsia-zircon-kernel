@@ -17,11 +17,7 @@ mod vmo_rs {
     use crate::user_copy::UserInOutPtr;
     use crate::user_memory::UserMemory;
     use crate::vm::anonymous_page_request::AnonymousPageRequest;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ,
-        ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED,
-        ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING,
-    };
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
     use crate::vm::attribution::{AttributionCounts, FractionalBytes};
     use crate::vm::compressor::{CompressResult, VmCompressor};
     use crate::vm::discardable_vmo_tracker::{DiscardablePageCounts, DiscardableVmoTracker};
@@ -316,7 +312,7 @@ mod vmo_rs {
         let vmo = unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE));
         let cache_policy = vmo.vmo().get_mapping_cache_policy();
         // check initial cache policy
-        expect_eq!(ARCH_MMU_FLAG_UNCACHED, cache_policy);
+        expect_eq!(CachePolicy::Uncached, cache_policy);
         // check contiguous
         expect_true!(vmo.is_contiguous());
 
@@ -1023,7 +1019,7 @@ mod vmo_rs {
     fn vmo_cache_test() {
         let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
         let ka = VmAspace::kernel_aspace();
-        let cache_policy = ARCH_MMU_FLAG_UNCACHED_DEVICE;
+        let cache_policy = CachePolicy::UncachedDevice;
 
         // Test that the flags set/get properly
         {
@@ -1038,58 +1034,16 @@ mod vmo_rs {
         }
 
         // Test valid flags
-        for i in 0..=ARCH_MMU_FLAG_CACHE_MASK {
+        for policy in [
+            CachePolicy::Cached,
+            CachePolicy::Uncached,
+            CachePolicy::UncachedDevice,
+            CachePolicy::WriteCombining,
+        ] {
             let vmo =
                 unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
             // SAFETY: `vmo` has no future mappings.
-            expect_ok!(unsafe { vmo.set_mapping_cache_policy(i) }, "try setting valid flags");
-        }
-
-        // Test invalid flags
-        for i in (ARCH_MMU_FLAG_CACHE_MASK + 1)..32 {
-            let vmo =
-                unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
-            // SAFETY: `vmo` has no future mappings.
-            expect_eq!(
-                Status::result_into_raw(unsafe { vmo.set_mapping_cache_policy(i) }),
-                Status::INVALID_ARGS.into_raw(),
-                "try set with invalid flags"
-            );
-        }
-
-        // Test valid flags with invalid flags
-        // SAFETY: `vmo` has no future mappings.
-        {
-            let vmo =
-                unwrap_ok!(VmObjectPhysical::create(pa, PAGE_SIZE_USIZE), "vmobject creation\n");
-            expect_eq!(
-                Status::result_into_raw(unsafe {
-                    vmo.set_mapping_cache_policy(cache_policy | 0x5)
-                }),
-                Status::INVALID_ARGS.into_raw(),
-                "bad 0x5"
-            );
-            expect_eq!(
-                Status::result_into_raw(unsafe {
-                    vmo.set_mapping_cache_policy(cache_policy | 0xa)
-                }),
-                Status::INVALID_ARGS.into_raw(),
-                "bad 0xA"
-            );
-            expect_eq!(
-                Status::result_into_raw(unsafe {
-                    vmo.set_mapping_cache_policy(cache_policy | 0x55)
-                }),
-                Status::INVALID_ARGS.into_raw(),
-                "bad 0x55"
-            );
-            expect_eq!(
-                Status::result_into_raw(unsafe {
-                    vmo.set_mapping_cache_policy(cache_policy | 0xaa)
-                }),
-                Status::INVALID_ARGS.into_raw(),
-                "bad 0xAA"
-            );
+            expect_ok!(unsafe { vmo.set_mapping_cache_policy(policy) }, "try setting valid flags");
         }
 
         // Test that changing policy while mapped is blocked
@@ -1341,7 +1295,7 @@ mod vmo_rs {
         let (paddr_writable, mmu_flags) =
             unwrap_ok!(aspace.arch_aspace().query(mapping.base()), "query aspace");
 
-        expect_true!((mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0, "mapping is writable check");
+        expect_true!(mmu_flags.write, "mapping is writable check");
 
         // Clone the VMO, which causes the parent to have to downgrade any mappings to read-only so
         // that copy-on-write can take place. Need to set a fake user id so that the COW creation
@@ -1355,7 +1309,7 @@ mod vmo_rs {
         // Aspace should now have a read only mapping with the same underlying page.
         let (paddr_readable, mmu_flags) =
             unwrap_ok!(aspace.arch_aspace().query(mapping.base()), "query aspace");
-        expect_false!((mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0, "mapping is read only check");
+        expect_false!(mmu_flags.write, "mapping is read only check");
         expect_eq!(paddr_writable.0, paddr_readable.0, "mapping has same page");
     }
 
@@ -3121,7 +3075,7 @@ mod vmo_rs {
                     alloc_size as usize,
                     0,
                     Commit::Yes,
-                    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                    ARCH_RW_FLAGS,
                 )
             });
 
@@ -3194,8 +3148,7 @@ mod vmo_rs {
             // Fault the absent page. The PhysicalPageProvider always operates asynchronously, so
             // this must return SHOULD_WAIT and leave page_request holding a reference to the
             // PageSource.
-            // SAFETY: Test owns the VMO and the page request, meeting all underlying safety
-            // obligations.
+            // SAFETY: The offset is 0, and the test owns the VMO and the page request.
             let status =
                 unsafe { vmo.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
             assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
@@ -3250,8 +3203,8 @@ mod vmo_rs {
 
         // Queue `req1` for page 0 without waiting on it yet.
         stack_pin_init!(let req1 = MultiPageRequest::new());
-        // SAFETY: `page_request` is `Some` and points to a freshly initialized `MultiPageRequest`
-        // with no active request.
+        // SAFETY: The offset is 0. `page_request` is `Some` and points to a freshly initialized
+        // `MultiPageRequest` with no active request.
         let status =
             unsafe { contiguous_vmo.get_page(0, fault::flag::SW_FAULT, Some(req1.as_ref())) };
         assert_err!(status.map(|_| ()), Status::SHOULD_WAIT);
@@ -3486,8 +3439,7 @@ mod vmo_rs {
             };
             let mut waited = false;
             loop {
-                // SAFETY: Test owns `vmo1` and `page_request`, meeting all underlying safety
-                // obligations.
+                // SAFETY: The offset is 0, and the test owns `vmo1` and `page_request`.
                 let status =
                     unsafe { vmo1.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
                 match status {
@@ -3516,8 +3468,7 @@ mod vmo_rs {
         assert_ok!(vmo2.decommit_range(0, PAGE_SIZE));
         let mut waited = false;
         loop {
-            // SAFETY: Test owns `vmo2` and `page_request`, meeting all underlying safety
-            // obligations.
+            // SAFETY: The offset is 0, and the test owns `vmo2` and `page_request`.
             let status =
                 unsafe { vmo2.get_page(0, fault::flag::SW_FAULT, Some(page_request.as_ref())) };
             match status {
@@ -4106,7 +4057,7 @@ mod vmo_rs {
         const CHUNK_LEN: usize = 256;
         let fill = [0xffu8; CHUNK_LEN];
 
-        for policy in [ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_UNCACHED] {
+        for policy in [CachePolicy::Cached, CachePolicy::Uncached] {
             let vmo =
                 unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
 
@@ -4142,7 +4093,7 @@ mod vmo_rs {
             // and nothing mutates the page while `bytes` is live.
             let bytes = unsafe { slice::from_raw_parts(read_ptr, PAGE_SIZE_USIZE) };
 
-            if policy == ARCH_MMU_FLAG_CACHED {
+            if policy == CachePolicy::Cached {
                 expect_ok!(res);
                 expect_true!(bytes[..ZERO_LEN].iter().all(|&b| b == 0));
                 expect_true!(bytes[ZERO_LEN..].iter().all(|&b| b == 0xff));
@@ -5212,8 +5163,8 @@ mod vmo_rs {
             // Use fault::flag::FAULT_MASK so that GetPage attempts to acquire a page if none is
             // present in the local page list.
             stack_pin_init!(let page_request = MultiPageRequest::new());
-            // SAFETY: Test owns the VMO and page request, meeting all underlying safety
-            // obligations.
+            // SAFETY: `i` is a multiple of the page size, and the test owns the VMO and the page
+            // request.
             let status =
                 unsafe { vmo.get_page(i, fault::flag::FAULT_MASK, Some(page_request.as_ref())) };
             if status == Err(Status::SHOULD_WAIT) {
@@ -5775,7 +5726,7 @@ mod vmo_rs {
                 vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
                 clone,
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ARCH_RW_FLAGS,
             )
         );
         let mapping = DropGuard::new(result.mapping, |mapping| {
@@ -7284,7 +7235,7 @@ mod vmo_rs {
 
         // Part 2: Forking or committing a zero marker from a hidden parent with a pending child
         // range update (e.g., during a concurrent `DedupZeroPage`) must perform a full unmap
-        // instead of `UnmapZeroPage`.
+        // that the faulting mapping does not skip.
         #[test_helper]
         fn test_zero_marker(write_fault: bool) -> bool {
             let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
@@ -7393,12 +7344,12 @@ mod vmo_rs {
 
             // SAFETY: `vmo` has no future mappings.
             expect_err!(
-                unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+                unsafe { vmo.set_mapping_cache_policy(CachePolicy::Uncached) },
                 Status::BAD_STATE
             );
             // SAFETY: `vmo` has no future mappings.
             expect_err!(
-                unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_CACHED) },
+                unsafe { vmo.set_mapping_cache_policy(CachePolicy::Cached) },
                 Status::BAD_STATE
             );
         }
@@ -7425,7 +7376,7 @@ mod vmo_rs {
 
             // SAFETY: `clone1` has no future mappings.
             expect_err!(
-                unsafe { clone1.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) },
+                unsafe { clone1.set_mapping_cache_policy(CachePolicy::Uncached) },
                 Status::BAD_STATE
             );
         }
@@ -7960,7 +7911,7 @@ mod vmo_rs {
                 0,
                 VmObjectPaged::into_vm_object(fixture.c1.clone()),
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                ArchMmuFlags { user: true, read: true, ..Default::default() },
             ));
             assert_ok!(map1.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
             assert_true!(fixture.hidden.debug_is_marker(0));
@@ -7973,7 +7924,7 @@ mod vmo_rs {
                 0,
                 VmObjectPaged::into_vm_object(fixture.c2.clone()),
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_USER,
+                ArchMmuFlags { user: true, read: true, ..Default::default() },
             ));
             assert_ok!(map2.mapping.map_range(0, PAGE_SIZE_USIZE, true, false));
             assert_true!(fixture.hidden.debug_is_empty(0));
@@ -8170,7 +8121,7 @@ mod vmo_rs {
         const PAGE1_U64_IDX: usize = PAGE_SIZE_USIZE / core::mem::size_of::<u64>();
 
         for policy in
-            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+            [CachePolicy::Uncached, CachePolicy::UncachedDevice, CachePolicy::WriteCombining]
         {
             let vmo = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, VMO_SIZE));
             assert_ok!(vmo.write(0, &DATA0.to_ne_bytes()));
@@ -8213,9 +8164,9 @@ mod vmo_rs {
                 for i in 0..NUM_PAGES {
                     assert_ok!(poison_vmo.write(i * PAGE_SIZE, &POISON.to_ne_bytes()));
                 }
-                // SAFETY: `poison_vmo` has no active mappings and `ARCH_MMU_FLAG_UNCACHED` is
+                // SAFETY: `poison_vmo` has no active mappings and `CachePolicy::Uncached` is
                 // valid.
-                assert_ok!(unsafe { poison_vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+                assert_ok!(unsafe { poison_vmo.set_mapping_cache_policy(CachePolicy::Uncached) });
             }
 
             // Decompress page 1 via `prefetch_range` (`decompress_in_range`).
@@ -8285,9 +8236,9 @@ mod vmo_rs {
             }
             assert_true!(cow.debug_is_reference(0));
             // SAFETY: `vmo` has no active mappings and both policies are valid.
-            assert_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(CachePolicy::Uncached) });
             // SAFETY: As above.
-            assert_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_CACHED) });
+            assert_ok!(unsafe { vmo.set_mapping_cache_policy(CachePolicy::Cached) });
             let mut buf = [MaybeUninit::<u8>::uninit(); core::mem::size_of::<u64>()];
             let read = unwrap_ok!(vmo.read(0, &mut buf));
             expect_true!(DATA0.to_ne_bytes().as_slice() == read);
@@ -8330,8 +8281,8 @@ mod vmo_rs {
             expect_true!(cow.debug_is_reference(0));
 
             // Transition cache policy while `temp_ref` is in flight.
-            // SAFETY: `vmo` has no active mappings and `ARCH_MMU_FLAG_UNCACHED` is valid.
-            expect_ok!(unsafe { vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+            // SAFETY: `vmo` has no active mappings and `CachePolicy::Uncached` is valid.
+            expect_ok!(unsafe { vmo.set_mapping_cache_policy(CachePolicy::Uncached) });
 
             // `finish_cache_policy_transition_locked` must have resolved `temp_ref` into a real
             // page and returned `temp_ref` to the compressor.
@@ -8403,7 +8354,7 @@ mod vmo_rs {
         let _scanner_disable = AutoVmScannerDisable::new();
 
         for policy in
-            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+            [CachePolicy::Uncached, CachePolicy::UncachedDevice, CachePolicy::WriteCombining]
         {
             let cached = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, PAGE_SIZE));
             assert_ok!(cached.commit_range(0, PAGE_SIZE));
@@ -8442,7 +8393,7 @@ mod vmo_rs {
         let contig = unwrap_ok!(VmObjectPaged::create_contiguous(ALLOC_FLAG_ANY, 2 * PAGE_SIZE, 0));
         // SAFETY: `contig` is backed by regular RAM and neither `contig` nor `slice` is ever
         // mapped, so no future mappings can introduce conflicting memory attributes.
-        assert_ok!(unsafe { contig.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED) });
+        assert_ok!(unsafe { contig.set_mapping_cache_policy(CachePolicy::Uncached) });
         let slice = unwrap_ok!(contig.create_child_slice(PAGE_SIZE, PAGE_SIZE, false));
 
         // Loan parent page 1 (the slice's own translated page) while parent page 0 stays present.
@@ -8465,7 +8416,7 @@ mod vmo_rs {
 
         // Uncached non-contiguous anonymous VMOs (uncommitted and committed).
         for policy in
-            [ARCH_MMU_FLAG_UNCACHED, ARCH_MMU_FLAG_UNCACHED_DEVICE, ARCH_MMU_FLAG_WRITE_COMBINING]
+            [CachePolicy::Uncached, CachePolicy::UncachedDevice, CachePolicy::WriteCombining]
         {
             let uncommitted = unwrap_ok!(VmObjectPaged::create(ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
             // SAFETY: `uncommitted` is never mapped, so it has no future mappings.

@@ -12,6 +12,7 @@ mod boot_options_tests;
 mod brwlock_tests;
 mod cache_tests;
 mod clock_tests;
+mod depth_printer_tests;
 mod fibo;
 mod heap_tests;
 mod interrupt_disable_tests;

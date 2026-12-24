@@ -20,7 +20,7 @@ use super::exceptions::alt_hex_prefix;
 use super::mp::arm64_mpidr_to_cpu_num;
 use crate::console::{CMD_AVAIL_NORMAL, CmdArgs, static_command};
 use crate::kernel::types::{INVALID_CPU, PAddr, VAddr};
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_UNCACHED_DEVICE};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::vm::vaddr_to_paddr;
 use crate::vm::vm_aspace::{Commit, VmAspace};
 
@@ -263,7 +263,12 @@ unsafe extern "C" fn cmd_coresight(argc: c_int, argv: *const CmdArgs, _flags: u3
                 page::SHIFT as u8,  // Alignment log2
                 paddr,              // Physical address
                 Commit::No,         // Commit
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_UNCACHED_DEVICE, // MMU flags
+                // MMU flags
+                ArchMmuFlags {
+                    cache: CachePolicy::UncachedDevice,
+                    read: true,
+                    ..Default::default()
+                },
             )
         } {
             Ok(base) => base,

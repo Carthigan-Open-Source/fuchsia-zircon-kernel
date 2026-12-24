@@ -236,9 +236,7 @@ mod tests {
     };
     use crate::kernel::timer::{Timer, ZX_CLOCK_MONOTONIC};
     use crate::object::Vcpu;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-    };
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::pmm;
     use crate::vm::vm_address_region::flag as vmar_flag;
     use crate::vm::vm_object::VmObjectInterface;
@@ -343,7 +341,7 @@ mod tests {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ArchMmuFlags { read: true, write: true, execute: true, ..Default::default() },
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 
@@ -417,7 +415,7 @@ mod tests {
             vmar_flag::SPECIFIC,
             VmObjectPaged::into_vm_object(vmo),
             0,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+            ArchMmuFlags { read: true, write: true, execute: true, ..Default::default() },
         );
         unwrap_ok!(mapping, "Failed to map guest code into GPA");
 

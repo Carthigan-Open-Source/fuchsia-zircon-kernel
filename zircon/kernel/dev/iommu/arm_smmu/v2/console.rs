@@ -293,7 +293,7 @@ impl SmmuV2 {
             ($($arg:tt)*) => {{
                 tag.clear();
                 let _ = core::write!(&mut tag, $($arg)*);
-                tag.as_str()
+                tag.valid_utf8_prefix()
             }};
         }
 
@@ -1213,7 +1213,7 @@ impl SmmuV2Bti {
                     S2crType::Invalid => S2cr::FIELDS,
                 };
                 dump_reg(
-                    s2cr_tag.as_str(),
+                    s2cr_tag.valid_utf8_prefix(),
                     s2cr_reg.reg_value() as u64,
                     4,
                     S2cr::offset(ndx),

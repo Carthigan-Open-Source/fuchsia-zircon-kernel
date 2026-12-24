@@ -53,7 +53,7 @@ mod lockup_detector_tests {
         timer_current_boot_ticks, zx_msec, zx_sec,
     };
     #[cfg(target_arch = "aarch64")]
-    use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     #[cfg(target_arch = "aarch64")]
     use crate::vm::pmm::ALLOC_FLAG_ANY;
     #[cfg(target_arch = "aarch64")]
@@ -281,7 +281,7 @@ mod lockup_detector_tests {
                 vm_address_region::flag::SPECIFIC,
                 VmObjectPaged::into_vm_object(vmo),
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags { read: true, write: true, ..Default::default() },
             ));
             // Eagerly fault in the pages.
             assert_ok!(mapping_result.mapping.map_range(0, VMO_SIZE, true, false));

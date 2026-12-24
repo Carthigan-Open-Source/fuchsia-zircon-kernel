@@ -5,9 +5,9 @@
 // https://opensource.org/licenses/MIT
 
 use super::arch_vm_aspace::{
-    ARCH_ASPACE_FLAG_GUEST, ARCH_ASPACE_FLAG_KERNEL, ARCH_MMU_FLAG_CACHE_MASK,
-    ARCH_UNMAP_OPTION_ENLARGE, ARCH_UNMAP_OPTION_NONE, ArchAspaceFlags, ArchMmuFlags,
-    ArchUnmapOptions, ArchVmAspace, NonTerminalAction, TerminalAction,
+    ARCH_ASPACE_FLAG_GUEST, ARCH_ASPACE_FLAG_KERNEL, ARCH_UNMAP_OPTION_ENLARGE,
+    ARCH_UNMAP_OPTION_NONE, ArchAspaceFlags, ArchMmuFlags, ArchUnmapOptions, ArchVmAspace,
+    CachePolicy, NonTerminalAction, TerminalAction,
 };
 use super::attribution::{AttributionCounts, FractionalBytes};
 use super::fault::flag as pf_flag;
@@ -1654,7 +1654,7 @@ impl VmAspace {
         self.canary.assert();
         ltracef!(
             "aspace {:p} name '{}' size {:#x} ptr {:p} paddr {:#x} commit {:?} \
-             arch_mmu_flags 0x{:x}\n",
+             arch_mmu_flags {}\n",
             self,
             name,
             size,
@@ -1685,13 +1685,11 @@ impl VmAspace {
 
         // Apply the cache policy
         // SAFETY: The cache policy is appropriate for all future mappings of `vmo`.
-        if unsafe { vmo.set_mapping_cache_policy(arch_mmu_flags & ARCH_MMU_FLAG_CACHE_MASK) }
-            .is_err()
-        {
+        if unsafe { vmo.set_mapping_cache_policy(arch_mmu_flags.cache) }.is_err() {
             return Err(Status::INVALID_ARGS);
         }
 
-        arch_mmu_flags &= !ARCH_MMU_FLAG_CACHE_MASK;
+        arch_mmu_flags.cache = CachePolicy::Cached;
         // SAFETY: Creating a mapping with the specified range and flags is sound.
         unsafe {
             self.map_object_internal_impl(
@@ -1729,7 +1727,7 @@ impl VmAspace {
         self.canary.assert();
         ltracef!(
             "aspace {:p} name '{}' size 0x{:x} ptr {:p} align {} commit {:?} \
-             arch_mmu_flags 0x{:x}\n",
+             arch_mmu_flags {}\n",
             self,
             name,
             size,
@@ -1874,7 +1872,7 @@ impl VmAspace {
         self.canary.assert();
         ltracef!(
             "aspace {:p} name '{}' vmo {:p}, offset {:#x} size {:#x} ptr {:p} align {} commit \
-             {:?} arch_mmu_flags {:#x}\n",
+             {:?} arch_mmu_flags {}\n",
             self,
             name,
             RefPtr::as_ptr(&vmo),

@@ -21,9 +21,7 @@ use crate::arch_rs::x86::mmu::{
 };
 use crate::counters::define_kcounter;
 use crate::kernel::types::{PAddr, VAddr};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::page_state::VmPageState;
 use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::pmm;
@@ -322,7 +320,7 @@ pub(super) unsafe fn arch_asan_late_init() {
             &const { NameArray::from_bytes(b"kasan-shadow") },
             VAddr(KASAN_SHADOW_OFFSET),
             ASAN_SHADOW_SIZE,
-            ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )
     };
     assert!(status.is_ok());

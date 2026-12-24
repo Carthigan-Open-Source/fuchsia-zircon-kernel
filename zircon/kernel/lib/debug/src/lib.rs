@@ -41,47 +41,14 @@ impl core::fmt::Write for KernelConsoleWriter {
     }
 }
 
-/// Fixed-size stack buffer implementing [`core::fmt::Write`] that truncates on a UTF-8 character
-/// boundary when full.
-struct StackBufWriter<const N: usize> {
-    buf: [u8; N],
-    len: usize,
-}
-
-impl<const N: usize> StackBufWriter<N> {
-    const fn new() -> Self {
-        Self { buf: [0u8; N], len: 0 }
-    }
-
-    fn as_str(&self) -> &str {
-        // SAFETY: `write_str` only ever appends valid UTF-8 substrings (truncated on a character
-        // boundary) into `self.buf[..self.len]`.
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
-    }
-}
-
-impl<const N: usize> core::fmt::Write for StackBufWriter<N> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let avail = N - self.len;
-        let mut to_copy = s.len().min(avail);
-        while !s.is_char_boundary(to_copy) {
-            to_copy -= 1;
-        }
-        self.buf[self.len..self.len + to_copy].copy_from_slice(&s.as_bytes()[..to_copy]);
-        self.len += to_copy;
-        Ok(())
-    }
-}
-
 #[doc(hidden)]
 #[cold]
 #[inline(never)]
 pub fn print_with_banner(banner: &str, args: core::fmt::Arguments<'_>) {
     use core::fmt::Write as _;
-    let mut buf = StackBufWriter::<512>::new();
-    let _ = buf.write_str(banner);
-    let _ = buf.write_fmt(args);
-    let _ = KernelConsoleWriter.write_str(buf.as_str());
+    let mut writer = KernelConsoleWriter;
+    let _ = writer.write_str(banner);
+    let _ = writer.write_fmt(args);
 }
 
 /// A [`kprint`]-like macro which prepend's the user's message with the special
@@ -103,9 +70,8 @@ macro_rules! kernel_oops {
     };
 }
 
-/// Formats a message prefixed with [`DRIVER_OOPS_BANNER`] into a stack buffer and emits it in a
-/// single console write so concurrent CPUs cannot interleave output between the banner and message
-/// body.
+/// Prints a message prefixed with [`DRIVER_OOPS_BANNER`]. The console prints line by line and
+/// splits long lines, so output from other CPUs can appear inside the message.
 #[macro_export]
 macro_rules! driver_oops {
     ($($arg:tt)*) => {
@@ -113,8 +79,7 @@ macro_rules! driver_oops {
     };
 }
 
-/// Formats a message prefixed with [`DRIVER_WARN_BANNER`] into a stack buffer and emits it in a
-/// single console write.
+/// Prints a message prefixed with [`DRIVER_WARN_BANNER`].
 #[macro_export]
 macro_rules! driver_warn {
     ($($arg:tt)*) => {
@@ -124,23 +89,6 @@ macro_rules! driver_warn {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use core::fmt::Write as _;
-
-    #[test]
-    fn test_stack_buf_writer_utf8_truncation() {
-        let mut w = StackBufWriter::<6>::new();
-        let _ = w.write_str("ab🦀cd");
-        // "ab" is 2 bytes; "🦀" is 4 bytes (fits in 6), "cd" is truncated.
-        assert_eq!(w.as_str(), "ab🦀");
-
-        let mut w2 = StackBufWriter::<5>::new();
-        let _ = w2.write_str("ab🦀cd");
-        // "🦀" (4 bytes) does not fit in the remaining 3 bytes, so truncation stops on the
-        // character boundary after "ab".
-        assert_eq!(w2.as_str(), "ab");
-    }
-
     #[test]
     fn test_driver_oops_and_warn() {
         driver_oops!("test oops {}\n", 42);

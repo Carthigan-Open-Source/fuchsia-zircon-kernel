@@ -669,9 +669,8 @@ impl VmCowPages {
                 if let Some(paged) = unsafe { self.get_paged_backlink_locked(token) }
                     // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s object
                     // lock, which `token` witnesses.
-                    && (unsafe { paged.vmo().get_mapping_cache_policy_locked(token) } as u32
-                        & ZX_CACHE_POLICY_MASK)
-                        != ZX_CACHE_POLICY_CACHED
+                    && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
+                        != CachePolicy::Cached
                 {
                     core::hint::cold_path();
                     // To avoid this page remaining in the reclamation list we simulate an access.
@@ -854,7 +853,7 @@ impl VmCowPages {
                             // SAFETY: `paged` is `self`'s paged backlink so it shares `self`'s
                             // object lock, which `token` witnesses.
                             && unsafe { paged.vmo().get_mapping_cache_policy_locked(token) }
-                                != ARCH_MMU_FLAG_CACHED
+                                != CachePolicy::Cached
                         {
                             core::hint::cold_path();
                             debug_assert!(

@@ -14,10 +14,7 @@ use zx_status::Status;
 
 use crate::kernel::thread;
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHE_MASK, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
 use crate::vm::pmm;
 use crate::vm::scanner::AutoVmScannerDisable;
 use crate::vm::vm_address_region::{self, VmAddressRegion};
@@ -97,7 +94,7 @@ impl UserMemory {
             | vm_address_region::flag::CAN_MAP_WRITE
             | vm_address_region::flag::CAN_MAP_EXECUTE;
         let arch_mmu_flags =
-            ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+            ArchMmuFlags { user: true, read: true, write: true, ..Default::default() };
 
         let mapping_result = vmar.create_vm_mapping_no_overwrite(
             /* mapping_offset= */ 0,
@@ -187,24 +184,24 @@ impl UserMemory {
     pub fn protect(&self, flags: ArchMmuFlags, offset: usize) -> Result<(), Status> {
         assert!(offset < self.mapping.size());
         assert!(is_aligned(offset));
-        assert!((flags & ARCH_MMU_FLAG_CACHE_MASK) == 0);
+        assert!(flags.cache == CachePolicy::Cached);
         // SAFETY: The size is not zero, the base and size are page aligned, the range is within the
         // mapping, which is in a user aspace, so it may have its permissions changed, nothing
         // relies on it, or on the rest of any large page it partly covers, staying mapped, and no
-        // Rust reference into that memory is live, and the flags have no cache flags and are valid
-        // for the mapping, which may map with any permissions.
+        // Rust reference into that memory is live, and the flags have the `Cached` policy and are
+        // valid for the mapping, which may map with any permissions.
         unsafe {
             self.mapping.debug_protect(
                 self.mapping.base().0 + offset,
                 self.mapping.size() - offset,
-                ARCH_MMU_FLAG_PERM_USER | flags,
+                ArchMmuFlags { user: true, ..flags },
             )
         }
     }
 
     /// Changes the mapping permissions to be a Read-Only Executable mapping.
     pub fn make_rx(&self) -> Result<(), Status> {
-        self.protect(ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE, 0)
+        self.protect(ArchMmuFlags { read: true, execute: true, ..Default::default() }, 0)
     }
 
     /// Read the underlying VMO directly, bypassing the mapping.

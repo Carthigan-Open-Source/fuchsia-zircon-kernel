@@ -121,7 +121,7 @@ void HandoffPrep::SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi, BootOptions& h
 
   // Depending on certain boot options, failure to meet entropy requirements may cause
   // the program to abort after this point.
-  handoff_->entropy_pool = ktl::move(entropy).Take(handoff_options);
+  handoff_->entropy_pool = ktl::move(entropy).Take();
 
   // At this point we should have full confidence that the ZBI is properly
   // formatted.

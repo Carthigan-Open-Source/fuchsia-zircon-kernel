@@ -15,10 +15,7 @@ use zx_status::Status;
 use zx_types::{zx_gpaddr_t, zx_vaddr_t};
 
 use crate::kernel::types::{PAddr, VAddr};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_CACHED, ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ,
-    ARCH_MMU_FLAG_PERM_WRITE, ARCH_MMU_FLAG_UNCACHED_DEVICE, ArchMmuFlags, ArchVmAspace,
-};
+use crate::vm::arch_vm_aspace::{ArchMmuFlags, ArchVmAspace, CachePolicy};
 use crate::vm::fault::flag as pf_flag;
 use crate::vm::page_source::MultiPageRequest;
 use crate::vm::pinned_vm_object::PinnedVmObject;
@@ -28,9 +25,10 @@ use crate::vm::vm_mapping::VmMapping;
 use crate::vm::vm_object::VmObjectInterface;
 use crate::vm::vm_object_physical::VmObjectPhysical;
 
-const INTERRUPT_MMU_FLAGS: ArchMmuFlags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+const INTERRUPT_MMU_FLAGS: ArchMmuFlags =
+    ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
 const GUEST_MMU_FLAGS: ArchMmuFlags =
-    ARCH_MMU_FLAG_CACHED | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+    ArchMmuFlags { read: true, write: true, ..ArchMmuFlags::new() };
 
 /// Maximum aligned window committed per guest physical page fault.
 ///
@@ -149,16 +147,23 @@ impl GuestPhysicalAspace {
 
     /// Maps the physical interrupt controller range `[host_paddr, host_paddr + len)` at
     /// `guest_paddr` in the guest physical address space.
-    pub fn map_interrupt_controller(
+    ///
+    /// # Safety
+    ///
+    /// Mapping `[host_paddr, host_paddr + len)`, rounded out to page boundaries, as
+    /// `CachePolicy::UncachedDevice` does not introduce conflicting memory attributes for that
+    /// physical memory.
+    pub unsafe fn map_interrupt_controller(
         &self,
         guest_paddr: zx_gpaddr_t,
         host_paddr: PAddr,
         len: usize,
     ) -> Result<(), Status> {
         let vmo = VmObjectPhysical::create(host_paddr, len)?;
-        // SAFETY: `vmo` was just created and has no mappings or children yet.
+        // SAFETY: The caller guarantees that mapping the range of `vmo` as
+        // `CachePolicy::UncachedDevice` does not introduce conflicting memory attributes.
         unsafe {
-            vmo.set_mapping_cache_policy(ARCH_MMU_FLAG_UNCACHED_DEVICE)?;
+            vmo.set_mapping_cache_policy(CachePolicy::UncachedDevice)?;
         }
         let vmo_size = vmo.size() as usize;
 
@@ -218,14 +223,15 @@ impl GuestPhysicalAspace {
                 // fault the page with the maximum allowable permissions of the mapping.
                 let fault_range = mapping.arch_mmu_flags_range_locked(token, guest_paddr);
                 let mmu_flags = fault_range.mmu_flags;
-                if (mmu_flags & (ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE)) == 0 {
+                // `|` compiles to one test here, `&&` to two.
+                if !(mmu_flags.read | mmu_flags.write) {
                     return Err(Status::ACCESS_DENIED);
                 }
                 let mut pf_flags = pf_flag::GUEST | pf_flag::HW_FAULT;
-                if (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0 {
+                if mmu_flags.write {
                     pf_flags |= pf_flag::WRITE;
                 }
-                if (mmu_flags & ARCH_MMU_FLAG_PERM_EXECUTE) != 0 {
+                if mmu_flags.execute {
                     pf_flags |= pf_flag::INSTRUCTION;
                 }
 
@@ -310,7 +316,7 @@ impl GuestPhysicalAspace {
     /// exceeds `self.size()`, `Err(Status::NOT_FOUND)` if `guest_paddr` is unmapped,
     /// `Err(Status::OUT_OF_RANGE)` if the range is not contained within a single guest mapping,
     /// and `Err(Status::ACCESS_DENIED)` if any page in the page-rounded range lacks
-    /// `ARCH_MMU_FLAG_PERM_WRITE` in the guest mapping.
+    /// write permission in the guest mapping.
     ///
     /// Until the returned `GuestPtr` is reset or dropped, the range is mapped writable in the
     /// kernel address space and its pages are pinned, so a non-null pointer returned by
@@ -361,7 +367,7 @@ impl GuestPhysicalAspace {
                 let mut cursor = begin;
                 while cursor < end {
                     let range = guest_mapping.arch_mmu_flags_range_locked(token, cursor);
-                    if (range.mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) == 0 {
+                    if !range.mmu_flags.write {
                         return Err(Status::ACCESS_DENIED);
                     }
                     cursor = range.region_top as usize;
@@ -528,16 +534,14 @@ mod tests {
     use super::super::hypervisor_unittest::{
         MMU_FLAGS, commit_vmo, create_mapping, create_vmo, hypervisor_supported,
     };
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
     use crate::vm::pmm;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm_unittests::test_helper::make_committed_pager_vmo;
     use unittest::{
-        assert_ne, assert_nonnull, assert_ok, expect_eq, expect_err, expect_false, expect_null,
+        assert_nonnull, assert_ok, assert_true, expect_eq, expect_err, expect_false, expect_null,
         expect_ok, expect_true, unwrap_ok,
-    };
-    use zx_types::{
-        ZX_CACHE_POLICY_UNCACHED, ZX_CACHE_POLICY_UNCACHED_DEVICE, ZX_CACHE_POLICY_WRITE_COMBINING,
     };
 
     fn create_gpas() -> Result<GuestPhysicalAspace, Status> {
@@ -772,7 +776,12 @@ mod tests {
             "Failed to create mapping"
         );
         expect_ok!(
-            create_mapping(&gpa.root_vmar(), vmo.clone(), page::SIZE, ARCH_MMU_FLAG_PERM_READ),
+            create_mapping(
+                &gpa.root_vmar(),
+                vmo.clone(),
+                page::SIZE,
+                ArchMmuFlags { read: true, ..Default::default() }
+            ),
             "Failed to create mapping"
         );
         expect_ok!(
@@ -780,7 +789,7 @@ mod tests {
                 &gpa.root_vmar(),
                 vmo.clone(),
                 page::SIZE * 2,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags { read: true, write: true, ..Default::default() },
             ),
             "Failed to create mapping"
         );
@@ -789,7 +798,7 @@ mod tests {
                 &gpa.root_vmar(),
                 vmo,
                 page::SIZE * 3,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
+                ArchMmuFlags { read: true, execute: true, ..Default::default() },
             ),
             "Failed to create mapping"
         );
@@ -817,8 +826,11 @@ mod tests {
 
         // Map interrupt controller page in an arbitrary location.
         const GICV_ADDRESS: zx_gpaddr_t = 0x800001000;
+        // SAFETY: The physmap maps `vm_page` cached, but nothing reads or writes the page while
+        // `gpa` maps it. No VCPU runs on `gpa` (`Vcpu::create` takes a `Guest`, which has its
+        // own), so no access uses this mapping.
         expect_ok!(
-            gpa.map_interrupt_controller(GICV_ADDRESS, paddr, page::SIZE),
+            unsafe { gpa.map_interrupt_controller(GICV_ADDRESS, paddr, page::SIZE) },
             "Failed to map interrupt controller page"
         );
 
@@ -841,7 +853,7 @@ mod tests {
         let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
         // SAFETY: `vmo` was just created and has no mappings or children.
         expect_ok!(
-            unsafe { vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags) },
+            unsafe { vmo.set_mapping_cache_policy(CachePolicy::Uncached) },
             "Failed to set cache policy"
         );
 
@@ -860,9 +872,7 @@ mod tests {
         let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
         // SAFETY: `vmo` was just created and has no mappings or children.
         expect_ok!(
-            unsafe {
-                vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED_DEVICE as ArchMmuFlags)
-            },
+            unsafe { vmo.set_mapping_cache_policy(CachePolicy::UncachedDevice) },
             "Failed to set cache policy"
         );
 
@@ -881,9 +891,7 @@ mod tests {
         let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
         // SAFETY: `vmo` was just created and has no mappings or children.
         expect_ok!(
-            unsafe {
-                vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_WRITE_COMBINING as ArchMmuFlags)
-            },
+            unsafe { vmo.set_mapping_cache_policy(CachePolicy::WriteCombining) },
             "Failed to set cache policy"
         );
 
@@ -911,7 +919,7 @@ mod tests {
                 gpa.root_vmar().protect(
                     VAddr(0),
                     page::SIZE,
-                    ARCH_MMU_FLAG_PERM_WRITE,
+                    ArchMmuFlags { write: true, ..Default::default() },
                     VmAddressRegionOpChildren::Yes,
                 )
             },
@@ -932,17 +940,17 @@ mod tests {
 
         // This test is arch independent so be conservative with the permission and assume that
         // read is needed for any other permission.
-        const MMU_FLAG_TESTS: [ArchMmuFlags; 4] = [
-            ARCH_MMU_FLAG_PERM_READ,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+        let mmu_flag_tests: [ArchMmuFlags; 4] = [
+            ArchMmuFlags { read: true, ..Default::default() },
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
+            ArchMmuFlags { read: true, execute: true, ..Default::default() },
+            ArchMmuFlags { read: true, write: true, execute: true, ..Default::default() },
         ];
 
         let vmo = unwrap_ok!(create_vmo(page::SIZE));
         let gpa = unwrap_ok!(create_gpas());
 
-        for flags in MMU_FLAG_TESTS {
+        for flags in mmu_flag_tests {
             let mapping_result = unwrap_ok!(gpa.root_vmar().create_vm_mapping_no_overwrite(
                 0,
                 page::SIZE,
@@ -955,7 +963,7 @@ mod tests {
             expect_ok!(mapping_result.mapping.map_range(0, page::SIZE, true, false));
 
             let (_, query_flags) = unwrap_ok!(gpa.arch_aspace().query(0));
-            expect_eq!(flags, query_flags);
+            expect_true!(flags == query_flags);
 
             // Cleanup the mapping for next iteration.
             expect_ok!(mapping_result.mapping.destroy());
@@ -1067,9 +1075,7 @@ mod tests {
         // never accessed through conflicting cached aliases and is only rejected by `gpa.read`
         // with `Status::BAD_STATE`.
         expect_ok!(
-            unsafe {
-                uncached_vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags)
-            },
+            unsafe { uncached_vmo.set_mapping_cache_policy(CachePolicy::Uncached) },
             "Failed to set uncached policy"
         );
         expect_ok!(create_mapping(&gpa.root_vmar(), uncached_vmo, page::SIZE * 6, MMU_FLAGS));
@@ -1077,8 +1083,11 @@ mod tests {
 
         // Non-paged physical VMO returns `NOT_SUPPORTED`.
         let (phys_page, paddr) = unwrap_ok!(pmm::alloc_page(0), "Unable to allocate physical page");
+        // SAFETY: The physmap maps `phys_page` cached, but nothing reads or writes the page while
+        // `gpa` maps it. No VCPU runs on `gpa` (`Vcpu::create` takes a `Guest`, which has its
+        // own), so no access uses this mapping.
         expect_ok!(
-            gpa.map_interrupt_controller(page::SIZE * 7, paddr, page::SIZE),
+            unsafe { gpa.map_interrupt_controller(page::SIZE * 7, paddr, page::SIZE) },
             "Failed to map physical page"
         );
         expect_err!(gpa.read(page::SIZE * 7, &mut four), Status::NOT_SUPPORTED);
@@ -1127,7 +1136,7 @@ mod tests {
             // Verify the hardware kernel PTE has write permission before writing through `ptr`.
             let (_, query_flags) =
                 unwrap_ok!(VmAspace::kernel_aspace().arch_aspace().query(ptr.addr()));
-            assert_ne!(0, query_flags & ARCH_MMU_FLAG_PERM_WRITE);
+            assert_true!(query_flags.write);
 
             // SAFETY: `ptr` was verified non-null from `guest_ptr.as_ptr::<u64>()` (guaranteeing
             // `size_of::<u64>()` bytes are in bounds within the live `guest_ptr` mapping) with a
@@ -1145,12 +1154,12 @@ mod tests {
             assert_ok!(vmo.writeback_begin(0, (page::SIZE * 2) as u64, false));
             let (_, query_flags) =
                 unwrap_ok!(VmAspace::kernel_aspace().arch_aspace().query(ptr.addr()));
-            assert_ne!(0, query_flags & ARCH_MMU_FLAG_PERM_WRITE);
+            assert_true!(query_flags.write);
 
             // SAFETY: `guest_ptr` has not been reset or dropped across `writeback_begin`, so its
-            // pin and writable host mapping remain active (`query_flags` re-verified `PERM_WRITE`
-            // above); bounds, alignment, initialization, no-drop-glue, and non-aliasing hold as
-            // above.
+            // pin and writable host mapping remain active (`query_flags` re-verified write
+            // permission above); bounds, alignment, initialization, no-drop-glue, and non-aliasing
+            // hold as above.
             let val = unsafe {
                 *ptr = 0x11223344_55667788;
                 *ptr
@@ -1172,7 +1181,12 @@ mod tests {
 
         // Entire mapping is read-only.
         let ro_vmo = unwrap_ok!(create_vmo(page::SIZE * 2), "Failed to create VMO");
-        assert_ok!(create_mapping(&gpa.root_vmar(), ro_vmo, page::SIZE, ARCH_MMU_FLAG_PERM_READ));
+        assert_ok!(create_mapping(
+            &gpa.root_vmar(),
+            ro_vmo,
+            page::SIZE,
+            ArchMmuFlags { read: true, ..Default::default() }
+        ));
         expect_err!(gpa.create_guest_ptr(page::SIZE + 64, size_of::<u64>()), Status::ACCESS_DENIED);
         // Zero-length and overflowing requests are rejected up front.
         expect_err!(gpa.create_guest_ptr(page::SIZE, 0), Status::INVALID_ARGS);
@@ -1185,7 +1199,7 @@ mod tests {
             &gpa.root_vmar(),
             split_vmo,
             page::SIZE * 4,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         ));
         // SAFETY: `gpa` is a test-local guest-physical aspace with no attached or running VCPU,
         // no host kernel mapping or Rust reference into `[page::SIZE * 5, page::SIZE * 6)` is
@@ -1194,7 +1208,7 @@ mod tests {
             gpa.root_vmar().protect(
                 VAddr(page::SIZE * 5),
                 page::SIZE,
-                ARCH_MMU_FLAG_PERM_READ,
+                ArchMmuFlags { read: true, ..Default::default() },
                 VmAddressRegionOpChildren::Yes,
             )
         };
@@ -1264,7 +1278,7 @@ mod tests {
         let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
         let vmo = unwrap_ok!(create_vmo(page::SIZE * 4), "Failed to create VMO");
         expect_ok!(commit_vmo(&vmo), "Failed to commit VMO");
-        let rw_flags = ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE;
+        let rw_flags = ArchMmuFlags { read: true, write: true, ..Default::default() };
         expect_ok!(create_mapping(&gpa.root_vmar(), vmo, 0, rw_flags), "Failed to create mapping");
 
         // Protect page 0 and page 3 as read-only, leaving pages 1..3 read-write.
@@ -1274,7 +1288,7 @@ mod tests {
                 gpa.root_vmar().protect(
                     VAddr(0),
                     page::SIZE,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    ArchMmuFlags { read: true, ..Default::default() },
                     VmAddressRegionOpChildren::Yes,
                 )
             },
@@ -1286,7 +1300,7 @@ mod tests {
                 gpa.root_vmar().protect(
                     VAddr(page::SIZE * 3),
                     page::SIZE,
-                    ARCH_MMU_FLAG_PERM_READ,
+                    ArchMmuFlags { read: true, ..Default::default() },
                     VmAddressRegionOpChildren::Yes,
                 )
             },
@@ -1301,8 +1315,8 @@ mod tests {
         expect_err!(gpa.arch_aspace().query(0), Status::NOT_FOUND);
         let (_, page1_flags) = unwrap_ok!(gpa.arch_aspace().query(page::SIZE));
         let (_, page2_flags) = unwrap_ok!(gpa.arch_aspace().query(page::SIZE * 2));
-        expect_eq!(rw_flags, page1_flags);
-        expect_eq!(rw_flags, page2_flags);
+        expect_true!(rw_flags == page1_flags);
+        expect_true!(rw_flags == page2_flags);
         expect_err!(gpa.arch_aspace().query(page::SIZE * 3), Status::NOT_FOUND);
     }
 
@@ -1346,7 +1360,12 @@ mod tests {
         let gpa = unwrap_ok!(create_gpas(), "Failed to create GuestPhysicalAspace");
         let vmo = unwrap_ok!(create_vmo(page::SIZE), "Failed to create VMO");
         expect_ok!(
-            create_mapping(&gpa.root_vmar(), vmo, 0, ARCH_MMU_FLAG_PERM_EXECUTE),
+            create_mapping(
+                &gpa.root_vmar(),
+                vmo,
+                0,
+                ArchMmuFlags { execute: true, ..Default::default() }
+            ),
             "Failed to create mapping"
         );
 

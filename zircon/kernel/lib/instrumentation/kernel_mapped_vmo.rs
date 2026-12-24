@@ -6,7 +6,7 @@
 
 use crate::kernel::types::VAddr;
 use crate::object::{HandleOwner, InitialMutability, VmObjectDispatcher};
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pinned_vm_object::PinnedVmObject;
 use crate::vm::vm_address_region::flag as vmar_flag;
 use crate::vm::vm_aspace::VmAspace;
@@ -47,7 +47,7 @@ impl KernelMappedVmo {
             vmar_flag::CAN_MAP_READ | vmar_flag::CAN_MAP_WRITE,
             vmo,
             offset as u64,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )?;
         let mapped = Self { mapping: map_result.mapping, pinned_vmo };
         mapped.mapping.map_range(0, size, true, false)?;

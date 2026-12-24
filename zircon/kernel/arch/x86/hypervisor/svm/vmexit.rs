@@ -2070,8 +2070,7 @@ mod tests {
     };
     use zx_status::Status;
     use zx_types::{
-        ZX_CACHE_POLICY_UNCACHED, ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM,
-        zx_packet_type_t, zx_port_packet_t,
+        ZX_GUEST_TRAP_BELL, ZX_GUEST_TRAP_IO, ZX_GUEST_TRAP_MEM, zx_packet_type_t, zx_port_packet_t,
     };
 
     use super::super::super::common::cpuid::CpuidRegs;
@@ -2129,7 +2128,7 @@ mod tests {
     use crate::hypervisor::hypervisor_unittest::{MMU_FLAGS, create_mapping, create_vmo};
     use crate::hypervisor::page::PagePtr;
     use crate::hypervisor::trap_map::TrapMap;
-    use crate::vm::arch_vm_aspace::ArchMmuFlags;
+    use crate::vm::arch_vm_aspace::CachePolicy;
     use crate::vm::vm_object::VmObjectInterface;
 
     /// Verifies `mmio_insn_len` across supported MMIO opcodes, prefixes, and addressing modes.
@@ -4222,12 +4221,10 @@ mod tests {
 
         let uncached_vmo = unwrap_ok!(create_vmo(page::SIZE));
         // SAFETY: `uncached_vmo` is a freshly created anonymous paged RAM VMO (not device memory)
-        // with no existing mappings, children, or parent, so `ZX_CACHE_POLICY_UNCACHED` introduces
+        // with no existing mappings, children, or parent, so `CachePolicy::Uncached` introduces
         // no conflicting memory attributes. Its guest mapping in `gpa` is never accessed through
         // conflicting cached aliases and is only rejected by `gpa.read` with `Status::BAD_STATE`.
-        assert_ok!(unsafe {
-            uncached_vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags)
-        });
+        assert_ok!(unsafe { uncached_vmo.set_mapping_cache_policy(CachePolicy::Uncached) });
         assert_ok!(create_mapping(
             &gpa.root_vmar(),
             uncached_vmo,

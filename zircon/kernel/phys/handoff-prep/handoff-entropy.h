@@ -31,7 +31,14 @@ class EntropyHandoff {
   // Entropy is redacted with an arbitrary value.
   void AddEntropy(ktl::span<ktl::byte> payload);
 
-  // Adds entropy provided through |options| to the underlying entropy pool.
+  // Adds entropy provided through |entropy_mixin| to the underlying entropy pool.
+  // Entropy is redacted with an arbitrary value.
+  // TODO(https://fxbug.dev/570645527): Make private when Rust conversion of the handoff-prep
+  // crate is complete.
+  void AddEntropy(RedactedHex& entropy_mixin);
+
+  // Adds entropy provided through |options| to the underlying entropy pool, and
+  // records whether |options.cprng_seed_require_cmdline| requires cmdline/ZBI entropy.
   // Entropy is redacted with an arbitrary value.
   void AddEntropy(BootOptions& options);
 
@@ -39,16 +46,16 @@ class EntropyHandoff {
   // an |EntropyPool|.
   bool HasEnoughEntropy() const { return has_valid_item_; }
 
-  // If enough entropy was collected and all boot options requirements are met, an entropy
-  // pool with the collected entropy is returned.
-  // If the conditions are not met, the program is aborted.
-  ktl::optional<crypto::EntropyPool> Take(const BootOptions& options) &&;
+  // If enough entropy was collected, an entropy pool with the collected entropy is returned.
+  // If not enough entropy was collected and |require_cmdline_| is true, the program is aborted.
+  ktl::optional<crypto::EntropyPool> Take() &&;
 
  private:
   crypto::EntropyPool pool_;
 
   FILE* log_ = NullFile();
   bool has_valid_item_ = false;
+  bool require_cmdline_ = false;
 };
 
 #endif  // ZIRCON_KERNEL_PHYS_HANDOFF_PREP_HANDOFF_ENTROPY_H_

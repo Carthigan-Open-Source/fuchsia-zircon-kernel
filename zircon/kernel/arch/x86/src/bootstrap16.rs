@@ -26,9 +26,7 @@ use super::bootstrap16_ffi::{
 };
 use crate::kernel::mp::SMP_MAX_CPUS;
 use crate::kernel::types::PAddr;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE,
-};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::vm_aspace::{Commit, Type as VmAspaceType, VmAspace};
 
@@ -277,7 +275,7 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
                 page::SHIFT as u8,
                 PAddr(bootstrap_phys_addr),
                 Commit::No,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE,
+                ArchMmuFlags { read: true, write: true, execute: true, ..Default::default() },
             )
         };
         if let Err(status) = res {
@@ -304,11 +302,11 @@ pub(super) fn x86_bootstrap16_acquire(entry64: usize) -> Result<(*mut c_void, PA
         kernel_aspace.alloc_physical(
             &const { NameArray::from_bytes(b"bootstrap16_aperture") },
             X86_BOOTSTRAP16_BUFFER_SIZE,
-            None,                                               // requested virtual address
-            page::SHIFT as u8,                                  // alignment log2
-            PAddr(bootstrap_phys_addr),                         // physical address
-            Commit::No,                                         // commit
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE, // arch mmu flags
+            None,                       // requested virtual address
+            page::SHIFT as u8,          // alignment log2
+            PAddr(bootstrap_phys_addr), // physical address
+            Commit::No,                 // commit
+            ArchMmuFlags { read: true, write: true, ..Default::default() }, // arch mmu flags
         )
     };
     let bootstrap_virt_ptr: *mut c_void = match res {

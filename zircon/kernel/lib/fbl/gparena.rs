@@ -5,7 +5,7 @@
 // https://opensource.org/licenses/MIT
 
 use crate::ksync_kernel::TrackedCriticalMutex;
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm;
 use crate::vm::vm_address_region::{VmAddressRegion, flag};
 use crate::vm::vm_aspace::VmAspace;
@@ -536,7 +536,7 @@ impl<const PERSIST_SIZE: usize, const OBJECT_SIZE: usize> GPArena<PERSIST_SIZE, 
             flag::SPECIFIC | flag::DEBUG_DYNAMIC_KERNEL_MAPPING,
             vmo.clone(),
             0, // vmo_offset
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         )?;
 
         let Some(end) = map_result.base.checked_add(mem_sz) else {

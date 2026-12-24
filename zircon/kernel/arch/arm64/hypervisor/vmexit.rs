@@ -1150,9 +1150,7 @@ mod tests {
         MMU_FLAGS, create_mapping, create_vmo, hypervisor_supported,
     };
     use crate::object::PortDispatcher;
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-    };
+    use crate::vm::arch_vm_aspace::{ArchMmuFlags, CachePolicy};
     use crate::vm::pmm;
     use crate::vm::vm_address_region::flag as vmar_flag;
     use crate::vm::vm_object::VmObjectInterface;
@@ -1167,7 +1165,6 @@ mod tests {
         assert_err, assert_ok, expect_eq, expect_err, expect_false, expect_ok, expect_true,
         unwrap_ok,
     };
-    use zx_types::ZX_CACHE_POLICY_UNCACHED;
 
     /// Allocates a zeroed [`GuestState`] on the heap inside a `#[test]` body to keep its
     /// 1,040-byte frame off the 8 KiB kernel stack.
@@ -1841,17 +1838,15 @@ mod tests {
 
         let uncached_vmo = unwrap_ok!(create_vmo(page::SIZE));
         // SAFETY: `uncached_vmo` was just created with no existing mappings or children, and all
-        // future mappings of `uncached_vmo` use this `ZX_CACHE_POLICY_UNCACHED` policy (it is
+        // future mappings of `uncached_vmo` use this `CachePolicy::Uncached` policy (it is
         // mapped only once below into the test `gpa` with no cached aliases), satisfying
         // `VmObjectPaged::set_mapping_cache_policy`'s `# Safety` contract.
-        expect_ok!(unsafe {
-            uncached_vmo.set_mapping_cache_policy(ZX_CACHE_POLICY_UNCACHED as ArchMmuFlags)
-        });
+        expect_ok!(unsafe { uncached_vmo.set_mapping_cache_policy(CachePolicy::Uncached) });
         expect_ok!(create_mapping(
             &gpa.root_vmar(),
             uncached_vmo,
             page::SIZE,
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+            ArchMmuFlags { read: true, write: true, ..Default::default() },
         ));
 
         // Map a 2 MiB contiguous block at `0x20_0000` so `DC_CISW` exercises

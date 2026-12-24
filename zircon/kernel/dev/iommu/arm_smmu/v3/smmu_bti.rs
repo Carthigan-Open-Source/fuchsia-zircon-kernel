@@ -13,11 +13,12 @@
 //! can be compared.
 
 use crate::arm_smmu::common::env::SmmuRawMutex;
+use core::fmt::Write as _;
 use core::pin::Pin;
 use debug::dprintf;
 use fbl::{
     DefaultObjectTag, DoublyLinkedList, DoublyLinkedListContainable, DoublyLinkedListNode,
-    NameArray, Recyclable, RefPtr, TrackingSize, UniquePtr, pin_make_ref_counted,
+    NameArray, Recyclable, RefPtr, StringBuffer, TrackingSize, UniquePtr, pin_make_ref_counted,
 };
 use ksync::{KCell, KMutex};
 use pin_init::{pin_data, pinned_drop};
@@ -1282,6 +1283,9 @@ impl SmmuV3Bti {
     /// Emits console output for a hardware transition performed by [`Self::handle_event_locked`].
     /// Called by [`SmmuV3::dispatch_event`] after dropping `SmmuV3Bti::lock` (while still holding
     /// `SmmuV3::event_lock`).
+    // Outlined to keep the report buffers off the stack of the event loop.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn log_deferred_event(
         &self,
         smmu: &SmmuV3,
@@ -1324,47 +1328,22 @@ impl SmmuV3Bti {
                 let sid_str = self.render_sid_list(&mut sid_buf);
                 smmu.print_event(record, Some(Self::name_display(&name)));
 
-                struct OopsReportWriter<'a> {
-                    buf: &'a mut [u8],
-                    len: usize,
-                }
-                impl core::fmt::Write for OopsReportWriter<'_> {
-                    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-                        let avail = self.buf.len() - self.len;
-                        let mut to_copy = s.len().min(avail);
-                        while !s.is_char_boundary(to_copy) {
-                            to_copy -= 1;
-                        }
-                        self.buf[self.len..self.len + to_copy]
-                            .copy_from_slice(&s.as_bytes()[..to_copy]);
-                        self.len += to_copy;
-                        Ok(())
-                    }
-                }
-
-                let mut report_buf = [0u8; 512];
-                let mut writer = OopsReportWriter { buf: &mut report_buf, len: 0 };
-                let _ = core::fmt::Write::write_fmt(
-                    &mut writer,
-                    format_args!(
-                        "{}{}: BTI \"{}\" controlling StreamID(s) [{}] caused {} ({:#04x}), which \
-                         no correctly operating device or driver can. ALL DMA THROUGH THIS BTI IS \
-                         NOW ABORTED, including through its existing pins, until \
-                         zx_bti_release_quarantine. The driver should stop its device and be \
-                         restarted.\n",
-                        DRIVER_OOPS_BANNER,
-                        smmu.name(),
-                        Self::name_display(&name),
-                        sid_str,
-                        event_code_to_string(record.code()),
-                        record.code()
-                    ),
+                let mut report = StringBuffer::<513>::new();
+                let _ = writeln!(
+                    report,
+                    "{}{}: BTI \"{}\" controlling StreamID(s) [{}] caused {} ({:#04x}), which \
+                     no correctly operating device or driver can. ALL DMA THROUGH THIS BTI IS \
+                     NOW ABORTED, including through its existing pins, until \
+                     zx_bti_release_quarantine. The driver should stop its device and be \
+                     restarted.",
+                    DRIVER_OOPS_BANNER,
+                    smmu.name(),
+                    Self::name_display(&name),
+                    sid_str,
+                    event_code_to_string(record.code()),
+                    record.code()
                 );
-                let report_len = writer.len;
-                // SAFETY: `OopsReportWriter::write_str` only ever appends whole UTF-8 characters
-                // to `report_buf[..report_len]`.
-                let report = unsafe { core::str::from_utf8_unchecked(&report_buf[..report_len]) };
-                SmmuEnv::print_driver_oops_report(report);
+                SmmuEnv::print_driver_oops_report(report.valid_utf8_prefix());
             }
         }
     }

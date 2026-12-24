@@ -32,7 +32,6 @@ use crate::kernel::task_runtime_stats::TaskRuntimeStats;
 use crate::kernel::thread::{ThreadPtr, signal_policy_exception, signal_policy_kill};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::current_mono_time;
-use crate::vm::arch_vm_aspace::ARCH_MMU_FLAG_PERM_USER;
 use crate::vm::attribution::{AttributionCounts, FractionalBytes};
 use crate::vm::pmm::{self, AllocFailure, AllocFailureType};
 use crate::vm::vm_address_region::VmEnumerator;
@@ -714,8 +713,7 @@ impl ProcessDispatcher {
             .normal_aspace()
             .root_vmar()
             .expect("an initialized aspace has a root VMAR");
-        let (new_vmar_handle, root_vmar_rights) =
-            VmAddressRegionDispatcher::create(root_vmar, ARCH_MMU_FLAG_PERM_USER)?;
+        let (new_vmar_handle, root_vmar_rights) = VmAddressRegionDispatcher::create(root_vmar)?;
 
         // Only now that the process has been fully created and initialized can we register it
         // with its parent job. We don't want anyone to see it in a partially initialized state.
@@ -785,7 +783,7 @@ impl ProcessDispatcher {
             .root_vmar()
             .expect("an initialized aspace has a root VMAR");
         let (new_restricted_vmar_handle, restricted_vmar_rights) =
-            VmAddressRegionDispatcher::create(restricted_vmar, ARCH_MMU_FLAG_PERM_USER)?;
+            VmAddressRegionDispatcher::create(restricted_vmar)?;
 
         // Copy the process properties that aren't inherently shared.
         let _ = new_process.dispatcher().set_dyn_break_on_load(shared_proc.get_dyn_break_on_load());
@@ -2271,9 +2269,7 @@ impl ProcessDispatcher {
 mod process_dispatcher_tests {
     use super::{ProcessDispatcher, ProcessState};
     use crate::object::{JobDispatcher, get_root_job_dispatcher};
-    use crate::vm::arch_vm_aspace::{
-        ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-    };
+    use crate::vm::arch_vm_aspace::ArchMmuFlags;
     use crate::vm::scanner::AutoVmScannerDisable;
     use crate::vm::vm_object::VmObjectInterface;
     use crate::vm::vm_object_paged::VmObjectPaged;
@@ -2297,11 +2293,10 @@ mod process_dispatcher_tests {
         let vmo = VmObjectPaged::into_vm_object(vmo_paged);
         unwrap_ok!(vmo.commit_range(0, PAGE_SIZE as u64));
 
-        const ARCH_FLAGS: ArchMmuFlags =
-            ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_USER;
+        let arch_flags = ArchMmuFlags { user: true, read: true, write: true, ..Default::default() };
         let root_vmar = process.dispatcher().normal_aspace().root_vmar().expect("root_vmar");
         let mapping =
-            root_vmar.create_vm_mapping_no_overwrite(0, PAGE_SIZE, 0, 0, vmo, 0, ARCH_FLAGS);
+            root_vmar.create_vm_mapping_no_overwrite(0, PAGE_SIZE, 0, 0, vmo, 0, arch_flags);
         assert_true!(mapping.is_ok());
 
         // While the process is still in ProcessState::Initial, its mapped VMO pages should be

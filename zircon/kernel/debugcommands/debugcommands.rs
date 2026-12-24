@@ -32,10 +32,6 @@ use crate::platform_rs::timer::{DurationMono, InstantMono};
 use crate::thread_stack::internal::MACHINE_STACK_SIZE;
 use crate::top::debug::{assert_fail_msg, get_frame, rust_debug_crash_panic};
 use crate::user_memory::UserMemory;
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_USER,
-    ARCH_MMU_FLAG_PERM_WRITE,
-};
 use crate::vm::page::VmPageDoublyLinkedList;
 use crate::vm::physmap::paddr_to_physmap;
 use crate::vm::pmm;
@@ -690,11 +686,7 @@ fn crash_user_execute() -> c_int {
         }
     };
 
-    if (mmu_flags & ARCH_MMU_FLAG_PERM_WRITE) != 0
-        || (mmu_flags
-            & (ARCH_MMU_FLAG_PERM_USER | ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_EXECUTE))
-            == 0
-    {
+    if mmu_flags.write || !(mmu_flags.user || mmu_flags.read || mmu_flags.execute) {
         kprintln!("incorrect memory permissions; will not crash.");
         return -1;
     }

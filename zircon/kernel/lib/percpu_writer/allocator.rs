@@ -19,7 +19,7 @@ use core::ptr::NonNull;
 
 use kalloc::{AllocError, Allocator};
 
-use crate::vm::arch_vm_aspace::{ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm::{ALLOC_FLAG_ANY, ALLOC_FLAG_CAN_WAIT};
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_object::VmObjectInterface;
@@ -76,7 +76,7 @@ unsafe impl Allocator for KernelAspaceAllocator {
                 0,
                 VmObjectPaged::into_vm_object(vmo.clone()),
                 0,
-                ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE,
+                ArchMmuFlags { read: true, write: true, ..Default::default() },
             )
         else {
             vmo.unpin(0, rounded_size as u64);

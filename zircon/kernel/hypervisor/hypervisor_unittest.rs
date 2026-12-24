@@ -12,9 +12,7 @@ use zx_types::zx_gpaddr_t;
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch_rs::arm64::{arm64_get_boot_el, arm64_mmu_features_vhe};
-use crate::vm::arch_vm_aspace::{
-    ARCH_MMU_FLAG_PERM_EXECUTE, ARCH_MMU_FLAG_PERM_READ, ARCH_MMU_FLAG_PERM_WRITE, ArchMmuFlags,
-};
+use crate::vm::arch_vm_aspace::ArchMmuFlags;
 use crate::vm::pmm;
 use crate::vm::vm_address_region::{VmAddressRegion, flag as vmar_flag};
 use crate::vm::vm_object::VmObjectInterface;
@@ -22,7 +20,7 @@ use crate::vm::vm_object_paged::VmObjectPaged;
 
 /// Default read/write/execute stage-2 MMU permissions used by hypervisor unit tests.
 pub const MMU_FLAGS: ArchMmuFlags =
-    ARCH_MMU_FLAG_PERM_READ | ARCH_MMU_FLAG_PERM_WRITE | ARCH_MMU_FLAG_PERM_EXECUTE;
+    ArchMmuFlags { read: true, write: true, execute: true, ..ArchMmuFlags::new() };
 
 /// Returns whether the current CPU and boot configuration support the hypervisor.
 ///
