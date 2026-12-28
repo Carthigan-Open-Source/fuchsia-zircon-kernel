@@ -7,7 +7,6 @@
 #include "pool-ffi.h"
 
 #include <new>
-#include <optional>
 #include <span>
 #include <type_traits>
 
@@ -78,18 +77,6 @@ const Range* cpp_pool_iter_next_back(PoolIteratorState* state) {
 
 void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
   pool->set_access_callback(cb);
-}
-
-bool cpp_pool_allocate(Pool* pool, Type type, uint64_t size, uint64_t alignment,
-                       const uint64_t* min_addr, const uint64_t* max_addr, uint64_t* out_addr) {
-  std::optional<uint64_t> min = min_addr ? std::optional(*min_addr) : std::nullopt;
-  std::optional<uint64_t> max = max_addr ? std::optional(*max_addr) : std::nullopt;
-  auto result = pool->Allocate(type, size, alignment, min, max);
-  if (result.is_error()) {
-    return false;
-  }
-  *out_addr = result.value();
-  return true;
 }
 
 bool cpp_pool_free(Pool* pool, uint64_t addr, uint64_t size) {
