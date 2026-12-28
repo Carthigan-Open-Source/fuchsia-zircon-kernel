@@ -79,10 +79,6 @@ void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
   pool->set_access_callback(cb);
 }
 
-bool cpp_pool_free(Pool* pool, uint64_t addr, uint64_t size) {
-  return pool->Free(addr, size).is_ok();
-}
-
 bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint64_t min_alignment,
                      uint64_t* out_addr) {
   auto result = pool->Resize(*original, new_size, min_alignment);

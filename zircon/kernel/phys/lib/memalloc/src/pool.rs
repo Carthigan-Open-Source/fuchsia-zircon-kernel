@@ -40,7 +40,6 @@ unsafe extern "C" {
     fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
-    fn cpp_pool_free(pool: *mut bindings::memalloc_Pool, addr: u64, size: u64) -> bool;
     fn cpp_pool_resize(
         pool: *mut bindings::memalloc_Pool,
         original: *const Range,
@@ -774,11 +773,33 @@ impl Pool {
     ///
     /// # Panics
     ///
-    /// Panics if `addr + size > u64::MAX`.
-    pub fn free(self: Pin<&mut Self>, addr: u64, size: u64) -> Result<(), PoolError> {
+    /// Panics if `addr + size > u64::MAX`, or if `size > 0` and the range is not contained in a
+    /// tracked free RAM or non-bookkeeping allocated range.
+    pub fn free(mut self: Pin<&mut Self>, addr: u64, size: u64) -> Result<(), PoolError> {
         assert!(addr.checked_add(size).is_some());
-        let ok = unsafe { cpp_pool_free(self.as_cpp_mut_ptr(), addr, size) };
-        if ok { Ok(()) } else { Err(PoolError) }
+
+        if size == 0 {
+            return Ok(());
+        }
+
+        let containing = self
+            .as_mut()
+            .get_cursor_at_range(addr, size)
+            .expect("Pool::free(): provided address range is untracked")
+            .range();
+
+        if containing.ty() == Type::FreeRam {
+            return Ok(());
+        }
+
+        assert!(containing.ty() != Type::PoolBookkeeping);
+        assert!(containing.ty().is_allocated());
+
+        self.as_mut().try_to_ensure_two_bookkeeping_nodes();
+
+        self.as_mut().insert_subrange(Range::new(addr, size, Type::FreeRam))?;
+
+        Ok(())
     }
 
     /// Attempt to resize an existing allocated range of memory.
