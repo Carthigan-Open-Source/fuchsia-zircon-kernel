@@ -422,9 +422,11 @@ void HandoffPrep::FinishVm() {
 }
 
 BootOptions& HandoffPrep::HandoffBootOptions(const BootOptions& boot_options) {
-  fbl::AllocChecker ac;
-  BootOptions* handoff_options = New(boot_constants_->boot_options, ac, boot_options);
-  ZX_ASSERT_MSG(ac.check(), "cannot allocate handoff BootOptions!");
+  void* storage =
+      permanent_data_allocator_.allocate(rust_boot_options_size(), rust_boot_options_align());
+  ZX_ASSERT_MSG(storage, "cannot allocate handoff BootOptions!");
+  BootOptions* handoff_options = rust_boot_options_copy(storage, &boot_options);
+  boot_constants_->boot_options.ptr_ = handoff_options;
 
   stdbind::optional<RamReservation>* test_ram_reserve =
       rust_boot_options_test_ram_reserve_mut(handoff_options);

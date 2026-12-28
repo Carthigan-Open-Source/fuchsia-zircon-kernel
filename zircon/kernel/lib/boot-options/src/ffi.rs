@@ -12,6 +12,9 @@
 // symbol name and matches its `extern "C"` declaration in `<lib/boot-options/boot-options.h>`,
 // with C++-compatible field types.
 
+use core::ffi::c_void;
+use core::{mem, ptr};
+
 use debug::KernelConsoleWriter;
 
 #[cfg(storage = "extern-mut")]
@@ -54,6 +57,38 @@ unsafe extern "C" fn rust_boot_options_set(
     let bytes = unsafe { zr::slice_from_raw_parts_mut(cmdline.cast::<u8>(), len) };
     let cmdline = core::str::from_utf8_mut(bytes).expect("kernel command line is not valid UTF-8");
     opts.set(cmdline, &mut KernelConsoleWriter);
+}
+
+/// Returns the size in bytes of `BootOptions`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_boot_options_size() -> usize {
+    size_of::<BootOptions>()
+}
+
+/// Returns the alignment in bytes of `BootOptions`.
+#[unsafe(no_mangle)]
+extern "C" fn rust_boot_options_align() -> usize {
+    align_of::<BootOptions>()
+}
+
+/// Copies `src` into uninitialized storage `dst` and returns `dst` as a
+/// `BootOptions` pointer.
+///
+/// # Safety
+///
+/// `dst` must point to writable memory of at least `rust_boot_options_size()`
+/// bytes aligned to `rust_boot_options_align()` that does not overlap `src`.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn rust_boot_options_copy(
+    dst: *mut c_void,
+    src: &BootOptions,
+) -> *mut BootOptions {
+    const { assert!(!mem::needs_drop::<BootOptions>()) };
+    let dst = dst.cast::<BootOptions>();
+    // SAFETY: Per the safety contract above, `dst` is valid, properly aligned,
+    // and non-overlapping with `src`, and `BootOptions` has no drop glue.
+    unsafe { ptr::copy_nonoverlapping(src, dst, 1) };
+    dst
 }
 
 #[unsafe(no_mangle)]

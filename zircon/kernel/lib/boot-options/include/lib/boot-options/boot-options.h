@@ -37,6 +37,11 @@ extern "C" {
 // Sets options from a UTF-8 command line: see BootOptions::SetMany().
 void rust_boot_options_set(BootOptions* opts, char* cmdline, size_t len);
 
+// Layout and copy helpers for opaque BootOptions allocation from C++.
+[[gnu::const]] size_t rust_boot_options_size();
+[[gnu::const]] size_t rust_boot_options_align();
+BootOptions* rust_boot_options_copy(void* dst, const BootOptions* src);
+
 // Field accessors defined in //zircon/kernel/lib/boot-options/src/ffi.rs
 // for the subset of fields accessed by C++ phys code and tests.
 [[gnu::pure]] bool rust_boot_options_bypass_debuglog(const BootOptions* opts);
