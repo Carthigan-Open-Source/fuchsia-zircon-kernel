@@ -32,11 +32,15 @@ Pool::Node* cpp_list_cursor_get(const Pool::List::iterator* cursor);
 
 void cpp_list_cursor_move_next(Pool::List::iterator* cursor);
 
+void cpp_list_cursor_move_prev(Pool::List::iterator* cursor);
+
 void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator* cursor,
                                    Pool::Node* node);
 
 void cpp_list_cursor_insert_after(Pool::List* list, const Pool::List::iterator* cursor,
                                   Pool::Node* node);
+
+Pool::Node* cpp_list_cursor_erase(Pool::List* list, const Pool::List::iterator* cursor);
 
 Pool::Node* cpp_list_pop_back(Pool::List* list);
 

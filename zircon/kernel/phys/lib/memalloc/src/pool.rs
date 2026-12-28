@@ -111,6 +111,7 @@ impl PoolNode {
 /// The pool cursor goes out of scope when it is navigated past the last range tracked by the pool.
 struct PoolCursor<'a> {
     cursor: CursorMut<'a, NonNull<PoolNode>>,
+    index: usize,
     unused: Pin<&'a mut List<NonNull<PoolNode>>>,
     num_ranges: &'a mut usize,
 }
@@ -130,7 +131,51 @@ impl PoolCursor<'_> {
     /// Advance to the next range.
     fn into_next(mut self) -> Option<Self> {
         self.cursor.move_next();
+        self.index += 1;
         self.cursor.get().is_some().then_some(self)
+    }
+
+    /// Get the previous range, or None if at the front.
+    fn get_prev(&mut self) -> Option<Range> {
+        if self.index == 0 {
+            return None;
+        }
+        self.cursor.move_prev();
+        let prev = self.range();
+        self.cursor.move_next();
+        Some(prev)
+    }
+
+    /// Get the next range, or None if at the back.
+    fn get_next(&mut self) -> Option<Range> {
+        self.cursor.move_next();
+        let next = self.cursor.get().is_some().then(|| self.range());
+        self.cursor.move_prev();
+        next
+    }
+
+    /// Remove the previous range, or do nothing if at the front.
+    fn remove_prev(&mut self) {
+        if self.index == 0 {
+            return;
+        }
+        self.cursor.move_prev();
+        self.index -= 1;
+        let node = self.cursor.erase().unwrap();
+        *self.num_ranges -= 1;
+        // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
+        unsafe { self.unused.as_mut().push_back_raw(node) };
+    }
+
+    /// Remove the next range, or do nothing if at the back.
+    fn remove_next(&mut self) {
+        self.cursor.move_next();
+        if let Some(node) = self.cursor.erase() {
+            *self.num_ranges -= 1;
+            // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
+            unsafe { self.unused.as_mut().push_back_raw(node) };
+        }
+        self.cursor.move_prev();
     }
 
     /// Insert a range before the range pointed at by the cursor.
@@ -145,6 +190,7 @@ impl PoolCursor<'_> {
         *self.num_ranges += 1;
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_before_raw(node) };
+        self.index += 1;
         Ok(())
     }
 
@@ -161,6 +207,28 @@ impl PoolCursor<'_> {
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_after_raw(node) };
         Ok(())
+    }
+
+    /// Coalesce the range pointed at by the cursor with its previous and next neighbors if they
+    /// are adjacent and of the same type.
+    fn coalesce(&mut self) {
+        let mut curr = self.range();
+        if let Some(prev) = self.get_prev()
+            && prev.ty() == curr.ty()
+            && prev.end() == curr.addr()
+        {
+            curr = Range::new(prev.addr(), prev.size() + curr.size(), curr.ty());
+            self.set_range(curr);
+            self.remove_prev();
+        }
+        if let Some(next) = self.get_next()
+            && next.ty() == curr.ty()
+            && curr.end() == next.addr()
+        {
+            curr = Range::new(curr.addr(), curr.size() + next.size(), curr.ty());
+            self.set_range(curr);
+            self.remove_next();
+        }
     }
 }
 
@@ -237,6 +305,7 @@ impl Pool {
         let cursor = this.ranges.cursor_front_mut();
         cursor.get().is_some().then_some(PoolCursor {
             cursor,
+            index: 0,
             unused: this.unused,
             num_ranges: this.num_ranges,
         })
@@ -419,6 +488,7 @@ impl Pool {
             cursor.set_range(range);
         }
 
+        cursor.coalesce();
         Ok(())
     }
 
@@ -2841,5 +2911,47 @@ mod tests {
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
         let _ = pool.as_mut().insert_subrange(Range::new(0x2000, 0x1000, Type::PoolTestPayload));
+    }
+
+    //         |-----|-----|-----|
+    // Cursor:          V
+    // Before: [ FR  | FR  | FR  ]
+    // After:  [       FR        ]
+    #[test]
+    fn coalesce_merges_adjacent_neighbors() {
+        stack_pin_init!(let pool = uninit_test_pool());
+        unsafe { pool.as_mut().populate_as_bookkeeping(0, Pool::BOOKKEEPING_CHUNK_SIZE) };
+        assert_eq!(pool.as_mut().push_back(Range::new(0, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x1000, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x2000, 0x1000, Type::FreeRam)), Ok(()));
+
+        let mut cursor = pool.as_mut().front_cursor().unwrap().into_next().unwrap();
+        cursor.coalesce();
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x3000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    //         |-----|-----|-----|-----|
+    // Cursor:                V
+    // Before: [ FR  ]     [ FR  | DZ  ]
+    // After:  [ FR  ]     [ FR  | DZ  ]
+    #[test]
+    fn coalesce_skips_non_adjacent_and_different_types() {
+        stack_pin_init!(let pool = uninit_test_pool());
+        unsafe { pool.as_mut().populate_as_bookkeeping(0, Pool::BOOKKEEPING_CHUNK_SIZE) };
+        assert_eq!(pool.as_mut().push_back(Range::new(0, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x2000, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x3000, 0x1000, Type::DataZbi)), Ok(()));
+
+        let mut cursor = pool.as_mut().front_cursor().unwrap().into_next().unwrap();
+        cursor.coalesce();
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x3000, 0x1000, Type::DataZbi)));
+        assert_eq!(iter.next(), None);
     }
 }

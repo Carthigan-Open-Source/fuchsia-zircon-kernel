@@ -14,7 +14,7 @@
 namespace memalloc {
 
 static_assert(std::is_trivially_destructible_v<PoolIteratorState>);
-static_assert(std::is_trivially_destructible_v<Pool::List::iterator>);
+static_assert(std::is_trivially_copyable_v<Pool::List::iterator>);
 
 extern "C" {
 
@@ -32,6 +32,8 @@ Pool::Node* cpp_list_cursor_get(const Pool::List::iterator* cursor) {
 
 void cpp_list_cursor_move_next(Pool::List::iterator* cursor) { ++(*cursor); }
 
+void cpp_list_cursor_move_prev(Pool::List::iterator* cursor) { --(*cursor); }
+
 void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator* cursor,
                                    Pool::Node* node) {
   list->insert(*cursor, node);
@@ -40,6 +42,10 @@ void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator*
 void cpp_list_cursor_insert_after(Pool::List* list, const Pool::List::iterator* cursor,
                                   Pool::Node* node) {
   list->insert_after(*cursor, node);
+}
+
+Pool::Node* cpp_list_cursor_erase(Pool::List* list, const Pool::List::iterator* cursor) {
+  return static_cast<Pool::Node*>(list->erase(*cursor));
 }
 
 Pool::Node* cpp_list_pop_back(Pool::List* list) {
