@@ -28,7 +28,7 @@ struct BootOptions;
 
 extern "C" {
 // These give the global instance, and are defined by the Rust `boot_options`
-// crate (//zircon/kernel/lib/boot-options/src/lib.rs) in the environments in
+// crate (//zircon/kernel/lib/boot-options/src/ffi.rs) in the environments in
 // which there is one: see BootOptions::Get() and BootOptions::GetMut(), which
 // are what to call.  Each always returns the same address.
 [[gnu::const]] const BootOptions* rust_boot_options_get();
@@ -36,6 +36,43 @@ extern "C" {
 
 // Sets options from a UTF-8 command line: see BootOptions::SetMany().
 void rust_boot_options_set(BootOptions* opts, char* cmdline, size_t len);
+
+// Field accessors defined in //zircon/kernel/lib/boot-options/src/ffi.rs
+// for the subset of fields accessed by C++ phys code and tests.
+[[gnu::pure]] bool rust_boot_options_bypass_debuglog(const BootOptions* opts);
+[[gnu::pure]] bool rust_boot_options_cprng_seed_require_cmdline(const BootOptions* opts);
+[[gnu::pure]] bool rust_boot_options_debug_boot_spin(const BootOptions* opts);
+[[gnu::pure]] bool rust_boot_options_enable_virtual_heap(const BootOptions* opts);
+[[gnu::const]] const RedactedHex* rust_boot_options_entropy_mixin(const BootOptions* opts);
+[[gnu::pure]] uint64_t rust_boot_options_heap_max_size_mb(const BootOptions* opts);
+[[gnu::pure]] uint64_t rust_boot_options_memory_limit_mb(const BootOptions* opts);
+[[gnu::pure]] uint32_t rust_boot_options_phys_backtrace_max(const BootOptions* opts);
+[[gnu::pure]] uint32_t rust_boot_options_phys_print_stack_max(const BootOptions* opts);
+[[gnu::pure]] bool rust_boot_options_phys_verbose(const BootOptions* opts);
+[[gnu::const]] const SmallString* rust_boot_options_select(const BootOptions* opts);
+[[gnu::const]] const uart::all::Config<>* rust_boot_options_serial(const BootOptions* opts);
+[[gnu::const]] const SmallString* rust_boot_options_userboot(const BootOptions* opts);
+#ifdef __aarch64__
+[[gnu::pure]] Arm64AlternateVbar rust_boot_options_arm64_alternate_vbar(const BootOptions* opts);
+[[gnu::pure]] Arm64Atomics rust_boot_options_arm64_atomics(const BootOptions* opts);
+[[gnu::pure]] bool rust_boot_options_arm64_phys_mmu(const BootOptions* opts);
+[[gnu::pure]] Arm64PhysPsciReset rust_boot_options_arm64_phys_psci_reset(const BootOptions* opts);
+#endif
+#ifdef __riscv
+[[gnu::pure]] bool rust_boot_options_riscv64_phys_mmu(const BootOptions* opts);
+#endif
+#ifdef __x86_64__
+[[gnu::pure]] bool rust_boot_options_x86_disable_spec_mitigations(const BootOptions* opts);
+#endif
+
+#ifndef _KERNEL
+// Mutable field accessors are only defined where the storage provided is
+// mutable (i.e., in phys).
+[[gnu::const]] RedactedHex* rust_boot_options_entropy_mixin_mut(BootOptions* opts);
+[[gnu::const]] uart::all::Config<>* rust_boot_options_serial_mut(BootOptions* opts);
+[[gnu::const]] stdbind::optional<RamReservation>* rust_boot_options_test_ram_reserve_mut(
+    BootOptions* opts);
+#endif
 
 #ifdef _KERNEL
 // Constructs a default BootOptions at `opts`. Used only by

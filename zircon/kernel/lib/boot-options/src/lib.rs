@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), no_std)]
 
 mod arm64;
+mod ffi;
 mod types;
 mod x86;
 
@@ -28,7 +29,6 @@ use core::{fmt, mem};
 
 use boot_options_bindings as bindings;
 use boot_options_macro::{boot_options, check_cpp_layout};
-use debug::KernelConsoleWriter;
 
 /// The kernel's boot options. The doc comment of each field is the
 /// documentation of its option, from which `//docs/gen/boot-options.md` is
@@ -1666,48 +1666,6 @@ impl Default for BootOptions {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Returns a pointer to the global `BootOptions` instance: see
-/// `BootOptions::Get()` in <lib/boot-options/boot-options.h>.
-// SAFETY: This matches the declaration in that header, `BootOptions` having
-// the layout of its C++ counterpart (asserted above), and has no other
-// definition.
-#[cfg(any(storage = "extern", storage = "extern-mut"))]
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_boot_options_get() -> *const BootOptions {
-    core::ptr::from_ref(BootOptions::get())
-}
-
-/// Returns a pointer to the same instance for direct mutation: see
-/// `BootOptions::GetMut()` in <lib/boot-options/boot-options.h>.
-// SAFETY: As above.
-#[cfg(storage = "extern-mut")]
-#[unsafe(no_mangle)]
-#[expect(unused_attributes, reason = "emit LLVM inlinehint for cross-language ThinLTO")]
-#[inline]
-extern "C" fn rust_boot_options_get_mut() -> *mut BootOptions {
-    boot_options_extern_storage_mut()
-}
-
-/// A shim around BootOptions::set() which is callable from C++.
-///
-/// # Safety
-///
-/// If `len > 0`, `cmdline` must point to `len` readable and writable bytes.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn rust_boot_options_set(
-    opts: &mut BootOptions,
-    cmdline: *mut core::ffi::c_char,
-    len: usize,
-) {
-    // SAFETY: Per the safety contract above, when `len > 0`, `cmdline` is
-    // non-null and valid for reads and writes of `len` bytes.
-    let bytes = unsafe { zr::slice_from_raw_parts_mut(cmdline.cast::<u8>(), len) };
-    let cmdline = core::str::from_utf8_mut(bytes).expect("kernel command line is not valid UTF-8");
-    opts.set(cmdline, &mut KernelConsoleWriter);
 }
 
 /// Calls `f` with the name and value of each whitespace-separated word of a

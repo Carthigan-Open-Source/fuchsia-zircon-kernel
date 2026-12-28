@@ -29,7 +29,7 @@ void SetBootOptions(BootOptions& boot_opts, ktl::optional<EarlyBootZbi> zbi,
       if (header->type == ZBI_TYPE_KERNEL_DRIVER) {
         ktl::span payload = wrapped_payload.get();
         if (ktl::optional config = uart::all::Config<>::Match(*header, payload.data())) {
-          boot_opts.serial = *config;
+          *rust_boot_options_serial_mut(&boot_opts) = *config;
         }
       }
     }
@@ -55,15 +55,16 @@ void SetBootOptionsWithoutEntropy(BootOptions& boot_opts, ktl::optional<EarlyBoo
   // Restore the entropy bits.
   // We only use boot-options parsing for kernel.serial and ignore the rest.
   // But it destructively scrubs the RedactedHex input so we have to undo that.
-  if (boot_opts.entropy_mixin.len > 0) {
+  if (RedactedHex* entropy_mixin = rust_boot_options_entropy_mixin_mut(&boot_opts);
+      entropy_mixin->len > 0) {
     // BootOptions already parsed and redacted, so put it back.
     for (auto word : WordView(legacy_cmdline)) {
       constexpr ktl::string_view kPrefix = "kernel.entropy-mixin=";
       if (word.starts_with(kPrefix)) {
         word.remove_prefix(kPrefix.length());
-        memcpy(const_cast<char*>(word.data()), boot_opts.entropy_mixin.hex.data(),
-               ktl::min(boot_opts.entropy_mixin.len, word.size()));
-        mandatory_memset(boot_opts.entropy_mixin.hex.data(), 0, boot_opts.entropy_mixin.len);
+        memcpy(const_cast<char*>(word.data()), entropy_mixin->hex.data(),
+               ktl::min(entropy_mixin->len, word.size()));
+        mandatory_memset(entropy_mixin->hex.data(), 0, entropy_mixin->len);
         break;
       }
     }

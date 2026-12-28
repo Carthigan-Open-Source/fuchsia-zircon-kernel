@@ -160,6 +160,7 @@ rustc_library("boot-options-rs") {
   with_unit_tests = is_host
   sources = [
     "src/arm64.rs",
+    "src/ffi.rs",
     "src/lib.rs",
     "src/types.rs",
     "src/x86.rs",
