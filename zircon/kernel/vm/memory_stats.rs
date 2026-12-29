@@ -13,6 +13,7 @@ use crate::vm::page_queues::{PageQueues, ReclaimCounts};
 use crate::vm::page_state::VmPageState;
 use crate::vm::{heap, page as vm_page, pmm};
 use page::{SHIFT as PAGE_SHIFT, SIZE as PAGE_SIZE};
+use zerocopy::{Immutable, IntoBytes};
 use zx_types::{
     InfoMapsTypeUnionV1, InfoMapsTypeUnionV2, zx_info_kmem_stats_compression_t,
     zx_info_kmem_stats_extended_t, zx_info_kmem_stats_t, zx_info_kmem_stats_v1_t,
@@ -25,92 +26,135 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// Trait for converting a [`zx_info_vmo_t`] to a versioned VMO info record.
-pub trait VmoInfoVersion: sealed::Sealed {
-    /// Converts `vmo` to this versioned VMO info type.
-    fn from_vmo_info(vmo: &zx_info_vmo_t) -> Self;
+/// Asserts at compile time that `$version` is an exact byte-for-byte prefix of `zx_info_vmo_t`.
+///
+/// Both types derive `zerocopy::IntoBytes` (no implicit padding), `$version` is destructured
+/// exhaustively so no unverified fields can exist, every non-padding field matches the
+/// corresponding `zx_info_vmo_t` field in offset and type, and `$last_field` reaches the end of
+/// `$version`.
+macro_rules! assert_vmo_info_prefix {
+    ($version:ident, last: $last_field:ident, fields: [$($field:ident),+ $(,)?]) => {
+        const _: () = {
+            const fn check_same_type<T>(_: &T, _: &T) {}
+
+            // Exhaustive destructuring guarantees every field of `$version` is verified.
+            const fn verify_fields(full: &zx_info_vmo_t, ver: &$version) {
+                let $version { $($field: _,)+ padding1: _ } = *ver;
+                $(check_same_type(&full.$field, &ver.$field);)+
+            }
+            let _ = verify_fields as fn(&zx_info_vmo_t, &$version);
+
+            const fn field_size<S, T>(_: fn(&S) -> &T) -> usize {
+                core::mem::size_of::<T>()
+            }
+
+            assert!(core::mem::size_of::<$version>() <= core::mem::size_of::<zx_info_vmo_t>());
+            $(
+                assert!(
+                    core::mem::offset_of!($version, $field)
+                        == core::mem::offset_of!(zx_info_vmo_t, $field)
+                );
+            )+
+            // `padding1` occupies the 4 bytes between `flags` and `committed_bytes` in both types.
+            assert!(
+                core::mem::offset_of!($version, flags) + core::mem::size_of::<u32>()
+                    == core::mem::offset_of!($version, padding1)
+            );
+            assert!(
+                core::mem::offset_of!($version, padding1) + 4
+                    == core::mem::offset_of!($version, committed_bytes)
+            );
+            assert!(
+                core::mem::offset_of!($version, $last_field)
+                    + field_size::<$version, _>(|v| &v.$last_field)
+                    == core::mem::size_of::<$version>()
+            );
+        };
+    };
+}
+
+/// Trait for versioned VMO info records whose binary layout is an exact prefix of
+/// [`zx_info_vmo_t`].
+pub trait VmoInfoVersion: sealed::Sealed + IntoBytes + Immutable + Sized {
+    /// Byte length of the leading prefix of [`zx_info_vmo_t`] matching this version.
+    const RECORD_SIZE: usize = core::mem::size_of::<Self>();
 }
 
 impl sealed::Sealed for zx_info_vmo_t {}
-impl VmoInfoVersion for zx_info_vmo_t {
-    #[inline]
-    fn from_vmo_info(vmo: &zx_info_vmo_t) -> Self {
-        *vmo
-    }
-}
+impl VmoInfoVersion for zx_info_vmo_t {}
 
 impl sealed::Sealed for zx_info_vmo_v1_t {}
-impl VmoInfoVersion for zx_info_vmo_v1_t {
-    #[inline]
-    fn from_vmo_info(vmo: &zx_info_vmo_t) -> Self {
-        zx_info_vmo_v1_t {
-            koid: vmo.koid,
-            name: vmo.name,
-            size_bytes: vmo.size_bytes,
-            parent_koid: vmo.parent_koid,
-            num_children: vmo.num_children,
-            num_mappings: vmo.num_mappings,
-            share_count: vmo.share_count,
-            flags: vmo.flags,
-            committed_bytes: vmo.committed_bytes,
-            handle_rights: vmo.handle_rights,
-            cache_policy: vmo.cache_policy,
-            ..Default::default()
-        }
-    }
-}
+impl VmoInfoVersion for zx_info_vmo_v1_t {}
+assert_vmo_info_prefix!(
+    zx_info_vmo_v1_t,
+    last: cache_policy,
+    fields: [
+        koid,
+        name,
+        size_bytes,
+        parent_koid,
+        num_children,
+        num_mappings,
+        share_count,
+        flags,
+        committed_bytes,
+        handle_rights,
+        cache_policy,
+    ]
+);
 
 impl sealed::Sealed for zx_info_vmo_v2_t {}
-impl VmoInfoVersion for zx_info_vmo_v2_t {
-    #[inline]
-    fn from_vmo_info(vmo: &zx_info_vmo_t) -> Self {
-        zx_info_vmo_v2_t {
-            koid: vmo.koid,
-            name: vmo.name,
-            size_bytes: vmo.size_bytes,
-            parent_koid: vmo.parent_koid,
-            num_children: vmo.num_children,
-            num_mappings: vmo.num_mappings,
-            share_count: vmo.share_count,
-            flags: vmo.flags,
-            committed_bytes: vmo.committed_bytes,
-            handle_rights: vmo.handle_rights,
-            cache_policy: vmo.cache_policy,
-            metadata_bytes: vmo.metadata_bytes,
-            committed_change_events: vmo.committed_change_events,
-            ..Default::default()
-        }
-    }
-}
+impl VmoInfoVersion for zx_info_vmo_v2_t {}
+assert_vmo_info_prefix!(
+    zx_info_vmo_v2_t,
+    last: committed_change_events,
+    fields: [
+        koid,
+        name,
+        size_bytes,
+        parent_koid,
+        num_children,
+        num_mappings,
+        share_count,
+        flags,
+        committed_bytes,
+        handle_rights,
+        cache_policy,
+        metadata_bytes,
+        committed_change_events,
+    ]
+);
 
 impl sealed::Sealed for zx_info_vmo_v3_t {}
-impl VmoInfoVersion for zx_info_vmo_v3_t {
-    #[inline]
-    fn from_vmo_info(vmo: &zx_info_vmo_t) -> Self {
-        zx_info_vmo_v3_t {
-            koid: vmo.koid,
-            name: vmo.name,
-            size_bytes: vmo.size_bytes,
-            parent_koid: vmo.parent_koid,
-            num_children: vmo.num_children,
-            num_mappings: vmo.num_mappings,
-            share_count: vmo.share_count,
-            flags: vmo.flags,
-            committed_bytes: vmo.committed_bytes,
-            handle_rights: vmo.handle_rights,
-            cache_policy: vmo.cache_policy,
-            metadata_bytes: vmo.metadata_bytes,
-            committed_change_events: vmo.committed_change_events,
-            populated_bytes: vmo.populated_bytes,
-            ..Default::default()
-        }
-    }
-}
+impl VmoInfoVersion for zx_info_vmo_v3_t {}
+assert_vmo_info_prefix!(
+    zx_info_vmo_v3_t,
+    last: populated_bytes,
+    fields: [
+        koid,
+        name,
+        size_bytes,
+        parent_koid,
+        num_children,
+        num_mappings,
+        share_count,
+        flags,
+        committed_bytes,
+        handle_rights,
+        cache_policy,
+        metadata_bytes,
+        committed_change_events,
+        populated_bytes,
+    ]
+);
 
-/// Converts a [`zx_info_vmo_t`] to the requested versioned VMO info record `T`.
+/// Returns the leading bytes of `vmo` formatted as version `T`.
 #[inline]
-pub fn vmo_info_to_version<T: VmoInfoVersion>(vmo: &zx_info_vmo_t) -> T {
-    T::from_vmo_info(vmo)
+pub fn vmo_info_version_bytes<T: VmoInfoVersion>(vmo: &zx_info_vmo_t) -> &[u8] {
+    const {
+        assert!(T::RECORD_SIZE <= core::mem::size_of::<zx_info_vmo_t>());
+    }
+    &vmo.as_bytes()[..T::RECORD_SIZE]
 }
 
 /// Trait for converting a [`zx_info_maps_t`] to a versioned maps info record.
@@ -370,5 +414,104 @@ pub fn get_stall_stats() -> zx_info_memory_stall_t {
     zx_info_memory_stall_t {
         stall_time_some: stats.stalled_time_some.into_nanos(),
         stall_time_full: stats.stalled_time_full.into_nanos(),
+    }
+}
+
+/// Unit tests for memory statistics and versioned info layouts.
+#[cfg(ktest)]
+#[unittest::suite(name = "memory_stats_rust")]
+mod tests {
+    use super::vmo_info_version_bytes;
+    use unittest::{expect_eq, expect_true};
+    use zerocopy::IntoBytes;
+    use zx_types::{zx_info_vmo_t, zx_info_vmo_v1_t, zx_info_vmo_v2_t, zx_info_vmo_v3_t};
+
+    /// Verifies that versioned VMO info byte slices match individually populated version structs.
+    #[test]
+    fn test_vmo_info_version_bytes() {
+        let mut full = zx_info_vmo_t::default();
+        full.koid = 0x0123_4567_89ab_cdef;
+        full.name[..8].copy_from_slice(b"test-vmo");
+        full.size_bytes = 0x1000_2000;
+        full.parent_koid = 0x1111_2222_3333_4444;
+        full.num_children = 3;
+        full.num_mappings = 5;
+        full.share_count = 7;
+        full.flags = 0x0000_005a;
+        full.committed_bytes = 0x2000;
+        full.handle_rights = 0x0000_00f3;
+        full.cache_policy = 2;
+        full.metadata_bytes = 0x3000;
+        full.committed_change_events = 11;
+        full.populated_bytes = 0x4000;
+        full.committed_private_bytes = 0x5000;
+        full.populated_private_bytes = 0x6000;
+        full.committed_scaled_bytes = 0x7000;
+        full.populated_scaled_bytes = 0x8000;
+        full.committed_fractional_scaled_bytes = 0x9000;
+        full.populated_fractional_scaled_bytes = 0xa000;
+
+        let expected_v1 = zx_info_vmo_v1_t {
+            koid: full.koid,
+            name: full.name,
+            size_bytes: full.size_bytes,
+            parent_koid: full.parent_koid,
+            num_children: full.num_children,
+            num_mappings: full.num_mappings,
+            share_count: full.share_count,
+            flags: full.flags,
+            committed_bytes: full.committed_bytes,
+            handle_rights: full.handle_rights,
+            cache_policy: full.cache_policy,
+            ..Default::default()
+        };
+        let expected_v2 = zx_info_vmo_v2_t {
+            koid: full.koid,
+            name: full.name,
+            size_bytes: full.size_bytes,
+            parent_koid: full.parent_koid,
+            num_children: full.num_children,
+            num_mappings: full.num_mappings,
+            share_count: full.share_count,
+            flags: full.flags,
+            committed_bytes: full.committed_bytes,
+            handle_rights: full.handle_rights,
+            cache_policy: full.cache_policy,
+            metadata_bytes: full.metadata_bytes,
+            committed_change_events: full.committed_change_events,
+            ..Default::default()
+        };
+        let expected_v3 = zx_info_vmo_v3_t {
+            koid: full.koid,
+            name: full.name,
+            size_bytes: full.size_bytes,
+            parent_koid: full.parent_koid,
+            num_children: full.num_children,
+            num_mappings: full.num_mappings,
+            share_count: full.share_count,
+            flags: full.flags,
+            committed_bytes: full.committed_bytes,
+            handle_rights: full.handle_rights,
+            cache_policy: full.cache_policy,
+            metadata_bytes: full.metadata_bytes,
+            committed_change_events: full.committed_change_events,
+            populated_bytes: full.populated_bytes,
+            ..Default::default()
+        };
+
+        let v1_bytes = vmo_info_version_bytes::<zx_info_vmo_v1_t>(&full);
+        let v2_bytes = vmo_info_version_bytes::<zx_info_vmo_v2_t>(&full);
+        let v3_bytes = vmo_info_version_bytes::<zx_info_vmo_v3_t>(&full);
+        let full_bytes = vmo_info_version_bytes::<zx_info_vmo_t>(&full);
+
+        expect_eq!(v1_bytes.len(), core::mem::size_of::<zx_info_vmo_v1_t>());
+        expect_eq!(v2_bytes.len(), core::mem::size_of::<zx_info_vmo_v2_t>());
+        expect_eq!(v3_bytes.len(), core::mem::size_of::<zx_info_vmo_v3_t>());
+        expect_eq!(full_bytes.len(), core::mem::size_of::<zx_info_vmo_t>());
+
+        expect_true!(v1_bytes == expected_v1.as_bytes());
+        expect_true!(v2_bytes == expected_v2.as_bytes());
+        expect_true!(v3_bytes == expected_v3.as_bytes());
+        expect_true!(full_bytes == full.as_bytes());
     }
 }

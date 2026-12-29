@@ -17,7 +17,7 @@ use crate::object::{
 use crate::user_copy::UserOutPtr;
 use crate::vm::memory_stats::{
     MapsInfoVersion, VmoInfoVersion, get_compression_stats, get_memory_stats, get_stall_stats,
-    kernel_stats_info_to_version, maps_info_to_version, vmo_info_to_version,
+    kernel_stats_info_to_version, maps_info_to_version, vmo_info_version_bytes,
 };
 use core::sync::atomic::Ordering;
 use debug::ltracef;
@@ -29,28 +29,32 @@ use zx_types::*;
 
 const LOCAL_TRACE: u32 = 0;
 
-// Specialize the VmoInfoWriter to work for any T that is a subset of zx_info_vmo_t. This is
-// currently true for v1 and v2 (v2 being the current version). Being a subset the full
-// zx_info_vmo_t can just be casted and copied.
-struct SubsetVmoInfoWriter<T> {
-    out: UserOutPtr<T>,
+/// Copies the leading prefix of `zx_info_vmo_t` for a requested `VmoInfoVersion` directly to
+/// userspace without staging a converted record on the stack or monomorphizing callers per version.
+struct SubsetVmoInfoWriter {
+    out: UserOutPtr<u8>,
+    record_size: usize,
     base_offset: usize,
 }
 
-impl<T: VmoInfoVersion + IntoBytes + Immutable> SubsetVmoInfoWriter<T> {
-    const _SIZE_ASSERT: () =
-        assert!(core::mem::size_of::<T>() <= core::mem::size_of::<zx_info_vmo_t>());
-
-    fn new(out: UserOutPtr<T>) -> Self {
-        let () = Self::_SIZE_ASSERT;
-        Self { out, base_offset: 0 }
+impl SubsetVmoInfoWriter {
+    fn new<T: VmoInfoVersion>(out: UserOutPtr<u8>) -> Self {
+        const {
+            assert!(T::RECORD_SIZE > 0);
+            assert!(T::RECORD_SIZE <= core::mem::size_of::<zx_info_vmo_t>());
+        }
+        Self { out, record_size: T::RECORD_SIZE, base_offset: 0 }
     }
 }
 
-impl<T: VmoInfoVersion + IntoBytes + Immutable> VmoInfoWriter for SubsetVmoInfoWriter<T> {
+impl VmoInfoWriter for SubsetVmoInfoWriter {
     fn write(&mut self, vmo: &zx_info_vmo_t, offset: usize) -> Result<(), Status> {
-        let versioned_vmo: T = vmo_info_to_version(vmo);
-        self.out.element_offset(offset + self.base_offset).copy_to_user(&versioned_vmo)
+        let byte_offset = offset
+            .checked_add(self.base_offset)
+            .and_then(|index| index.checked_mul(self.record_size))
+            .ok_or(Status::INVALID_ARGS)?;
+        let bytes = vmo.as_bytes().get(..self.record_size).ok_or(Status::INVALID_ARGS)?;
+        self.out.element_offset(byte_offset).copy_slice_to_user(bytes)
     }
 
     fn add_offset(&mut self, offset: usize) {
@@ -592,47 +596,38 @@ pub fn sys_object_get_info(
                 ZX_RIGHT_INSPECT,
             )?;
 
-            let (count, avail_count) = if topic == ZX_INFO_PROCESS_VMOS_V1 {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_v1_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_v1_t>();
-                process.get_vmos(&mut writer, max)?
-            } else if topic == ZX_INFO_PROCESS_VMOS_V2 {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_v2_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_v2_t>();
-                process.get_vmos(&mut writer, max)?
-            } else if topic == ZX_INFO_PROCESS_VMOS_V3 {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_v3_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_v3_t>();
-                process.get_vmos(&mut writer, max)?
-            } else {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_t>();
-                process.get_vmos(&mut writer, max)?
+            let (mut writer, max) = match topic {
+                ZX_INFO_PROCESS_VMOS_V1 => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_v1_t>(buffer),
+                    buffer_size / zx_info_vmo_v1_t::RECORD_SIZE,
+                ),
+                ZX_INFO_PROCESS_VMOS_V2 => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_v2_t>(buffer),
+                    buffer_size / zx_info_vmo_v2_t::RECORD_SIZE,
+                ),
+                ZX_INFO_PROCESS_VMOS_V3 => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_v3_t>(buffer),
+                    buffer_size / zx_info_vmo_v3_t::RECORD_SIZE,
+                ),
+                _ => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_t>(buffer),
+                    buffer_size / zx_info_vmo_t::RECORD_SIZE,
+                ),
             };
+            let (count, avail_count) = process.get_vmos(&mut writer, max)?;
             actual_avail_result(count, avail_count, actual, avail)
         }
         ZX_INFO_VMO | ZX_INFO_VMO_V1 | ZX_INFO_VMO_V2 | ZX_INFO_VMO_V3 => {
             let (vmo, rights) =
                 up.handle_table().get_dispatcher_and_rights::<VmObjectDispatcher>(&up, handle)?;
             let info = vmo.get_vmo_info(rights);
-            match topic {
-                ZX_INFO_VMO_V1 => {
-                    let v1: zx_info_vmo_v1_t = vmo_info_to_version(&info);
-                    single_record_result(buffer, buffer_size, actual, avail, &v1)?;
-                }
-                ZX_INFO_VMO_V2 => {
-                    let v2: zx_info_vmo_v2_t = vmo_info_to_version(&info);
-                    single_record_result(buffer, buffer_size, actual, avail, &v2)?;
-                }
-                ZX_INFO_VMO_V3 => {
-                    let v3: zx_info_vmo_v3_t = vmo_info_to_version(&info);
-                    single_record_result(buffer, buffer_size, actual, avail, &v3)?;
-                }
-                _ => {
-                    single_record_result(buffer, buffer_size, actual, avail, &info)?;
-                }
-            }
-            Ok(())
+            let bytes = match topic {
+                ZX_INFO_VMO_V1 => vmo_info_version_bytes::<zx_info_vmo_v1_t>(&info),
+                ZX_INFO_VMO_V2 => vmo_info_version_bytes::<zx_info_vmo_v2_t>(&info),
+                ZX_INFO_VMO_V3 => vmo_info_version_bytes::<zx_info_vmo_v3_t>(&info),
+                _ => vmo_info_version_bytes::<zx_info_vmo_t>(&info),
+            };
+            single_record_bytes_result(buffer, buffer_size, actual, avail, bytes)
         }
         ZX_INFO_VMAR => single_record_info!(VmAddressRegionDispatcher, get_vmar_info),
         ZX_INFO_VMAR_MAPS => {
