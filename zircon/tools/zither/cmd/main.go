@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"flag"
 	"os"
+	"sort"
 	"strings"
 
 	"go.fuchsia.dev/fuchsia/tools/fidl/lib/fidlgen"
@@ -276,6 +277,8 @@ func execute(ctx context.Context, gen generator, ir fidlgen.Root, sourceDir, out
 	}
 
 	if outputManifest != "" {
+		sort.Strings(outputs)
+
 		f, err := os.Create(outputManifest)
 		if err != nil {
 			return err
