@@ -1220,28 +1220,60 @@ impl VmCowPages {
     ///
     /// `range.offset` will be rounded down to the page boundary, and `range.len` will be rounded up
     /// to the page boundary.
-    /// Currently used only for pager-backed VMOs to move their pages to the end of the pager-backed
-    /// queue, so that they can be evicted first.
+    /// Currently used only for pager-backed VMOs to unmap the range (so pre-existing hardware
+    /// accessed bits do not defeat eviction) and move eligible clean, unpinned root pages to the
+    /// end of the pager-backed queue, so that they can be evicted first.
     ///
     /// # Safety
     ///
     /// * `self` must remain `LifeCycle::Alive` for the duration of the call and must not be a
     ///   hidden node.
-    /// * This acquires `self.lock()` and can acquire the locks of ancestors of `self`. The caller
-    ///   must not hold `self.lock()` or any other `VmCowPages` lock, and must be in a blockable
-    ///   thread context with no spinlocks held and no active `ChainLockTransaction`.
+    /// * No `VmCowPages` lock, root `PageSource::paged_vmo_lock()`, spinlock, current-thread
+    ///   lock, or active `ChainLockTransaction` may be held (blockable thread context;
+    ///   `DeferredOps` acquires `paged_vmo_lock` and the locks of the root and its children, and
+    ///   this acquires `self.lock()` and can acquire the locks of ancestors of `self`).
     pub unsafe fn promote_range_for_reclamation(&self, range: VmCowRange) -> Result<(), Status> {
         self.assert_canary();
 
-        // Hints only apply to pager backed VMOs.
-        if !self.can_root_source_evict() {
-            return Ok(());
-        }
-        // Zero lengths have no work to do.
-        if range.is_empty() {
+        // Hints only apply to pager backed VMOs, and zero lengths have no work to do.
+        if !self.can_root_source_evict() || range.is_empty() {
             return Ok(());
         }
 
+        // Find the root `VmCowPages` and its page source so `DeferredOps` is rooted on the root
+        // and acquires its `paged_vmo_lock`. `root_owner` is declared before `deferred` so
+        // `deferred` drops (running child range updates and releasing `paged_vmo_lock`) strictly
+        // before `root_owner` drops with no locks held.
+        let (root_owner, source) = if self.can_evict() {
+            (None, self.page_source.clone())
+        } else {
+            #[rustfmt::skip]
+            ksync::lock!(let guard = self
+                .lock_ref()
+                .lock_policy_with::<CriticalMutexOrderedPolicy>(self.lock_order() as usize));
+            let guard_tok = guard.token();
+            if !range.is_bounded_by(self.size_locked(guard_tok)) {
+                core::hint::cold_path();
+                return Err(Status::OUT_OF_RANGE);
+            }
+            debug_assert!(self.life_cycle_locked(guard_tok) == LifeCycle::Alive);
+            ksync::lock!(let current = LockedPtr::empty());
+            while current.as_mut().step_to_parent(self, guard_tok) {}
+            let (cur, _cur_tok) = current.locked_or(self, guard_tok);
+            debug_assert!(cur.can_evict());
+            let source = cur.page_source.clone();
+            // SAFETY: `cur` is `self` or one of its ancestors, whose lock is held by `guard` or
+            // `current` until the end of this block, and `self` is alive so the ancestor chain and
+            // `cur` are live. `VmCowPages` is reference-counted and freed by `VmCowPages::recycle`.
+            let root = unsafe { RefPtr::make_ref_ptr_upgrade_from_raw(cur.as_raw()) }
+                .expect("the root of a live hierarchy must be live");
+            (Some(root), source)
+        };
+        debug_assert!(source.is_some());
+        let root_ref: &VmCowPages = root_owner.as_deref().unwrap_or(self);
+        let root_ptr = ptr::from_ref(root_ref);
+
+        stack_pin_init!(let deferred = DeferredOps::new_with_page_source(root_ref, source));
         #[rustfmt::skip]
         ksync::lock!(let mut guard = self
             .lock_ref()
@@ -1252,20 +1284,96 @@ impl VmCowPages {
             return Err(Status::OUT_OF_RANGE);
         }
 
-        let mut start_offset = ::page::round_down(range.offset as usize) as u64;
-        let end_offset = ::page::round_up(range.end() as usize) as u64;
+        // High-priority VMOs cannot be evicted, so skip unmapping and isolating their pages.
+        // Checking `self` here covers the direct-root case and skips the ancestor walk when a
+        // clone is itself high-priority; the clone branch also checks the root below because a
+        // high-priority root or sibling can still make the root high-priority.
+        if self.high_priority_count_locked(token) != 0 {
+            core::hint::cold_path();
+            return Ok(());
+        }
+
+        let aligned = range.expand_till_page_aligned();
+
+        // Unmap the root range before moving pages to the isolate queue so pre-existing accessed
+        // bits do not defeat eviction while subsequent accesses fault back in. Pinned pages are
+        // skipped by `range_change_update_mappings_locked`.
+        //
+        // Note: `range_change_update_locked` defers COW child unmaps until `deferred` drops (after
+        // `move_to_reclaim_dont_need` and `guard` drop below), and `paged_vmo_lock` does not
+        // serialize `VmAspace::harvest_all_user_accessed_bits`. When COW children exist, a
+        // concurrent scanner harvest of a still-mapped child PTE in that narrow window can promote
+        // a page back out of the isolate queue before the child is unmapped, which is acceptable
+        // since `DontNeed` is a best-effort hint.
+        let visible_len = if root_owner.is_some() {
+            // Walk up to the root under `paged_vmo_lock` and `self`'s lock to compute the current
+            // `parent_limit`-clamped root range and unmap it while holding the root's lock.
+            // `current` drops at the end of this block before `get_lookup_cursor_locked` below.
+            let (mut root_offset, mut visible_len) = (aligned.offset, aligned.len);
+            ksync::lock!(let current = LockedPtr::empty());
+            loop {
+                let (cur, cur_tok) = current.locked_or(self, token);
+                if !cur.has_parent_locked(cur_tok) {
+                    debug_assert!(ptr::eq(cur, root_ref));
+                    debug_assert!(cur.can_evict());
+                    if cur.high_priority_count_locked(cur_tok) != 0 {
+                        core::hint::cold_path();
+                        return Ok(());
+                    }
+                    let root_range = VmCowRange::new(root_offset, visible_len);
+                    // SAFETY: `cur_tok` witnesses `cur`'s (`root_ref`'s) own lock, `deferred` was
+                    // constructed for `root_ref`, and `root_range` is non-empty, page-aligned, and
+                    // without overflow (each step clamps `visible_len` by `parent_limit` and
+                    // projects `root_offset` via `parent_offset`, staying within the root's size).
+                    // By the pinning invariants on `VmCowPages`, any page mapped in the kernel
+                    // address space without
+                    // `vm_address_region::flag::DEBUG_DYNAMIC_KERNEL_MAPPING` is pinned
+                    // (`pin_count != 0`) through the node it is mapped from, so every unpinned
+                    // subrange of `root_range` in `root_ref` and its descendants satisfies
+                    // `VmObjectPaged::range_change_update_locked`'s safety preconditions.
+                    unsafe {
+                        cur.range_change_update_locked(
+                            cur_tok,
+                            root_range,
+                            RangeChangeOp::Unmap,
+                            Some(deferred.as_mut()),
+                        );
+                    }
+                    break visible_len;
+                }
+                visible_len =
+                    clamped_limit(root_offset, visible_len, cur.parent_limit_locked(cur_tok));
+                if visible_len == 0 {
+                    return Ok(());
+                }
+                root_offset = debug_checked_add(root_offset, cur.parent_offset_locked(cur_tok));
+                let stepped = current.as_mut().step_to_parent(self, token);
+                debug_assert!(stepped);
+            }
+        } else {
+            // SAFETY: `token` witnesses `self`'s (`root_ref`'s) own lock, `deferred` was
+            // constructed for `self`, and `aligned` is non-empty, page-aligned, and bounded by
+            // `self.size_locked(token)` (no overflow). By the pinning invariants on `VmCowPages`,
+            // every unpinned subrange of `aligned` in `self` and its descendants satisfies
+            // `VmObjectPaged::range_change_update_locked`'s safety preconditions.
+            unsafe {
+                self.range_change_update_locked(
+                    token,
+                    aligned,
+                    RangeChangeOp::Unmap,
+                    Some(deferred.as_mut()),
+                );
+            }
+            aligned.len
+        };
 
         stack_try_pin_init!(
-            // SAFETY: `token` is from `guard` holding `self.lock()`. `start_offset` and
-            // `end_offset` are page-aligned, `end_offset > start_offset` (since `!range.is_empty()`
-            // was checked above), and the range is bounded by `self.size_locked(token)`. Per
-            // `# Safety`, `self` is alive and not hidden, and the conditions for acquiring ancestor
-            // locks hold.
+            // SAFETY: `token` is from `guard` holding `self.lock()`. `aligned.offset` and
+            // `visible_len` are page-aligned, `0 < visible_len <= aligned.len`, and
+            // `aligned.end() <= self.size_locked(token)`. Per `# Safety`, `self` is alive and not
+            // hidden, and ancestor lock-acquisition preconditions hold (`current` dropped above).
             let cursor = unsafe {
-                self.get_lookup_cursor_locked(
-                    token,
-                    VmCowRange::new(start_offset, end_offset.wrapping_sub(start_offset)),
-                )
+                self.get_lookup_cursor_locked(token, VmCowRange::new(aligned.offset, visible_len))
             }
         );
         let mut cursor = match cursor {
@@ -1277,59 +1385,43 @@ impl VmCowPages {
         };
         // Do not consider pages accessed as the goal is to reclaim them, not consider them used.
         cursor.as_mut().disable_mark_accessed();
-        // Whether `self` has a page source never changes, so read it once for the pages that
-        // `self` owns.
-        let self_has_page_source = self.page_source().is_some();
-        while start_offset < end_offset {
-            // Lookup the page if it exists, but do not let it get allocated or say we are writing
-            // to it. On success or failure this causes the cursor to go to the next offset.
-            let page = cursor.as_mut().maybe_page(false);
-            if let Some(page) = page {
-                // Check to see if the page is owned by the root VMO. Hints only apply to the root,
-                // as that is where the page source is.
-                // Don't move a pinned page or a dirty page to the DontNeed queue.
-                // Note that this does not unset the `always_need` bit if it has been previously
-                // set. The `always_need` hint is sticky.
+
+        let page_size = ::page::SIZE as u64;
+        let mut offset = aligned.offset;
+        let end_offset = aligned.offset + visible_len;
+        let mut promoted: i64 = 0;
+        while offset < end_offset {
+            // Lookup the page if it exists, without allocating or requesting write access.
+            // On success or failure this advances the cursor to the next offset.
+            if let Some(page) = cursor.as_mut().maybe_page(false) {
+                // Hints only apply to the root VMO, as that is where the page source is.
+                // Don't move a pinned page or a dirty page to the DontNeed queue. Note that this
+                // does not unset the `always_need` bit if it has been previously set; the
+                // `always_need` hint is sticky.
                 // SAFETY: Per the `# Safety-usable invariant` of `LookupCursor::maybe_page`,
-                // `page` is an `OBJECT`-state page in the page list of its owner, and the lock of
-                // the owner stays held until the next operation on `cursor`, which is the
-                // `maybe_page` of the next iteration, or until `cursor` is dropped. That lock
-                // serialises the writers of the page's back pointer and offset, so the read does
-                // not race.
+                // `page` is an `OBJECT`-state page in the page list of its owner, and the owner's
+                // lock stays held until the next `maybe_page` call or until `cursor` is dropped,
+                // serializing writers of the back pointer and `flags`.
                 let owner_ptr = unsafe { page.get_object() }.cast::<VmCowPages>();
                 debug_assert!(!owner_ptr.is_null());
-                // A page that `self` owns needs no read through the back pointer.
-                let owner_has_page_source = if ptr::eq(owner_ptr.cast_const(), ptr::from_ref(self))
-                {
-                    self_has_page_source
-                } else {
-                    // SAFETY: Per the same invariant, `owner_ptr` is the back pointer of a page in
-                    // the page list of its owner, so it points to that owner, a `VmCowPages`: it
-                    // is not null and is aligned. The owner's lock is held as above, and a node
-                    // whose lock is held is live. No `&mut VmCowPages` is created while a node is
-                    // live, so the shared reference conflicts with no other access. The reference
-                    // is not used after this expression.
-                    unsafe { owner_ptr.as_ref_unchecked() }.page_source().is_some()
-                };
-                if owner_has_page_source
-                    // SAFETY: As for `get_object` above: per the invariant of `maybe_page`, `page`
-                    // is in the `OBJECT` state in its owner's page list, and the owner's lock is
-                    // held, which serialises every access to `flags`.
+                if ptr::eq(owner_ptr.cast_const(), root_ptr)
+                    // SAFETY: Per `maybe_page`'s invariant above, `page` is in the `OBJECT` state
+                    // with its owner's lock held.
                     && unsafe { page.get_pin_count() } == 0
-                    // SAFETY: Per the invariant of `maybe_page`, `page` is a valid `OBJECT`-state
-                    // `VmPage` whose owner's lock is held.
+                    // SAFETY: Per `maybe_page`'s invariant above, `page` is a valid `OBJECT`-state
+                    // `VmPage` with its owner's lock held.
                     && unsafe { Self::is_page_clean(page) }
                 {
-                    // SAFETY: Per the invariant of `maybe_page`, `page` is in its owner's page
-                    // list, so it is owned by a VMO and is in the page queues, and the owner's
-                    // lock is held as above.
+                    // SAFETY: Per `maybe_page`'s invariant above, `page` is owned by `root_ref`
+                    // (`OBJECT` state) and assigned to the page queues while its lock is held.
                     unsafe { pmm_page_queues().move_to_reclaim_dont_need(page) };
-                    VM_VMO_DONT_NEED.add(1);
+                    promoted += 1;
                 }
             }
-            // Can't really do anything in case an error is encountered while looking up the page.
-            // Simply ignore it and move on to the next page. Hints are best effort anyway.
-            start_offset += ::page::SIZE as u64;
+            offset += page_size;
+        }
+        if promoted > 0 {
+            VM_VMO_DONT_NEED.add(promoted);
         }
         Ok(())
     }
