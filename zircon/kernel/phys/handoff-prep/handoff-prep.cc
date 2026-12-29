@@ -199,7 +199,8 @@ HandoffPrep::HandoffPrep(ElfImage kernel, AddressSpace aspace)
       .kernel_physical_load_address = kernel_.physical_load_address(),
 
       // The flag compiled into the kernel proper can override the boot option.
-      .bypass_debuglog = abi_spec_->always_bypass_debuglog || BootOptions::Get().bypass_debuglog,
+      .bypass_debuglog = abi_spec_->always_bypass_debuglog ||
+                         rust_boot_options_bypass_debuglog(&BootOptions::Get()),
   };
 
   // Other methods will fill in more values via boot_constants_, which points
@@ -421,14 +422,17 @@ void HandoffPrep::FinishVm() {
 }
 
 BootOptions& HandoffPrep::HandoffBootOptions(const BootOptions& boot_options) {
-  fbl::AllocChecker ac;
-  BootOptions* handoff_options = New(boot_constants_->boot_options, ac, boot_options);
-  ZX_ASSERT_MSG(ac.check(), "cannot allocate handoff BootOptions!");
+  void* storage =
+      permanent_data_allocator_.allocate(rust_boot_options_size(), rust_boot_options_align());
+  ZX_ASSERT_MSG(storage, "cannot allocate handoff BootOptions!");
+  BootOptions* handoff_options = rust_boot_options_copy(storage, &boot_options);
+  boot_constants_->boot_options.ptr_ = handoff_options;
 
-  if (handoff_options->test_ram_reserve) {
-    RamReservation reservation = *handoff_options->test_ram_reserve.to_std();
-    FindTestRamReservation(reservation);
-    handoff_options->test_ram_reserve = reservation;
+  stdbind::optional<RamReservation>* test_ram_reserve =
+      rust_boot_options_test_ram_reserve_mut(handoff_options);
+  if (auto reservation = test_ram_reserve->to_std()) {
+    FindTestRamReservation(*reservation);
+    *test_ram_reserve = *reservation;
   }
 
   return *handoff_options;
@@ -452,7 +456,7 @@ void HandoffPrep::PublishLog(ktl::string_view name, Log&& log) {
 void HandoffPrep::UsePackageFiles(KernelStorage::Bootfs kernel_package) {
   auto& pool = Allocation::GetPool();
   const size_t page_size = AddressSpace::PageSize();
-  const ktl::string_view userboot = BootOptions::Get().userboot.data();
+  const ktl::string_view userboot = rust_boot_options_userboot(&BootOptions::Get())->data();
   for (auto it = kernel_package.begin(); it != kernel_package.end(); ++it) {
     ktl::span data = it->data;
     uintptr_t start = reinterpret_cast<uintptr_t>(data.data());
@@ -579,7 +583,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
          static_cast<int>(kMachineFileName.size()), kMachineFileName.data(),
          abi_spec_->text_start.address());
 
-  if (BootOptions::Get().debug_boot_spin) {
+  if (rust_boot_options_debug_boot_spin(&BootOptions::Get())) {
     if (!abi_spec_->debug_boot_spin_ready) {
       ZX_PANIC("kernel.debug.boot-spin set with a kernel compiled without it");
     }

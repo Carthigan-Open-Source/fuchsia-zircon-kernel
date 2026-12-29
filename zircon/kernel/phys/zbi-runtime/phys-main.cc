@@ -20,13 +20,6 @@
 void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   BootOptions& boot_options = BootOptions::GetMut();
 
-  // Move default uart into the boot options, so its properly overriden (if any) by the different
-  // boot options below.
-  //
-  // TODO(https://fxbug.dev/42084617): To be removed when driver state handed over switches do
-  // `uart::all::Config` as we work to remove `uart()` accessor.
-  boot_options.serial = uart::all::GetConfig(ktl::move(gPhysStdout.uart()).TakeUart());
-
   // Construct a view into our ZBI suitable for early data access while the
   // data cache is possibly off and dirty.
   EarlyBootZbiBytes early_zbi_bytes{zbi_ptr};
@@ -40,8 +33,8 @@ void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   // Note we don't do this after parsing ZBI items and before parsing command
   // line options, because if kernel.serial overrode what the ZBI items said,
   // we shouldn't be sending output to the wrong UART in between.
-  gPhysStdout.set_uart(boot_options.serial);
-  gPhysStdout.set_verbosity(boot_options.phys_verbose);
+  gPhysStdout.set_uart(*rust_boot_options_serial(&boot_options));
+  gPhysStdout.set_verbosity(rust_boot_options_phys_verbose(&boot_options));
 
   // Perform any architecture-specific set-up dependent on ZBI state.
   const ArchInitInfo init_info = ArchInitFromZbi(early_zbi);

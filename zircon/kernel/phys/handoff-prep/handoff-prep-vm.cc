@@ -413,13 +413,14 @@ HandoffPrep::ZirconAbi HandoffPrep::ConstructKernelAddressSpace(const UartDriver
   [[maybe_unused]] uintptr_t allocated_end = first_class_mapping_allocator_.Finish();
 
   // The kernel's virtual heap (if enabled).
-  if (BootOptions::Get().enable_virtual_heap) {
+  if (rust_boot_options_enable_virtual_heap(&BootOptions::Get())) {
     constexpr size_t kHeapAlignment = 1u << kArchHeapAlignmentBits;
     fbl::AllocChecker ac;
     PhysVmar* heap_vmar = New(handoff_->heap_vmar, ac);
     ZX_ASSERT(ac.check());
     heap_vmar->base = fbl::round_up(allocated_end, kHeapAlignment);
-    heap_vmar->size = fbl::round_up(BootOptions::Get().heap_max_size_mb * k1MiB, kHeapAlignment);
+    heap_vmar->size = fbl::round_up(rust_boot_options_heap_max_size_mb(&BootOptions::Get()) * k1MiB,
+                                    kHeapAlignment);
     heap_vmar->set_name("heap"sv);
   }
 

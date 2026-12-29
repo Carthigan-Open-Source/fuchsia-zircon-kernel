@@ -7,14 +7,13 @@
 #include "pool-ffi.h"
 
 #include <new>
-#include <optional>
 #include <span>
 #include <type_traits>
 
 namespace memalloc {
 
 static_assert(std::is_trivially_destructible_v<PoolIteratorState>);
-static_assert(std::is_trivially_destructible_v<Pool::List::iterator>);
+static_assert(std::is_trivially_copyable_v<Pool::List::iterator>);
 
 extern "C" {
 
@@ -32,6 +31,8 @@ Pool::Node* cpp_list_cursor_get(const Pool::List::iterator* cursor) {
 
 void cpp_list_cursor_move_next(Pool::List::iterator* cursor) { ++(*cursor); }
 
+void cpp_list_cursor_move_prev(Pool::List::iterator* cursor) { --(*cursor); }
+
 void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator* cursor,
                                    Pool::Node* node) {
   list->insert(*cursor, node);
@@ -40,6 +41,10 @@ void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator*
 void cpp_list_cursor_insert_after(Pool::List* list, const Pool::List::iterator* cursor,
                                   Pool::Node* node) {
   list->insert_after(*cursor, node);
+}
+
+Pool::Node* cpp_list_cursor_erase(Pool::List* list, const Pool::List::iterator* cursor) {
+  return static_cast<Pool::Node*>(list->erase(*cursor));
 }
 
 Pool::Node* cpp_list_pop_back(Pool::List* list) {
@@ -72,22 +77,6 @@ const Range* cpp_pool_iter_next_back(PoolIteratorState* state) {
 
 void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
   pool->set_access_callback(cb);
-}
-
-bool cpp_pool_allocate(Pool* pool, Type type, uint64_t size, uint64_t alignment,
-                       const uint64_t* min_addr, const uint64_t* max_addr, uint64_t* out_addr) {
-  std::optional<uint64_t> min = min_addr ? std::optional(*min_addr) : std::nullopt;
-  std::optional<uint64_t> max = max_addr ? std::optional(*max_addr) : std::nullopt;
-  auto result = pool->Allocate(type, size, alignment, min, max);
-  if (result.is_error()) {
-    return false;
-  }
-  *out_addr = result.value();
-  return true;
-}
-
-bool cpp_pool_free(Pool* pool, uint64_t addr, uint64_t size) {
-  return pool->Free(addr, size).is_ok();
 }
 
 bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint64_t min_alignment,

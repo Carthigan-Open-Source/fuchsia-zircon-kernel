@@ -26,6 +26,7 @@ unsafe extern "C" {
         cursor: *const bindings::memalloc_Pool_mutable_iterator,
     ) -> *mut bindings::memalloc_Pool_Node;
     fn cpp_list_cursor_move_next(cursor: *mut bindings::memalloc_Pool_mutable_iterator);
+    fn cpp_list_cursor_move_prev(cursor: *mut bindings::memalloc_Pool_mutable_iterator);
     fn cpp_list_cursor_insert_before(
         list: *mut bindings::memalloc_Pool_List,
         cursor: *const bindings::memalloc_Pool_mutable_iterator,
@@ -36,6 +37,10 @@ unsafe extern "C" {
         cursor: *const bindings::memalloc_Pool_mutable_iterator,
         node: *mut bindings::memalloc_Pool_Node,
     );
+    fn cpp_list_cursor_erase(
+        list: *mut bindings::memalloc_Pool_List,
+        cursor: *const bindings::memalloc_Pool_mutable_iterator,
+    ) -> *mut bindings::memalloc_Pool_Node;
     fn cpp_list_pop_back(
         list: *mut bindings::memalloc_Pool_List,
     ) -> *mut bindings::memalloc_Pool_Node;
@@ -123,6 +128,13 @@ impl<T> CursorMut<'_, NonNull<T>> {
         unsafe { cpp_list_cursor_move_next(&mut self.current) };
     }
 
+    /// Move the cursor backward by one.
+    pub(crate) fn move_prev(&mut self) {
+        // SAFETY: `self.current` is a valid iterator into `self.list`, which `self` exclusively
+        // borrows.
+        unsafe { cpp_list_cursor_move_prev(&mut self.current) };
+    }
+
     /// Insert a new element to the list before the element pointed to by the cursor.
     ///
     /// # Safety
@@ -145,5 +157,14 @@ impl<T> CursorMut<'_, NonNull<T>> {
         unsafe {
             cpp_list_cursor_insert_after(self.list.0.get(), &self.current, ptr.as_ptr().cast())
         };
+    }
+
+    /// Remove the element pointed to by the cursor and advance the cursor to the next element.
+    pub(crate) fn erase(&mut self) -> Option<NonNull<T>> {
+        let to_erase = self.current;
+        self.move_next();
+        // SAFETY: `to_erase` is a valid iterator into `self.list`, which `self` exclusively
+        // borrows, and `self.current` has already moved past it.
+        NonNull::new(unsafe { cpp_list_cursor_erase(self.list.0.get(), &to_erase) }.cast())
     }
 }

@@ -32,11 +32,15 @@ Pool::Node* cpp_list_cursor_get(const Pool::List::iterator* cursor);
 
 void cpp_list_cursor_move_next(Pool::List::iterator* cursor);
 
+void cpp_list_cursor_move_prev(Pool::List::iterator* cursor);
+
 void cpp_list_cursor_insert_before(Pool::List* list, const Pool::List::iterator* cursor,
                                    Pool::Node* node);
 
 void cpp_list_cursor_insert_after(Pool::List* list, const Pool::List::iterator* cursor,
                                   Pool::Node* node);
+
+Pool::Node* cpp_list_cursor_erase(Pool::List* list, const Pool::List::iterator* cursor);
 
 Pool::Node* cpp_list_pop_back(Pool::List* list);
 
@@ -55,11 +59,6 @@ const Range* cpp_pool_iter_next(PoolIteratorState* state);
 const Range* cpp_pool_iter_next_back(PoolIteratorState* state);
 
 void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t));
-
-bool cpp_pool_allocate(Pool* pool, Type type, uint64_t size, uint64_t alignment,
-                       const uint64_t* min_addr, const uint64_t* max_addr, uint64_t* out_addr);
-
-bool cpp_pool_free(Pool* pool, uint64_t addr, uint64_t size);
 
 bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint64_t min_alignment,
                      uint64_t* out_addr);

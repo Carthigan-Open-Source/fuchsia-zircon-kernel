@@ -5,7 +5,6 @@
 // https://opensource.org/licenses/MIT
 
 #include <lib/arch/asm.h>
-#include <lib/boot-options/boot-options.h>
 #include <lib/code-patching/self-test.h>
 #include <lib/elfldltl/machine.h>
 #include <lib/uart/all.h>
@@ -89,8 +88,9 @@ void CheckBootConstants() {
       :
       [alignment] "i"(alignof(BootConstants)), [size] "i"(sizeof(BootConstants)), [fill] "i"(0xbb));
 
+  ZX_ASSERT(kBootConstants.boot_options);
   uart::all::KernelDriver<uart::BasicIoProvider, uart::UnsynchronizedPolicy, uart::NullIrqProvider>(
-      kBootConstants.boot_options->serial)
+      uart::all::GetConfig(handoff->uart))
       .Visit([](auto& uart) {
         uart.Write("Hello world!\n");
         CodePatchingNopTest();

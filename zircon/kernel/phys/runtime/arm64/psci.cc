@@ -47,7 +47,9 @@ ArchInitInfo ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
   ArchInitInfo info = {.smccc_use_hvc = use_hvc};
 
   const uint64_t* reset_args = nullptr;
-  switch (BootOptions::Get().arm64_phys_psci_reset) {
+  const Arm64PhysPsciReset psci_reset =
+      rust_boot_options_arm64_phys_psci_reset(&BootOptions::Get());
+  switch (psci_reset) {
     case Arm64PhysPsciReset::kDisabled:
       info.smccc_disabled = true;
       printf("%s: Early PSCI disabled by boot option.\n", ProgramName());
@@ -65,8 +67,7 @@ ArchInitInfo ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
       reset_args = cfg->reboot_recovery_args;
       break;
     default:
-      ZX_PANIC("impossible phys_psci_reset value %#x",
-               static_cast<uint32_t>(BootOptions::Get().arm64_phys_psci_reset));
+      ZX_PANIC("impossible phys_psci_reset value %#x", static_cast<uint32_t>(psci_reset));
   }
 
   const arch::ArmSmcccConduit conduit =

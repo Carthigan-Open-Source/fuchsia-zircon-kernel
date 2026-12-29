@@ -40,16 +40,6 @@ unsafe extern "C" {
     fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
-    fn cpp_pool_allocate(
-        pool: *mut bindings::memalloc_Pool,
-        ty: Type,
-        size: u64,
-        alignment: u64,
-        min_addr: *const u64,
-        max_addr: *const u64,
-        out_addr: *mut u64,
-    ) -> bool;
-    fn cpp_pool_free(pool: *mut bindings::memalloc_Pool, addr: u64, size: u64) -> bool;
     fn cpp_pool_resize(
         pool: *mut bindings::memalloc_Pool,
         original: *const Range,
@@ -111,6 +101,7 @@ impl PoolNode {
 /// The pool cursor goes out of scope when it is navigated past the last range tracked by the pool.
 struct PoolCursor<'a> {
     cursor: CursorMut<'a, NonNull<PoolNode>>,
+    index: usize,
     unused: Pin<&'a mut List<NonNull<PoolNode>>>,
     num_ranges: &'a mut usize,
 }
@@ -130,7 +121,51 @@ impl PoolCursor<'_> {
     /// Advance to the next range.
     fn into_next(mut self) -> Option<Self> {
         self.cursor.move_next();
+        self.index += 1;
         self.cursor.get().is_some().then_some(self)
+    }
+
+    /// Get the previous range, or None if at the front.
+    fn get_prev(&mut self) -> Option<Range> {
+        if self.index == 0 {
+            return None;
+        }
+        self.cursor.move_prev();
+        let prev = self.range();
+        self.cursor.move_next();
+        Some(prev)
+    }
+
+    /// Get the next range, or None if at the back.
+    fn get_next(&mut self) -> Option<Range> {
+        self.cursor.move_next();
+        let next = self.cursor.get().is_some().then(|| self.range());
+        self.cursor.move_prev();
+        next
+    }
+
+    /// Remove the previous range, or do nothing if at the front.
+    fn remove_prev(&mut self) {
+        if self.index == 0 {
+            return;
+        }
+        self.cursor.move_prev();
+        self.index -= 1;
+        let node = self.cursor.erase().unwrap();
+        *self.num_ranges -= 1;
+        // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
+        unsafe { self.unused.as_mut().push_back_raw(node) };
+    }
+
+    /// Remove the next range, or do nothing if at the back.
+    fn remove_next(&mut self) {
+        self.cursor.move_next();
+        if let Some(node) = self.cursor.erase() {
+            *self.num_ranges -= 1;
+            // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
+            unsafe { self.unused.as_mut().push_back_raw(node) };
+        }
+        self.cursor.move_prev();
     }
 
     /// Insert a range before the range pointed at by the cursor.
@@ -145,6 +180,7 @@ impl PoolCursor<'_> {
         *self.num_ranges += 1;
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_before_raw(node) };
+        self.index += 1;
         Ok(())
     }
 
@@ -161,6 +197,28 @@ impl PoolCursor<'_> {
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_after_raw(node) };
         Ok(())
+    }
+
+    /// Coalesce the range pointed at by the cursor with its previous and next neighbors if they
+    /// are adjacent and of the same type.
+    fn coalesce(&mut self) {
+        let mut curr = self.range();
+        if let Some(prev) = self.get_prev()
+            && prev.ty() == curr.ty()
+            && prev.end() == curr.addr()
+        {
+            curr = Range::new(prev.addr(), prev.size() + curr.size(), curr.ty());
+            self.set_range(curr);
+            self.remove_prev();
+        }
+        if let Some(next) = self.get_next()
+            && next.ty() == curr.ty()
+            && curr.end() == next.addr()
+        {
+            curr = Range::new(curr.addr(), curr.size() + next.size(), curr.ty());
+            self.set_range(curr);
+            self.remove_next();
+        }
     }
 }
 
@@ -237,6 +295,7 @@ impl Pool {
         let cursor = this.ranges.cursor_front_mut();
         cursor.get().is_some().then_some(PoolCursor {
             cursor,
+            index: 0,
             unused: this.unused,
             num_ranges: this.num_ranges,
         })
@@ -419,7 +478,96 @@ impl Pool {
             cursor.set_range(range);
         }
 
+        cursor.coalesce();
         Ok(())
+    }
+
+    /// Find an address in a free RAM range we can use to allocate `size` bytes.
+    ///
+    /// This address will be a multiple of `alignment`, and must be within `max_addr` and
+    /// `min_addr`.  If no address can be found which satisfies the constraint, `None` is returned.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// If `Some(addr)` is returned, the following is ensured:
+    ///
+    /// * `addr` is a multiple of `alignment`
+    ///
+    /// * `addr + size` does not overflow
+    ///
+    /// * the range from `addr` to `addr + size` lies wholly within a tracked free RAM range in
+    ///   `self`, so it is valid, unused free RAM disjoint from all other live allocations.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `size` is 0, `alignment` is not a power of two, and if `min_addr > max_addr`.
+    fn find_allocatable(
+        self: Pin<&Self>,
+        size: u64,
+        alignment: u64,
+        min_addr: u64,
+        max_addr: u64,
+    ) -> Option<u64> {
+        assert!(size > 0);
+        assert!(alignment.is_power_of_two());
+        assert!(min_addr <= max_addr);
+        if size - 1 > max_addr - min_addr {
+            return None;
+        }
+
+        // We use a simple first-fit approach, ultimately assuming that allocation patterns will
+        // not create a lot of fragmentation.
+        for range in self.iter() {
+            if range.ty() != Type::FreeRam || range.end() <= min_addr {
+                continue;
+            }
+            if range.addr() > max_addr {
+                break;
+            }
+
+            // Take the earliest aligned address in the range which is larger than `min_addr`.
+            let aligned = range.addr().max(min_addr).checked_next_multiple_of(alignment)?;
+            // If we have already aligned past u64::MAX or `max_addr`, then the same will be true
+            // about subsequent ranges, so we can short-circuit now.
+            if aligned > max_addr || max_addr - aligned < size - 1 {
+                break;
+            }
+            if aligned >= range.end() || range.end() - aligned < size {
+                continue;
+            }
+            return Some(aligned);
+        }
+
+        None
+    }
+
+    /// Attempt to ensure that at least two unused bookkeeping nodes are available.
+    ///
+    /// If there isn't at least two unused nodes, and there is enough space to allocate a
+    /// bookkeeping chunk, this function makes it so that space is tracked as bookkeeping.
+    /// Otherwise, nothing happens.
+    fn try_to_ensure_two_bookkeeping_nodes(mut self: Pin<&mut Self>) {
+        if self.as_mut().has_two_bookkeeping_nodes() {
+            return;
+        }
+        let Some(addr) = self.as_ref().find_allocatable(
+            Self::BOOKKEEPING_CHUNK_SIZE,
+            Self::BOOKKEEPING_CHUNK_SIZE,
+            self.default_min_addr,
+            self.default_max_addr,
+        ) else {
+            return;
+        };
+
+        // SAFETY: By find_allocatable()'s safety-usable invariant, `addr` through
+        // `addr + Self::BOOKKEEPING_CHUNK_SIZE` is a valid free RAM range.  We immediately track
+        // it as bookkeeping so the backing memory remains valid and unmoved for its lifetime.
+        unsafe { self.as_mut().populate_as_bookkeeping(addr, Self::BOOKKEEPING_CHUNK_SIZE) };
+
+        let bookkeeping = Range::new(addr, Self::BOOKKEEPING_CHUNK_SIZE, Type::PoolBookkeeping);
+        self.as_mut()
+            .insert_subrange(bookkeeping)
+            .expect("`bookkeeping` is not tracked by the pool.");
     }
 
     /// Initialize the pool given a memory map.
@@ -547,6 +695,28 @@ impl Pool {
     /// Attempt to allocate physical memory.
     ///
     /// The caller supplies the type, size, and alignment of the range of physical memory they wish
+    /// to allocate.  Any returned address is garunteed to be nonzero.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There is insufficient free RAM to to track any new ranges, or there is no
+    /// free RAM that meets the given constraints.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ty` is not an allocated type, `size == 0`, or `alignment` is not a power of two.
+    pub fn allocate(
+        self: Pin<&mut Self>,
+        ty: Type,
+        size: u64,
+        alignment: u64,
+    ) -> Result<u64, PoolError> {
+        self.allocate_with_bounds(ty, size, alignment, None, None)
+    }
+
+    /// Attempt to allocate physical memory, and specify bounds on where the allocation can go.
+    ///
+    /// The caller supplies the type, size, and alignment of the range of physical memory they wish
     /// to allocate.  They may optionally supply maximum and minimum bounds beyond which no
     /// allocation should be made.  These supplied bounds override the default bounds of the pool,
     /// otherwise the default bounds are assumed.  Any returned address is garunteed to be nonzero.
@@ -559,9 +729,10 @@ impl Pool {
     /// # Panics
     ///
     /// Panics if `ty` is not an allocated type, `size == 0`, `alignment` is not a power of two, or
-    /// if both `min` and `max` are supplied where `min > max`.
-    pub fn allocate(
-        self: Pin<&mut Self>,
+    /// if the lower bound, specified or implicit, is greater than the upper bound, specified or
+    /// implicit.
+    pub fn allocate_with_bounds(
+        mut self: Pin<&mut Self>,
         ty: Type,
         size: u64,
         alignment: u64,
@@ -571,24 +742,23 @@ impl Pool {
         assert!(ty.is_allocated());
         assert!(size > 0);
         assert!(alignment.is_power_of_two());
-        if let (Some(min), Some(max)) = (min_addr, max_addr) {
-            assert!(min <= max);
-        }
-        let min_ptr = min_addr.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
-        let max_ptr = max_addr.as_ref().map_or(core::ptr::null(), core::ptr::from_ref);
-        let mut addr = 0;
-        let ok = unsafe {
-            cpp_pool_allocate(
-                self.as_cpp_mut_ptr(),
-                ty,
-                size,
-                alignment,
-                min_ptr,
-                max_ptr,
-                &mut addr,
-            )
-        };
-        if ok { Ok(addr) } else { Err(PoolError) }
+        let min_addr = min_addr.unwrap_or(self.default_min_addr);
+        let max_addr = max_addr.unwrap_or(self.default_max_addr);
+        assert!(min_addr <= max_addr);
+
+        // In case this allocation splits a free RAM range into two, we'd like to ensure that there
+        // are at least two bookkeeping nodes available.  If this silently fails, we still might
+        // only need one bookkeeping node to perform the allocation, so we can proceed.
+        self.as_mut().try_to_ensure_two_bookkeeping_nodes();
+
+        let addr =
+            self.as_ref().find_allocatable(size, alignment, min_addr, max_addr).ok_or(PoolError)?;
+
+        self.as_mut().insert_subrange(Range::new(addr, size, ty))?;
+
+        // SAFETY: `self` is an exclusively borrowed `Pool` and `addr..addr + size` is allocated.
+        unsafe { cpp_pool_access_callback(self.as_mut().as_cpp_mut_ptr(), addr, size) };
+        Ok(addr)
     }
 
     /// Attempt to free a subrange of a previously allocated range.
@@ -603,11 +773,33 @@ impl Pool {
     ///
     /// # Panics
     ///
-    /// Panics if `addr + size > u64::MAX`.
-    pub fn free(self: Pin<&mut Self>, addr: u64, size: u64) -> Result<(), PoolError> {
+    /// Panics if `addr + size > u64::MAX`, or if `size > 0` and the range is not contained in a
+    /// tracked free RAM or non-bookkeeping allocated range.
+    pub fn free(mut self: Pin<&mut Self>, addr: u64, size: u64) -> Result<(), PoolError> {
         assert!(addr.checked_add(size).is_some());
-        let ok = unsafe { cpp_pool_free(self.as_cpp_mut_ptr(), addr, size) };
-        if ok { Ok(()) } else { Err(PoolError) }
+
+        if size == 0 {
+            return Ok(());
+        }
+
+        let containing = self
+            .as_mut()
+            .get_cursor_at_range(addr, size)
+            .expect("Pool::free(): provided address range is untracked")
+            .range();
+
+        if containing.ty() == Type::FreeRam {
+            return Ok(());
+        }
+
+        assert!(containing.ty() != Type::PoolBookkeeping);
+        assert!(containing.ty().is_allocated());
+
+        self.as_mut().try_to_ensure_two_bookkeeping_nodes();
+
+        self.as_mut().insert_subrange(Range::new(addr, size, Type::FreeRam))?;
+
+        Ok(())
     }
 
     /// Attempt to resize an existing allocated range of memory.
@@ -1281,24 +1473,22 @@ mod tests {
 
             // 89 pages are free after bookkeeping, but only 39 pages lie below the default upper
             // bound so allocating 40 pages fails.
-            assert!(
-                pool.as_mut().allocate(Type::PoolTestPayload, 0x28000, 0x10, None, None).is_err()
-            );
+            assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x28000, 0x10).is_err());
             // Once the upper bound is overridden, then its okay.
             assert!(
                 pool.as_mut()
-                    .allocate(Type::PoolTestPayload, 0x59000, 0x10, None, Some(0x64000))
+                    .allocate_with_bounds(Type::PoolTestPayload, 0x59000, 0x10, None, Some(0x64000))
                     .is_ok()
             );
 
             // 10 pages are free before bookkeeping, but they lie below the default lower bound,
             // so allocating them fails.
-            assert!(
-                pool.as_mut().allocate(Type::PoolTestPayload, 0xa000, 0x10, None, None).is_err()
-            );
+            assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0xa000, 0x10).is_err());
             // Once the lower bounds is overridden, then its okay.
             assert!(
-                pool.as_mut().allocate(Type::PoolTestPayload, 0xa000, 0x10, Some(0), None).is_ok()
+                pool.as_mut()
+                    .allocate_with_bounds(Type::PoolTestPayload, 0xa000, 0x10, Some(0), None)
+                    .is_ok()
             );
         }
     }
@@ -1319,36 +1509,36 @@ mod tests {
         assert_eq!(iter.next(), None);
 
         // Fail to allocate two pages since there is just one page of free RAM.
-        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x2000, 0x10, None, None).is_err());
+        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x2000, 0x10).is_err());
         // Fail to allocate one page at a four-page alignment since the only free page is at a
         // two-page alignment.
-        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x1000, 0x4000, None, None).is_err());
+        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x1000, 0x4000).is_err());
         //               <----------
         //        [ PB  | FR  ]
         assert!(
             pool.as_mut()
-                .allocate(Type::PoolTestPayload, 0x1000, 0x10, Some(0x2001), None)
+                .allocate_with_bounds(Type::PoolTestPayload, 0x1000, 0x10, Some(0x2001), None)
                 .is_err()
         );
         //                    <-----
         //        [ PB  | FR  ]
         assert!(
             pool.as_mut()
-                .allocate(Type::PoolTestPayload, 0x1000, 0x10, Some(0x3000), None)
+                .allocate_with_bounds(Type::PoolTestPayload, 0x1000, 0x10, Some(0x3000), None)
                 .is_err()
         );
         //  ---------------->
         //        [ PB  | FR  ]
         assert!(
             pool.as_mut()
-                .allocate(Type::PoolTestPayload, 0x1000, 0x10, None, Some(0x2ffe))
+                .allocate_with_bounds(Type::PoolTestPayload, 0x1000, 0x10, None, Some(0x2ffe))
                 .is_err()
         );
         //  ------------>
         //        [ PB  | FR  ]
         assert!(
             pool.as_mut()
-                .allocate(Type::PoolTestPayload, 0x1000, 0x10, None, Some(0x2000))
+                .allocate_with_bounds(Type::PoolTestPayload, 0x1000, 0x10, None, Some(0x2000))
                 .is_err()
         );
 
@@ -1382,13 +1572,25 @@ mod tests {
 
             assert!(
                 pool.as_mut()
-                    .allocate(Type::PoolTestPayload, 2, 0x10, Some(0x2000), Some(0x2000))
+                    .allocate_with_bounds(
+                        Type::PoolTestPayload,
+                        2,
+                        0x10,
+                        Some(0x2000),
+                        Some(0x2000)
+                    )
                     .is_err()
             );
             // You can allocate one byte when the bounds are equal (and contained in free RAM).
             assert!(
                 pool.as_mut()
-                    .allocate(Type::PoolTestPayload, 1, 0x10, Some(0x2000), Some(0x2000))
+                    .allocate_with_bounds(
+                        Type::PoolTestPayload,
+                        1,
+                        0x10,
+                        Some(0x2000),
+                        Some(0x2000)
+                    )
                     .is_ok()
             );
         }
@@ -1418,9 +1620,7 @@ mod tests {
             assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::FreeRam)));
             assert_eq!(iter.next(), None);
 
-            assert!(
-                pool.as_mut().allocate(Type::PoolTestPayload, 0x1000, 0x10, None, None).is_ok()
-            );
+            assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x1000, 0x10).is_ok());
 
             let mut iter = pool.as_ref().iter();
             assert_eq!(iter.next(), Some(Range::new(0x1000, 0x1000, Type::PoolBookkeeping)));
@@ -1440,9 +1640,7 @@ mod tests {
             assert_eq!(iter.next(), None);
 
             for _ in 0..2 {
-                assert!(
-                    pool.as_mut().allocate(Type::PoolTestPayload, 0x800, 0x10, None, None).is_ok()
-                );
+                assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x800, 0x10).is_ok());
             }
 
             let mut iter = pool.as_ref().iter();
@@ -1463,9 +1661,7 @@ mod tests {
             assert_eq!(iter.next(), None);
 
             for _ in 0..4 {
-                assert!(
-                    pool.as_mut().allocate(Type::PoolTestPayload, 0x400, 0x10, None, None).is_ok()
-                );
+                assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x400, 0x10).is_ok());
             }
 
             let mut iter = pool.as_ref().iter();
@@ -1486,7 +1682,7 @@ mod tests {
             assert_eq!(iter.next(), None);
 
             for _ in 0..0x1000 {
-                assert!(pool.as_mut().allocate(Type::PoolTestPayload, 1, 1, None, None).is_ok());
+                assert!(pool.as_mut().allocate(Type::PoolTestPayload, 1, 1).is_ok());
             }
 
             let mut iter = pool.as_ref().iter();
@@ -1585,7 +1781,7 @@ mod tests {
         assert_eq!(iter.next(), None);
 
         for size in [1, 2, 4, 8, 16, 0x800, 0x1000] {
-            let addr = pool.as_mut().allocate(Type::PoolTestPayload, size, 1, None, None).unwrap();
+            let addr = pool.as_mut().allocate(Type::PoolTestPayload, size, 1).unwrap();
             assert!(pool.as_mut().free(addr, size).is_ok());
 
             let mut iter = pool.as_ref().iter();
@@ -2127,7 +2323,7 @@ mod tests {
         assert_eq!(iter.next(), Some(Range::new(0x1800, 0x800, Type::TruncatedRam)));
         assert_eq!(iter.next(), None);
 
-        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x800, 0x800, None, None).is_ok());
+        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 0x800, 0x800).is_ok());
         // New max capacity: 1 page
         // Before:      [  PB   |PTP|TR ]
         // After:       [  PB   |  TR   ]
@@ -2155,7 +2351,7 @@ mod tests {
         assert_eq!(iter.next(), None);
 
         // There is no free ram left to be allocated (or bookkeeping to track it)
-        assert!(pool.as_mut().allocate(Type::PhysScratch, 0x1000, 0x1000, None, None).is_err());
+        assert!(pool.as_mut().allocate(Type::PhysScratch, 0x1000, 0x1000).is_err());
     }
 
     // Behavior of ram truncation when Nvram is involved.
@@ -2218,11 +2414,11 @@ mod tests {
         // of bookkeeping capacity.
         let types = [Type::PoolTestPayload, Type::ZbiTestPayload];
         let mut idx = 0;
-        while pool.as_mut().allocate(types[idx % 2], 2, 1, None, None).is_ok() {
+        while pool.as_mut().allocate(types[idx % 2], 2, 1).is_ok() {
             idx += 1;
         }
         assert!(idx > 0);
-        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 1, 1, None, None).is_err());
+        assert!(pool.as_mut().allocate(Type::PoolTestPayload, 1, 1).is_err());
 
         let allocated = pool
             .as_ref()
@@ -2841,5 +3037,47 @@ mod tests {
         assert!(pool.as_mut().init(zbi_ranges, &mut [], Some(DEFAULT_MIN_ADDR), None).is_ok());
 
         let _ = pool.as_mut().insert_subrange(Range::new(0x2000, 0x1000, Type::PoolTestPayload));
+    }
+
+    //         |-----|-----|-----|
+    // Cursor:          V
+    // Before: [ FR  | FR  | FR  ]
+    // After:  [       FR        ]
+    #[test]
+    fn coalesce_merges_adjacent_neighbors() {
+        stack_pin_init!(let pool = uninit_test_pool());
+        unsafe { pool.as_mut().populate_as_bookkeeping(0, Pool::BOOKKEEPING_CHUNK_SIZE) };
+        assert_eq!(pool.as_mut().push_back(Range::new(0, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x1000, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x2000, 0x1000, Type::FreeRam)), Ok(()));
+
+        let mut cursor = pool.as_mut().front_cursor().unwrap().into_next().unwrap();
+        cursor.coalesce();
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x3000, Type::FreeRam)));
+        assert_eq!(iter.next(), None);
+    }
+
+    //         |-----|-----|-----|-----|
+    // Cursor:                V
+    // Before: [ FR  ]     [ FR  | DZ  ]
+    // After:  [ FR  ]     [ FR  | DZ  ]
+    #[test]
+    fn coalesce_skips_non_adjacent_and_different_types() {
+        stack_pin_init!(let pool = uninit_test_pool());
+        unsafe { pool.as_mut().populate_as_bookkeeping(0, Pool::BOOKKEEPING_CHUNK_SIZE) };
+        assert_eq!(pool.as_mut().push_back(Range::new(0, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x2000, 0x1000, Type::FreeRam)), Ok(()));
+        assert_eq!(pool.as_mut().push_back(Range::new(0x3000, 0x1000, Type::DataZbi)), Ok(()));
+
+        let mut cursor = pool.as_mut().front_cursor().unwrap().into_next().unwrap();
+        cursor.coalesce();
+
+        let mut iter = pool.as_ref().iter();
+        assert_eq!(iter.next(), Some(Range::new(0, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x2000, 0x1000, Type::FreeRam)));
+        assert_eq!(iter.next(), Some(Range::new(0x3000, 0x1000, Type::DataZbi)));
+        assert_eq!(iter.next(), None);
     }
 }

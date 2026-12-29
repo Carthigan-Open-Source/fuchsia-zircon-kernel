@@ -28,11 +28,11 @@
 
 namespace {
 
-bool EnableMmu(const BootOptions& boot_options) {
+bool EnableMmu() {
 #if defined(__aarch64__)
-  return boot_options.arm64_phys_mmu;
+  return rust_boot_options_arm64_phys_mmu(&BootOptions::Get());
 #elif defined(__riscv)
-  return boot_options.riscv64_phys_mmu;
+  return rust_boot_options_riscv64_phys_mmu(&BootOptions::Get());
 #elif defined(__x86_64__)
   // x86-64 always has the MMU enabled.
   return true;
@@ -46,7 +46,7 @@ bool EnableMmu(const BootOptions& boot_options) {
 void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
                           ktl::span<memalloc::Range> special_ranges, const ArchInitInfo& init_info,
                           AddressSpace* aspace) {
-  const bool enable_mmu = aspace && EnableMmu(BootOptions::Get());
+  const bool enable_mmu = aspace && EnableMmu();
 
   // We page-align the special ranges (rounding down start addresses and
   // rounding up sizes) since these ranges in practice are handed off to the
@@ -75,10 +75,11 @@ void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
   // Now that memory is accounted for, truncate the address range before any
   // further allocations.
   memalloc::Pool& pool = Allocation::GetPool();
-  if (BootOptions::Get().memory_limit_mb > 0) {
+  if (const uint64_t memory_limit_mb = rust_boot_options_memory_limit_mb(&BootOptions::Get());
+      memory_limit_mb > 0) {
     constexpr uint64_t kBytesPerMib = 0x100'000;
-    uint64_t limit_mb = ktl::min(ktl::numeric_limits<uint64_t>::max() / kBytesPerMib,
-                                 BootOptions::Get().memory_limit_mb);
+    uint64_t limit_mb =
+        ktl::min(ktl::numeric_limits<uint64_t>::max() / kBytesPerMib, memory_limit_mb);
     ZX_ASSERT(pool.TruncateTotalRam(kBytesPerMib * limit_mb).is_ok());
   }
 
