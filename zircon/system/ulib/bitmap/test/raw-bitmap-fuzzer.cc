@@ -4,12 +4,15 @@
 
 enum BitmapOps { Set, ClearAll, Scan, Find, Get, Reset, kMaxValue = Reset };
 
-static const size_t kMaxBitmapSize = 10 * 1024 * 1024;
+// Bound bitmap size (64 Ki bits = 8 KiB = 1024 64-bit words, spanning two pages) and per-input
+// operation count so large fuzz inputs do not spend >90s repeatedly zeroing multi-MiB bitmaps.
+constexpr size_t kMaxBitmapSize = size_t{64} * 1024;
+constexpr size_t kMaxOps = 256;
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   bitmap::RawBitmapGeneric<bitmap::DefaultStorage> object;
   FuzzedDataProvider fuzzed_data(data, size);
-  while (fuzzed_data.remaining_bytes() > 0) {
+  for (size_t ops = 0; ops < kMaxOps && fuzzed_data.remaining_bytes() > 0; ++ops) {
     auto op = fuzzed_data.ConsumeEnum<BitmapOps>();
     switch (op) {
       case Set: {
