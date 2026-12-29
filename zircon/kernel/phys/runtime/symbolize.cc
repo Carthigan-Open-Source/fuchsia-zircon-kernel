@@ -108,7 +108,8 @@ void Symbolize::PrintBacktraces(const Symbolize::FramePointerBacktrace& frame_po
   // For either kind of backtrace, the interrupt_pc is a special frame #0 if
   // it's present.  It gets printed after other messages about the backtrace as
   // a whole, just as if it were stack.front() in a case with no interrupt_pc.
-  auto backtrace = [configured_max = rust_boot_options_phys_backtrace_max(&BootOptions::Get()),  //
+  auto backtrace = [configured_max =
+                        rust_boot_options_phys_backtrace_max(rust_boot_options_get()),  //
                     this, interrupt_pc](const auto& stack, const char* which) PHYS_SINGLETHREAD {
     Printf("%s: Backtrace (via %s)%s%s\n", name_, which, stack.empty() ? " is empty!" : ":",
            (stack.empty() && interrupt_pc) ? "  Only the interrupted PC is available:" : "");
@@ -128,7 +129,7 @@ void Symbolize::PrintBacktraces(const Symbolize::FramePointerBacktrace& frame_po
 }
 
 void Symbolize::PrintStack(uintptr_t sp, ktl::optional<size_t> max_size_bytes) {
-  const size_t configured_max = rust_boot_options_phys_print_stack_max(&BootOptions::Get());
+  const size_t configured_max = rust_boot_options_phys_print_stack_max(rust_boot_options_get());
   auto maybe_dump_stack = [max = max_size_bytes.value_or(configured_max), sp,
                            this](const auto& stack) -> bool {
     if (!stack.boot_stack.IsOnStack(sp)) {

@@ -17,9 +17,10 @@ struct BootOptions;
 // additional legacy command-line when relevant.
 //
 // This function does not explicitly modify global state. It is the
-// responsibility of the caller to pass BootOptions::GetMut() if the global
-// instance is to be set andto configure
-// `gPhysStdout.set_uart(boot_options.serial)` (see <phys/output/stdout.h>).
+// responsibility of the caller to pass `rust_boot_options_get_mut()` if the
+// global instance is to be set and to configure
+// `gPhysStdout.set_uart(*rust_boot_options_serial(boot_opts))` (see
+// <phys/output/stdout.h>).
 //
 // |legacy_cmdline| override cmdline items contained in the ZBI.
 //
@@ -32,16 +33,16 @@ struct BootOptions;
 // (3) ZBI UART driver item.
 // (4) Legacy UART driver (e.g. ACPI or devicetree).
 //
-// It is expected that |boot_opts.serial| is set to legacy UART driver(if any) in order to preserve
-// this priority.
+// It is expected that |boot_opts|'s serial field is set to legacy UART driver (if any) in order to
+// preserve this priority.
 //
-void SetBootOptions(BootOptions& boot_opts, ktl::optional<EarlyBootZbi> zbi,
+void SetBootOptions(BootOptions* boot_opts, ktl::optional<EarlyBootZbi> zbi,
                     ktl::string_view legacy_cmdline = {});
 
 // Just like |SetBootOptions| but leaves the entropy from the command-line if
 // available, which will restore the entropy bits. This allows to reuse BootOptions infratructure
 // for parsing specific arguments.
-void SetBootOptionsWithoutEntropy(BootOptions& boot_opts, ktl::optional<EarlyBootZbi> zbi,
+void SetBootOptionsWithoutEntropy(BootOptions* boot_opts, ktl::optional<EarlyBootZbi> zbi,
                                   ktl::string_view legacy_cmdline = {});
 
 #endif  // ZIRCON_KERNEL_PHYS_INCLUDE_PHYS_BOOT_OPTIONS_H_

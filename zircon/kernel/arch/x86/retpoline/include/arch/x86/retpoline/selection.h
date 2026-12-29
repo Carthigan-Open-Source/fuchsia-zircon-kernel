@@ -19,7 +19,7 @@
 template <typename CpuidIoProvider, typename MsrIoProvider>
 inline std::string_view SelectX86RetpolineAlternative(CpuidIoProvider&& cpuid,
                                                       MsrIoProvider&& msr) {
-  if (rust_boot_options_x86_disable_spec_mitigations(&BootOptions::Get())) {
+  if (rust_boot_options_x86_disable_spec_mitigations(rust_boot_options_get())) {
     return "__x86_indirect_thunk_unsafe_r11";
   } else {
     return "__x86_indirect_thunk_basic_r11";

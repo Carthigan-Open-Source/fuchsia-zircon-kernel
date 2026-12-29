@@ -40,7 +40,7 @@ class EntropyHandoff {
   // Adds entropy provided through |options| to the underlying entropy pool, and
   // records whether |options.cprng_seed_require_cmdline| requires cmdline/ZBI entropy.
   // Entropy is redacted with an arbitrary value.
-  void AddEntropy(BootOptions& options);
+  void AddEntropy(BootOptions* options);
 
   // Return true, if the entropy handoff collected enough entropy to successfully produce
   // an |EntropyPool|.

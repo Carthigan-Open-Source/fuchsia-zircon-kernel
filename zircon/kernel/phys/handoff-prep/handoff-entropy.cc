@@ -61,9 +61,9 @@ void EntropyHandoff::AddEntropy(RedactedHex& entropy_mixin) {
   }
 }
 
-void EntropyHandoff::AddEntropy(BootOptions& options) {
-  require_cmdline_ |= rust_boot_options_cprng_seed_require_cmdline(&options);
-  AddEntropy(*rust_boot_options_entropy_mixin_mut(&options));
+void EntropyHandoff::AddEntropy(BootOptions* options) {
+  require_cmdline_ |= rust_boot_options_cprng_seed_require_cmdline(options);
+  AddEntropy(*rust_boot_options_entropy_mixin_mut(options));
 }
 
 ktl::optional<crypto::EntropyPool> EntropyHandoff::Take() && {

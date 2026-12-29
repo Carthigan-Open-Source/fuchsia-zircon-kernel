@@ -407,9 +407,9 @@ class HandoffPrep {
   void ArchSummarizeMiscZbiItem(const zbi_header_t& header, ktl::span<const ktl::byte> payload);
 
   // Fills in the kernel's BootConstants::boot_options with a copy of the given
-  // options and returns a mutable reference to that copy so that it can be
+  // options and returns a mutable pointer to that copy so that it can be
   // further fixed up for the kernel.
-  BootOptions& HandoffBootOptions(const BootOptions& boot_options);
+  BootOptions* HandoffBootOptions(const BootOptions* boot_options);
 
   // Fetch things to be handed off from other files in the kernel package.
   void UsePackageFiles(KernelStorage::Bootfs kernel_package);
@@ -420,7 +420,7 @@ class HandoffPrep {
   // may be cleaned after consumption for security considerations, such as
   // 'ZBI_TYPE_SECURE_ENTROPY'.  Likewise, entropy consumed from the handed-off
   // boot options is redacted there.
-  void SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi, BootOptions& handoff_options);
+  void SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi, BootOptions* handoff_options);
 
   // Add physboot's own instrumentation data to the handoff.  After this, the
   // live instrumented physboot code is updating the handoff data directly up

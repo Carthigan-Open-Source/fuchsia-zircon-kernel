@@ -200,7 +200,7 @@ HandoffPrep::HandoffPrep(ElfImage kernel, AddressSpace aspace)
 
       // The flag compiled into the kernel proper can override the boot option.
       .bypass_debuglog = abi_spec_->always_bypass_debuglog ||
-                         rust_boot_options_bypass_debuglog(&BootOptions::Get()),
+                         rust_boot_options_bypass_debuglog(rust_boot_options_get()),
   };
 
   // Other methods will fill in more values via boot_constants_, which points
@@ -421,11 +421,11 @@ void HandoffPrep::FinishVm() {
   memalloc::PrintRanges(handoff_ranges, ProgramName());
 }
 
-BootOptions& HandoffPrep::HandoffBootOptions(const BootOptions& boot_options) {
+BootOptions* HandoffPrep::HandoffBootOptions(const BootOptions* boot_options) {
   void* storage =
       permanent_data_allocator_.allocate(rust_boot_options_size(), rust_boot_options_align());
   ZX_ASSERT_MSG(storage, "cannot allocate handoff BootOptions!");
-  BootOptions* handoff_options = rust_boot_options_copy(storage, &boot_options);
+  BootOptions* handoff_options = rust_boot_options_copy(storage, boot_options);
   boot_constants_->boot_options.ptr_ = handoff_options;
 
   stdbind::optional<RamReservation>* test_ram_reserve =
@@ -435,7 +435,7 @@ BootOptions& HandoffPrep::HandoffBootOptions(const BootOptions& boot_options) {
     *test_ram_reserve = *reservation;
   }
 
-  return *handoff_options;
+  return handoff_options;
 }
 
 void HandoffPrep::PublishLog(ktl::string_view name, Log&& log) {
@@ -456,7 +456,7 @@ void HandoffPrep::PublishLog(ktl::string_view name, Log&& log) {
 void HandoffPrep::UsePackageFiles(KernelStorage::Bootfs kernel_package) {
   auto& pool = Allocation::GetPool();
   const size_t page_size = AddressSpace::PageSize();
-  const ktl::string_view userboot = rust_boot_options_userboot(&BootOptions::Get())->data();
+  const ktl::string_view userboot = rust_boot_options_userboot(rust_boot_options_get())->data();
   for (auto it = kernel_package.begin(); it != kernel_package.end(); ++it) {
     ktl::span data = it->data;
     uintptr_t start = reinterpret_cast<uintptr_t>(data.data());
@@ -548,8 +548,8 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
                                          const ArchInitInfo& init_info, PhysBootTimes& times) {
   // Hand off a copy of the boot options first.  The copy is prepared for the
   // kernel alone: fix-ups made to it need not be reflected in the instance
-  // that BootOptions::Get() continues to return here.
-  BootOptions& handoff_options = HandoffBootOptions(BootOptions::Get());
+  // that rust_boot_options_get() continues to return here.
+  BootOptions* handoff_options = HandoffBootOptions(rust_boot_options_get());
 
   UsePackageFiles(kernel_package);
 
@@ -583,7 +583,7 @@ PhysElfImage HandoffPrep::MakePhysElfImage(KernelStorage::Bootfs::iterator file,
          static_cast<int>(kMachineFileName.size()), kMachineFileName.data(),
          abi_spec_->text_start.address());
 
-  if (rust_boot_options_debug_boot_spin(&BootOptions::Get())) {
+  if (rust_boot_options_debug_boot_spin(rust_boot_options_get())) {
     if (!abi_spec_->debug_boot_spin_ready) {
       ZX_PANIC("kernel.debug.boot-spin set with a kernel compiled without it");
     }

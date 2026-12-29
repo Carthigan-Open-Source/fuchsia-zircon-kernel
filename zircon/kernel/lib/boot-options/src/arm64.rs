@@ -7,10 +7,9 @@
 //! The types of arm64-specific boot options, which are defined on all
 //! architectures.
 
-use boot_options_macro::{check_cpp_layout, option_enum};
+use boot_options_macro::option_enum;
 
 /// See `kernel.arm64.alternate-vbar`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,7 +35,6 @@ pub enum Arm64AlternateVbar {
 }
 
 /// See `kernel.arm64.atomics`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,7 +54,6 @@ pub enum Arm64Atomics {
 }
 
 /// See `kernel.arm64.phys.psci-reset`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

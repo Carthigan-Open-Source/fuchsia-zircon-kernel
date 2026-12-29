@@ -118,7 +118,7 @@ void KernelStorage::Init(Zbi zbi) {
 }
 
 KernelStorage::Bootfs KernelStorage::GetKernelPackage() const {
-  ktl::string_view package_name = rust_boot_options_select(&BootOptions::Get())->data();
+  ktl::string_view package_name = rust_boot_options_select(rust_boot_options_get())->data();
   printf("%s: Finding kernel package %.*s...\n", gSymbolize->name(),
          static_cast<int>(package_name.size()), package_name.data());
   auto result = root().subdir(package_name);
