@@ -79,10 +79,6 @@ void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
   pool->set_access_callback(cb);
 }
 
-bool cpp_pool_mark_as_peripheral(Pool* pool, const Range* range) {
-  return pool->MarkAsPeripheral(*range).is_ok();
-}
-
 bool cpp_pool_coalesce_peripherals(Pool* pool, const size_t* alignments, size_t count) {
   return pool->CoalescePeripherals(std::span<const size_t>(alignments, count)).is_ok();
 }

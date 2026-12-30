@@ -40,8 +40,6 @@ unsafe extern "C" {
     fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
-    fn cpp_pool_mark_as_peripheral(pool: *mut bindings::memalloc_Pool, range: *const Range)
-    -> bool;
     fn cpp_pool_coalesce_peripherals(
         pool: *mut bindings::memalloc_Pool,
         alignments: *const usize,
@@ -155,6 +153,16 @@ impl PoolCursor<'_> {
         self.cursor.move_next();
         self.index += 1;
         self.cursor.get().is_some().then_some(self)
+    }
+
+    /// Move back to the previous range.
+    fn into_prev(mut self) -> Option<Self> {
+        if self.index == 0 {
+            return None;
+        }
+        self.cursor.move_prev();
+        self.index -= 1;
+        Some(self)
     }
 
     /// Get the previous range, or None if at the front.
@@ -421,6 +429,30 @@ impl Pool {
         })
     }
 
+    /// Construct a [`PoolCursor`] pointing to the last Pool range.
+    fn back_cursor(self: Pin<&mut Self>) -> Option<PoolCursor<'_>> {
+        let mut cursor = self.front_cursor()?;
+        while cursor.get_next().is_some() {
+            cursor = cursor.into_next().unwrap();
+        }
+        Some(cursor)
+    }
+
+    /// Construct a [`PoolCursor`] pointing to the first Pool range matching `pred`.
+    fn find_cursor(
+        self: Pin<&mut Self>,
+        mut pred: impl FnMut(&Range) -> bool,
+    ) -> Option<PoolCursor<'_>> {
+        let mut cursor = self.front_cursor();
+        while let Some(c) = cursor {
+            if pred(&c.range()) {
+                return Some(c);
+            }
+            cursor = c.into_next();
+        }
+        None
+    }
+
     /// Construct a [`PoolCursor`] pointing to the range in the pool containing the range specified
     /// by `addr` and `size`.
     ///
@@ -432,18 +464,7 @@ impl Pool {
     /// Panics if `addr + size > u64::MAX`.
     fn get_cursor_at_range(self: Pin<&mut Self>, addr: u64, size: u64) -> Option<PoolCursor<'_>> {
         let range_end = addr.checked_add(size).expect("range end overflow");
-        let mut cursor = self.front_cursor()?;
-
-        loop {
-            let range = cursor.range();
-            if range.addr() > addr {
-                return None;
-            }
-            if addr < range.end() {
-                return (range_end <= range.end()).then_some(cursor);
-            }
-            cursor = cursor.into_next()?;
-        }
+        self.find_cursor(|r| r.addr() <= addr && addr < r.end() && range_end <= r.end())
     }
 
     /// Push a range onto the pool's `ranges` list.
@@ -1135,14 +1156,69 @@ impl Pool {
         Ok(())
     }
 
-    /// Mark the provided range as peripheral, if it exists within the pool.
+    /// Mark the provided range as peripheral, merging peripheral subranges.
     ///
     /// # Errors
     ///
-    /// [`PoolError`] - There are ranges in the pool overlapping with `range`.
-    pub fn mark_as_peripheral(self: Pin<&mut Self>, range: &Range) -> Result<(), PoolError> {
-        let ok = unsafe { cpp_pool_mark_as_peripheral(self.as_cpp_mut_ptr(), range) };
-        if ok { Ok(()) } else { Err(PoolError) }
+    /// [`PoolError`] - There are non-peripheral ranges in the pool overlapping with `range`.
+    ///
+    /// [`PoolError`] - There is insufficient bookkeeping to track a new range.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range.ty()` is not [`Type::Peripheral`].
+    pub fn mark_as_peripheral(mut self: Pin<&mut Self>, range: &Range) -> Result<(), PoolError> {
+        assert_eq!(range.ty(), Type::Peripheral);
+        if range.size() == 0 {
+            return Ok(());
+        }
+
+        // Check for non-peripheral intersecting ranges before doing any writes.
+        if self
+            .as_ref()
+            .iter()
+            .take_while(|r| r.addr() < range.end())
+            .any(|r| r.intersects(range) && r.ty() != Type::Peripheral)
+        {
+            return Err(PoolError);
+        }
+
+        if let Some(mut cursor) = self.as_mut().find_cursor(|r| r.intersects(range)) {
+            // In this case there is at least one peripheral which intersects with range.
+            let current = cursor.range();
+            let merged_addr = current.addr().min(range.addr());
+            let mut merged_end = current.end().max(range.end());
+
+            // Loop through all subsequent intersecting peripheral ranges and remove them, also
+            // update the tracked end address of the final merged range.
+            while let Some(next) = cursor.get_next()
+                && next.intersects(range)
+            {
+                merged_end = merged_end.max(next.end());
+                cursor.remove_next();
+            }
+            cursor.set_range(Range::new(merged_addr, merged_end - merged_addr, Type::Peripheral));
+            cursor.coalesce();
+            return Ok(());
+        }
+
+        // In this case there are no intersecting peripheral ranges with the input range, so we
+        // need only get a cursor to a range on the left or right of it, and then insert the new
+        // range.
+        if let Some(mut cursor) = self.as_mut().find_cursor(|r| r.addr() >= range.end()) {
+            // Right of the range.
+            cursor.insert_before(*range)?;
+            cursor = cursor.into_prev().unwrap();
+            cursor.coalesce();
+        } else {
+            // Left of the range.
+            let mut cursor = self.as_mut().back_cursor().ok_or(PoolError)?;
+            cursor.insert_after(*range)?;
+            cursor = cursor.into_next().unwrap();
+            cursor.coalesce();
+        }
+        self.as_mut().try_to_ensure_two_bookkeeping_nodes();
+        Ok(())
     }
 
     /// Make one peripheral range for every run of peripheral ranges in the pool.
