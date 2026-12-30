@@ -1020,7 +1020,7 @@ impl VmMapping {
             trim_len = stream_size - vmo_offset;
         }
 
-        core::cmp::min(trim_len, len)
+        min(trim_len, len)
     }
 
     /// Enumerates any different protection ranges that exist inside this mapping. The virtual range
