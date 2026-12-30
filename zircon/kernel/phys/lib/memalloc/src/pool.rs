@@ -40,13 +40,6 @@ unsafe extern "C" {
     fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
-    fn cpp_pool_resize(
-        pool: *mut bindings::memalloc_Pool,
-        original: *const Range,
-        new_size: u64,
-        min_alignment: u64,
-        out_addr: *mut u64,
-    ) -> bool;
     fn cpp_pool_update_ram_subranges(
         pool: *mut bindings::memalloc_Pool,
         ty: Type,
@@ -142,6 +135,25 @@ impl PoolCursor<'_> {
         let next = self.cursor.get().is_some().then(|| self.range());
         self.cursor.move_prev();
         next
+    }
+
+    /// Set the previous range, or do nothing if at the front.
+    fn set_prev(&mut self, range: Range) {
+        if self.index == 0 {
+            return;
+        }
+        self.cursor.move_prev();
+        self.set_range(range);
+        self.cursor.move_next();
+    }
+
+    /// Set the next range, or do nothing if at the back.
+    fn set_next(&mut self, range: Range) {
+        self.cursor.move_next();
+        if self.cursor.get().is_some() {
+            self.set_range(range);
+        }
+        self.cursor.move_prev();
     }
 
     /// Remove the previous range, or do nothing if at the front.
@@ -811,24 +823,35 @@ impl Pool {
     /// frees the range's tail.
     ///
     /// The original range - as opposed to just its root address - is required to be passed as
-    /// testimony; since the after original allocation or initialization, the pool may have
-    /// coalesced neighbouring regions into it or freed subregions of it, this method asserts that
-    /// the associated tracked range does at least still have `original` as a subrange with the
+    /// testimony; since after original allocation or initialization, the pool may have coalesced
+    /// neighbouring regions into it or freed subregions of it.  This method asserts that the
+    /// associated tracked range does at least still have `original` as a subrange with the
     /// appropriate type.
     ///
     /// No failure mode will leave the original range free'd.
     ///
     /// # Errors
     ///
-    /// [`PoolError`] - There is insufficient memory to track the new (subdivided) ranges of memory
-    /// that would result from resizing, or `original` is not tracked in the pool.
+    /// [`PoolError`] - There is not enough memory for the new size.
+    ///
+    /// [`PoolError`] - There is not enough bookkeeping memory to track the new ranges that would
+    /// result from resizing.
     ///
     /// # Panics
     ///
-    /// Panics if `new_size == 0`, `original.ty()` is not an allocated type, `min_alignment` is not
-    /// a power of two, or if `original.addr()` is not a multiple of `min_alignment`.
+    /// Panics if
+    ///
+    /// * `new_size == 0`
+    ///
+    /// * `original.ty()` is not an allocated type
+    ///
+    /// * `min_alignment` is not a power of two
+    ///
+    /// * `original.addr()` is not a multiple of `min_alignment`
+    ///
+    /// * `original` is not a subrange of a tracked range of the same type.
     pub fn resize(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         original: &Range,
         new_size: u64,
         min_alignment: u64,
@@ -837,11 +860,139 @@ impl Pool {
         assert!(original.ty().is_allocated());
         assert!(min_alignment.is_power_of_two());
         assert!(original.addr().is_multiple_of(min_alignment));
-        let mut addr = 0;
-        let ok = unsafe {
-            cpp_pool_resize(self.as_cpp_mut_ptr(), original, new_size, min_alignment, &mut addr)
+
+        let mut cursor = self
+            .as_mut()
+            .get_cursor_at_range(original.addr(), original.size())
+            .expect("`original` is not a subset of a tracked range");
+        let containing = cursor.range();
+        assert_eq!(containing.ty(), original.ty());
+
+        // New size is the same as old size.
+        if new_size == original.size() {
+            return Ok(original.addr());
+        }
+
+        // New size is maller.
+        if new_size < original.size() {
+            self.free(original.addr() + new_size, original.size() - new_size)?;
+            return Ok(original.addr());
+        }
+
+        // New size is larger.
+        //
+        // We prefer to make it so the resized range overlaps with the original range if possible.
+        // This is because if we were to naively call allocate(), it wouldn't be able to reuse the
+        // original's bytes.  If we called free() and then allocate(), it would work nicely, but we
+        // promise not to free the original range in the error path, so free() must always be at
+        // the end.
+        //
+        // There are three cases in which we can make an overlapping resized range:
+        //
+        // 1) aligned right.
+        //
+        // Original:           [   ]
+        //             [           | FreeRam ]
+        //
+        // The original range is at the tail of its containing range, and it can extend into an
+        // adjacent RAM to the right.
+        //
+        // 2) aligned left.
+        //
+        // Original:               [   ]
+        //             [ FreeRam   |          ]
+        //
+        // The original range is at the start of its containing range, and it can extend into an
+        // adjacent RAM to the left.
+        //
+        // 3) identity.
+        //
+        // Original:             [          ]
+        //           [  FreeRam  |          |  FreeRam  ]
+        //
+        // The original range is its containing range, and it has suffucient combined free RAM to
+        // spill into on its left and right.
+
+        let prev_free = cursor
+            .get_prev()
+            .filter(|prev| prev.ty() == Type::FreeRam && prev.end() == original.addr());
+        let next_free = cursor
+            .get_next()
+            .filter(|next| next.ty() == Type::FreeRam && next.addr() == original.end());
+
+        let avail_start = prev_free.map_or_else(|| original.addr(), |r| r.addr());
+        let avail_end = next_free.map_or_else(|| original.end(), |r| r.end());
+
+        // This subroutine is responsible for finding the start address of the newly resized range
+        // if we are able to overlap the original range (i.e., if we fall into one of the three
+        // cases in the comment above).  If it is impossible to overlap with the original range, it
+        // simply returns None.
+        let find_overlapping_addr = || {
+            if avail_end - avail_start < new_size {
+                // There is not enough adjacent free RAM to make an overlapping resize.
+                return None;
+            }
+            if avail_end - original.addr() >= new_size {
+                // We are in case 1.
+                return Some(original.addr());
+            }
+            // We need the address to be aligned.  The act of aligning and rounding down may do
+            // the following:
+            //
+            // * push us out of the available RAM range
+            //
+            // * push us far enough that we no longer overlap the original.
+            //
+            // In either case we return None.
+            let addr = (avail_end - new_size) & min_alignment.wrapping_neg();
+            (addr >= avail_start && addr + new_size > original.addr()).then_some(addr)
         };
-        if ok { Ok(addr) } else { Err(PoolError) }
+
+        // See if we can make an overlapping allocation.
+        let Some(new_addr) = find_overlapping_addr() else {
+            // We can't make an overlapping allocation, so just call allocate() and call it a day.
+            let new_addr = self.as_mut().allocate(original.ty(), new_size, min_alignment)?;
+            self.as_mut().free(original.addr(), original.size())?;
+            return Ok(new_addr);
+        };
+
+        // From here on out, we can proceed with overlapping allocation.
+
+        let new_end = new_addr + new_size;
+
+        // Eat into the left-adjacent free RAM if necessary.
+        if let Some(prev) = prev_free
+            && new_addr < prev.end()
+        {
+            if new_addr == prev.addr() {
+                cursor.remove_prev();
+            } else {
+                cursor.set_prev(Range::new(prev.addr(), new_addr - prev.addr(), Type::FreeRam));
+            }
+        }
+
+        // Eat into the right-adjacent free RAM if necessary.
+        if let Some(next) = next_free
+            && new_end > next.addr()
+        {
+            if new_end == next.end() {
+                cursor.remove_next();
+            } else {
+                cursor.set_next(Range::new(new_end, next.end() - new_end, Type::FreeRam));
+            }
+        }
+
+        // We ate into adjacent RAM, so we need to update the containing range too.
+        let start = containing.addr().min(new_addr);
+        let end = containing.end().max(new_end);
+        cursor.set_range(Range::new(start, end - start, containing.ty()));
+        cursor.coalesce();
+
+        // Free the part of the original range we didn't use.
+        if new_end < original.end() {
+            self.as_mut().free(new_end, original.end() - new_end)?;
+        }
+        Ok(new_addr)
     }
 
     /// Yield the range in the pool containing `addr`, or None if there is no such range.

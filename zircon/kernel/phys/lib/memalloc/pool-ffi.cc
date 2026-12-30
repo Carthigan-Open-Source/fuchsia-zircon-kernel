@@ -79,16 +79,6 @@ void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
   pool->set_access_callback(cb);
 }
 
-bool cpp_pool_resize(Pool* pool, const Range* original, uint64_t new_size, uint64_t min_alignment,
-                     uint64_t* out_addr) {
-  auto result = pool->Resize(*original, new_size, min_alignment);
-  if (result.is_error()) {
-    return false;
-  }
-  *out_addr = result.value();
-  return true;
-}
-
 bool cpp_pool_update_ram_subranges(Pool* pool, Type type, uint64_t addr, uint64_t size) {
   return pool->UpdateRamSubranges(type, addr, size).is_ok();
 }
