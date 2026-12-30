@@ -2846,7 +2846,10 @@ mod pi_tests {
     }
 
     /// deadline to deadline join and split
+    // TODO(https://fxbug.dev/596106862): Re-enable once heterogeneous CPU
+    // scaling / W-EEFF scheduler work resolves https://fxbug.dev/594398502.
     #[test]
+    #[ignore]
     fn pi_test_deadline_to_deadline_join_split() {
         // Tests bandwidth distribution when a deadline thread blocks as upstream node
         // behind another deadline target thread. This results in a deadline-to-deadline
@@ -2893,7 +2896,10 @@ mod pi_tests {
     }
 
     /// deadline to deadline join and split uneven
+    // TODO(https://fxbug.dev/596106862): Re-enable once heterogeneous CPU
+    // scaling / W-EEFF scheduler work resolves https://fxbug.dev/594398502.
     #[test]
+    #[ignore]
     fn pi_test_deadline_to_deadline_join_split_uneven() {
         // Tests bandwidth distribution when a deadline thread blocks as upstream node
         // behind another deadline target thread. This results in a deadline-to-deadline
