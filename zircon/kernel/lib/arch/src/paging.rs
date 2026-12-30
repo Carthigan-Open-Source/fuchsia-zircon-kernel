@@ -9,9 +9,10 @@
 //! behind a uniform API, enabling generic approaches to address translation
 //! and page mapping.
 
+use core::alloc::Layout;
 use core::iter::FusedIterator;
 use core::marker::PhantomData;
-use core::{fmt, hint};
+use core::{error, fmt, hint};
 
 use bitflags::bitflags;
 
@@ -377,6 +378,64 @@ pub enum WalkStepKind {
     Malformed,
 }
 
+/// Read-write access to page table entries addressed by table physical address
+/// and entry index.
+///
+/// As with the reads of a [`PageTableReader`], an implementation backed by
+/// live tables must write an entry with an atomic store of its full width.
+/// And as there, nothing here synchronizes writes with other software that
+/// concurrently reads the tables: where that is to be supported, it falls to
+/// the implementation and its users.
+///
+/// A write must be faithful: until the entry is next modified (by software or
+/// by the hardware), a read of it returns the entry written.
+pub trait PageTableReadWriter<E: PageTableEntry>: PageTableReader<E> {
+    /// Writes `entry` at `index` in the page table at `table_paddr`.
+    ///
+    /// # Safety
+    ///
+    /// - `table_paddr` must be the physical address of a valid, properly
+    ///   aligned, writable page table accessible via `self` for the duration
+    ///   of the call.
+    /// - `index` must be in bounds for that page table.
+    /// - For the duration of the call, there must be no other software write
+    ///   to the target entry, no Rust reference covering it, and no
+    ///   concurrent Rust read of it other than through a [`PageTableReader`].
+    ///   (Hardware may still update the accessed and dirty bits of a live
+    ///   entry.)
+    /// - The caller is responsible for whatever TLB maintenance and ordering
+    ///   with respect to hardware page table walks the write requires, such
+    ///   that it leaves no invalid active translation.
+    unsafe fn write_entry(&mut self, table_paddr: u64, index: usize, entry: E);
+}
+
+impl<E: PageTableEntry, T: PageTableReadWriter<E> + ?Sized> PageTableReadWriter<E> for &mut T {
+    unsafe fn write_entry(&mut self, table_paddr: u64, index: usize, entry: E) {
+        // SAFETY: Forwarding to `(**self).write_entry`; the caller upholds all
+        // `PageTableReadWriter::write_entry` preconditions for `**self`.
+        unsafe { (**self).write_entry(table_paddr, index, entry) }
+    }
+}
+
+/// Allocator of zeroed physical page tables.
+///
+/// See the safety contract of [`Paging::map`] for what is required of the
+/// tables allocated. In particular, [`Paging::map`] links a table directly
+/// after allocating it, with no barrier in between: where the hierarchy is
+/// live, the zeroing of a table must already be visible to hardware page
+/// table walks when its address is returned.
+pub trait PageTableAllocator {
+    /// Allocates a zero-initialized page table with the given `layout`,
+    /// returning its physical address or `None` on allocation failure.
+    fn allocate_zeroed(&mut self, layout: Layout) -> Option<u64>;
+}
+
+impl<A: PageTableAllocator + ?Sized> PageTableAllocator for &mut A {
+    fn allocate_zeroed(&mut self, layout: Layout) -> Option<u64> {
+        (**self).allocate_zeroed(layout)
+    }
+}
+
 /// A single step yielded by [`PageTableWalk`].
 pub struct WalkStep<S: PagingScheme> {
     /// The paging level of the visited entry.
@@ -563,6 +622,62 @@ pub struct QueryResult {
     pub access: AccessPermissions,
 }
 
+/// The settings to apply to each page mapped by [`Paging::map`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MapSettings<MemoryType> {
+    /// See [`PageTableEntry::access`].
+    pub access: AccessPermissions,
+    /// See [`PageTableEntry::memory`].
+    pub memory: MemoryType,
+    /// See [`PageTableEntry::global`].
+    pub global: bool,
+}
+
+/// The kind of error returned by [`Paging::map`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MapErrorKind {
+    /// The allocation of a page table failed.
+    AllocationFailure,
+    /// An attempt was made to map a virtual address that is already mapped.
+    AlreadyMapped,
+}
+
+impl MapErrorKind {
+    /// A description of the error.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::AllocationFailure => "allocation failure",
+            Self::AlreadyMapped => "virtual address is already mapped",
+        }
+    }
+}
+
+impl fmt::Display for MapErrorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// An error returned by [`Paging::map`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MapError {
+    /// The physical address of the page table entry at which the error
+    /// occurred.
+    pub paddr: u64,
+    /// The virtual address at which the mapping failed.
+    pub vaddr: u64,
+    /// The kind of mapping error.
+    pub kind: MapErrorKind,
+}
+
+impl fmt::Display for MapError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (vaddr {:#x}, entry paddr {:#x})", self.kind, self.vaddr, self.paddr)
+    }
+}
+
+impl error::Error for MapError {}
+
 /// Operations over a page table hierarchy using scheme `S` and I/O backend
 /// `Io`.
 pub struct Paging<S: PagingScheme, Io> {
@@ -580,6 +695,38 @@ impl<S: PagingScheme, Io> Paging<S, Io> {
     pub const MAX_PHYSICAL_ADDRESS: u64 = {
         assert!(S::MAX_PHYSICAL_ADDRESS_SIZE > 0 && S::MAX_PHYSICAL_ADDRESS_SIZE <= 64);
         u64::MAX >> (64 - S::MAX_PHYSICAL_ADDRESS_SIZE)
+    };
+
+    /// The size in bytes of a page table at any level.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// This is `size_of::<S::Entry>() * S::NUM_TABLE_ENTRIES` and nonzero,
+    /// and the derived constants of `S` agree with the required ones that
+    /// they derive from. [`PagingScheme`] being safe to implement, its
+    /// constants are checked here rather than trusted: a scheme that defines
+    /// them otherwise does not compile.
+    const TABLE_SIZE: u64 = {
+        assert!(size_of::<S::Entry>() > 0);
+        assert!(S::ENTRY_SIZE == size_of::<S::Entry>() as u64);
+        assert!(S::TABLE_SIZE == S::ENTRY_SIZE * (Self::ENTRY_INDEX_MASK + 1));
+        assert!(S::TABLE_ALIGNMENT_LOG2 < 64);
+        assert!(S::TABLE_ALIGNMENT == 1 << S::TABLE_ALIGNMENT_LOG2);
+        assert!(S::PAGE_SIZE == S::TABLE_ALIGNMENT);
+        S::TABLE_SIZE
+    };
+
+    /// The memory layout of a page table at any level, as requested of a
+    /// [`PageTableAllocator`].
+    pub const TABLE_LAYOUT: Layout = {
+        let size = Self::TABLE_SIZE as usize;
+        let align = S::TABLE_ALIGNMENT as usize;
+        assert!(size as u64 == Self::TABLE_SIZE);
+        assert!(align as u64 == S::TABLE_ALIGNMENT);
+        match Layout::from_size_align(size, align) {
+            Ok(layout) => layout,
+            Err(_) => panic!("invalid page table layout"),
+        }
     };
 
     /// The exclusive end of the lower virtual address range, if the scheme
@@ -703,9 +850,12 @@ impl<S: PagingScheme, Io> Paging<S, Io> {
     }
 
     fn assert_valid_table_paddr(table_paddr: u64) {
+        // The whole of the table is to lie within the physical address space.
+        let last_paddr = table_paddr.checked_add(Self::TABLE_SIZE - 1);
         assert!(
-            table_paddr <= Self::MAX_PHYSICAL_ADDRESS,
-            "table physical address {table_paddr:#x} exceeds maximum {:#x}",
+            last_paddr.is_some_and(|last_paddr| last_paddr <= Self::MAX_PHYSICAL_ADDRESS),
+            "table of size {:#x} at physical address {table_paddr:#x} exceeds maximum {:#x}",
+            Self::TABLE_SIZE,
             Self::MAX_PHYSICAL_ADDRESS,
         );
         assert!(
@@ -817,6 +967,399 @@ impl<S: PagingScheme, Io: PageTableReader<S::Entry>> Paging<S, Io> {
     }
 }
 
+impl<S: PagingScheme, Io: PageTableReadWriter<S::Entry>> Paging<S, Io> {
+    /// Attempts to map `[input_vaddr, input_vaddr + size)` to
+    /// `[output_paddr, output_paddr + size)` with the provided `settings`.
+    ///
+    /// `input_vaddr` and `output_paddr` must both be aligned to
+    /// [`PagingScheme::PAGE_SIZE`], and `size` must be a multiple of it. The
+    /// mapping must be a fresh one; this operation returns
+    /// [`MapErrorKind::AlreadyMapped`] if it encounters an existing mapping.
+    /// The mapping proceeds incrementally, mapping the largest possible page
+    /// for each increasing subrange.
+    ///
+    /// A table allocated in the course of the mapping is linked by an entry
+    /// of maximal access permissions, leaving it to terminal entries to
+    /// constrain access. A table that is already present is reused as is,
+    /// however: where the scheme supports them (see
+    /// [`PagingScheme::NON_TERMINAL_ACCESS_PERMISSIONS`]), the access
+    /// permissions of the existing entries above a newly mapped page continue
+    /// to narrow its effective access.
+    ///
+    /// # Errors
+    ///
+    /// - [`MapErrorKind::AlreadyMapped`] if a terminal entry is already
+    ///   present for an address in the range.
+    /// - [`MapErrorKind::AllocationFailure`] if `allocator` fails to allocate
+    ///   a page table needed to map an address in the range.
+    ///
+    /// In either case, [`MapError::vaddr`] gives the address at which the
+    /// mapping failed and [`MapError::paddr`] that of the entry at which it
+    /// did. Any page mappings and intermediate page table allocations made
+    /// before the error remain in place: the range up to the reported
+    /// [`MapError::vaddr`] is mapped, and every table allocated is linked
+    /// into the hierarchy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input_vaddr`, `output_paddr`, or `size` is not aligned to
+    /// [`PagingScheme::PAGE_SIZE`]. If `size` is nonzero, also panics if
+    ///
+    /// - `input_vaddr + size` or `output_paddr + size` exceeds `2^64`;
+    /// - the virtual range does not lie within the scheme's valid address
+    ///   space or crosses a non-canonical hole;
+    /// - the physical range exceeds the scheme's maximum physical address;
+    /// - `settings` is not valid for a terminal entry under the scheme and
+    ///   system state, per [`PageTableEntry::set`] (e.g., `settings.access` is
+    ///   execute-only and `S::EXECUTE_ONLY_ALLOWED` is false);
+    /// - `allocator` returns an address at which a table would be misaligned
+    ///   or extend beyond the scheme's maximum physical address; or
+    /// - an entry at the last level is found to be present and not terminal
+    ///   (see [`WalkStepKind::Malformed`]).
+    ///
+    /// The last two can occur after part of the range has been mapped, in
+    /// which case what was mapped remains in place, as does every table
+    /// allocated and linked, which may yet be empty; the others occur before
+    /// any page table is modified.
+    ///
+    /// # Safety
+    ///
+    /// In addition to the contract of [`Self::new`]:
+    ///
+    /// - The tables of the hierarchy - the root table and, transitively,
+    ///   every table addressed by a present, non-terminal entry above the
+    ///   last level - must form a tree: they must be distinct and
+    ///   non-overlapping, each but the root addressed by exactly one such
+    ///   entry, and each must conform to [`Self::TABLE_LAYOUT`] and lie
+    ///   within [`Self::MAX_PHYSICAL_ADDRESS`]. (Were a table reachable at
+    ///   two levels, an entry written for one could be followed as an entry
+    ///   of the other.)
+    /// - For the duration of the call, each of these tables must also meet
+    ///   the contract of [`PageTableReadWriter::write_entry`] for the handle's
+    ///   I/O backend, at any index below `S::NUM_TABLE_ENTRIES`.
+    /// - Whenever `allocator` returns an address that passes the alignment
+    ///   and range checks described above, it must be that of a
+    ///   zero-initialized page table of the requested `layout` that nothing
+    ///   else refers to and that overlaps no other table. For the rest of the
+    ///   call, that table must meet the above as a table of the hierarchy.
+    ///   From then on - whether the call returns `Ok`, returns `Err`, or
+    ///   panics once the table is linked - it must meet the contract of
+    ///   [`Self::new`].
+    /// - `S::Entry` and the I/O backend must behave as documented, which
+    ///   [`PageTableEntry`] and [`PageTableReadWriter`] being safe to
+    ///   implement does not itself ensure: an all-zero entry must be not
+    ///   present; [`PageTableEntry::set`] must yield an entry whose accessors
+    ///   reflect the settings given; and a write must be faithful.
+    /// - For the duration of the call, no other software may write to these
+    ///   page tables. (Hardware may still update the accessed and dirty bits
+    ///   of present entries in a live hierarchy.) Nor may other software read
+    ///   them, other than through a [`PageTableReader`] whose reads are
+    ///   synchronized with the writes made here - the zeroing of newly
+    ///   allocated tables included - as described there; this call provides
+    ///   no such synchronization itself.
+    /// - The caller is responsible for whatever TLB maintenance and ordering
+    ///   with respect to hardware page table walks the modifications require.
+    ///   If the hierarchy is live, the system state given to [`Self::new`]
+    ///   must match the paging configuration of the hardware; the new
+    ///   mappings must introduce no unsound active translation; `allocator`
+    ///   must have made the zeroing of a table visible to hardware page table
+    ///   walks by the time it returns, no barrier being issued here before
+    ///   the table is linked; and it must be acceptable for the hardware to
+    ///   observe each write as it is made: a new table is linked while still
+    ///   empty, and an entry only ever goes from not present to present.
+    pub unsafe fn map(
+        &mut self,
+        mut allocator: impl PageTableAllocator,
+        input_vaddr: u64,
+        size: u64,
+        output_paddr: u64,
+        settings: &MapSettings<<S::Entry as PageTableEntry>::MemoryType>,
+    ) -> Result<(), MapError> {
+        const { assert!(!S::LEVELS.is_empty()) };
+
+        assert!(
+            input_vaddr.is_multiple_of(S::PAGE_SIZE),
+            "virtual address {input_vaddr:#x} must be {:#x}-aligned",
+            S::PAGE_SIZE,
+        );
+        assert!(
+            output_paddr.is_multiple_of(S::PAGE_SIZE),
+            "physical address {output_paddr:#x} must be {:#x}-aligned",
+            S::PAGE_SIZE,
+        );
+        assert!(
+            size.is_multiple_of(S::PAGE_SIZE),
+            "size {size:#x} must be a multiple of {:#x}",
+            S::PAGE_SIZE,
+        );
+
+        if size == 0 {
+            return Ok(());
+        }
+
+        let last_vaddr =
+            input_vaddr.checked_add(size - 1).expect("virtual address range overflows u64");
+        Self::assert_valid_virtual_address(input_vaddr);
+        Self::assert_valid_virtual_address(last_vaddr);
+        if let (Some(lower_end), Some(upper_start)) =
+            (Self::LOWER_VIRTUAL_ADDRESS_RANGE_END, Self::UPPER_VIRTUAL_ADDRESS_RANGE_START)
+        {
+            assert!(
+                lower_end == upper_start || !(input_vaddr < lower_end && last_vaddr >= upper_start),
+                "virtual address range [{input_vaddr:#x}, {last_vaddr:#x}] crosses the \
+                 non-canonical hole [{lower_end:#x}, {upper_start:#x})",
+            );
+        }
+
+        let last_paddr =
+            output_paddr.checked_add(size - 1).expect("physical address range overflows u64");
+        assert!(
+            last_paddr <= Self::MAX_PHYSICAL_ADDRESS,
+            "physical address range [{output_paddr:#x}, {last_paddr:#x}] exceeds maximum {:#x}",
+            Self::MAX_PHYSICAL_ADDRESS,
+        );
+        // Execute-only access is checked for here. Any other access that the
+        // scheme rejects (e.g., non-readable access that is writable) is left
+        // to `set()` below to report.
+        assert!(
+            S::EXECUTE_ONLY_ALLOWED
+                || settings.access.readable()
+                || settings.access.writable()
+                || !settings.access.executable(),
+            "execute-only mappings are not permitted by this paging scheme",
+        );
+
+        // Have any other settings that the scheme rejects panic here, before
+        // any page table is modified, rather than partway through the mapping.
+        S::Entry::default().set(
+            S::LEVELS[S::LEVELS.len() - 1],
+            &self.state,
+            &PagingSettings::Terminal {
+                address: output_paddr,
+                access: settings.access,
+                memory: settings.memory,
+                global: settings.global,
+            },
+        );
+
+        let mut vaddr = input_vaddr;
+        let mut paddr = output_paddr;
+        let mut remaining = size;
+        // SAFETY: `S::LEVELS` is non-empty, as asserted above, so 0 indexes
+        // it. `self.root_paddr` was validated by `Self::new` and is the root
+        // of the hierarchy, whose tables the caller guarantees to meet the
+        // contract of this function, as it does of `allocator`.
+        // `remaining == size > 0`, and `vaddr`, `paddr`, and `remaining` were
+        // checked above to be `S::PAGE_SIZE`-aligned and to describe ranges
+        // that neither overflow nor leave the scheme's valid address ranges.
+        unsafe {
+            self.map_level(
+                &mut allocator,
+                0,
+                self.root_paddr,
+                &mut vaddr,
+                &mut paddr,
+                &mut remaining,
+                settings,
+            )?;
+        }
+        debug_assert_eq!(remaining, 0);
+        Ok(())
+    }
+
+    /// Maps a contiguous subrange starting at `*vaddr` -> `*paddr` with
+    /// `*remaining` bytes left, within the page table at `table_paddr` for
+    /// `S::LEVELS[level_index]`.
+    ///
+    /// Stops when `*remaining == 0` or the end of this table is reached.
+    ///
+    /// # Safety
+    ///
+    /// - The safety contract of [`Self::map`] must hold for `self` and
+    ///   `allocator`.
+    /// - `level_index < S::LEVELS.len()`.
+    /// - `table_paddr` must be the physical address of a table of the
+    ///   hierarchy at `S::LEVELS[level_index]`, which the contract of
+    ///   [`Self::map`] makes valid to read and write via `self.io` at any
+    ///   index below `S::NUM_TABLE_ENTRIES` for the duration of the call.
+    /// - `*remaining > 0`, and `*vaddr`, `*paddr`, and `*remaining` must be
+    ///   multiples of `S::PAGE_SIZE` such that neither
+    ///   `*vaddr + (*remaining - 1)` nor `*paddr + (*remaining - 1)`
+    ///   overflows and the ranges ending there (inclusively, as a range may
+    ///   end at `u64::MAX`) satisfy the scheme's address-range constraints.
+    ///
+    /// On return, the hierarchy still meets the contract of [`Self::map`].
+    /// If `Ok(())` is returned with `*remaining > 0`, then the end of this
+    /// table was reached, and `*vaddr`, `*paddr`, and `*remaining` describe
+    /// the remaining suffixes of the ranges, which still meet the last
+    /// requirement above.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn map_level<A: PageTableAllocator>(
+        &mut self,
+        allocator: &mut A,
+        level_index: usize,
+        table_paddr: u64,
+        vaddr: &mut u64,
+        paddr: &mut u64,
+        remaining: &mut u64,
+        settings: &MapSettings<<S::Entry as PageTableEntry>::MemoryType>,
+    ) -> Result<(), MapError> {
+        Self::debug_assert_valid_table_paddr(table_paddr);
+
+        let level = S::LEVELS[level_index];
+        let map_size = Self::map_size(level_index);
+        let can_be_terminal = S::level_can_be_terminal(level, &self.state);
+        let num_entries = S::NUM_TABLE_ENTRIES as usize;
+
+        let mut entry_index = Self::entry_index(*vaddr, level_index);
+
+        while *remaining > 0 && entry_index < num_entries {
+            debug_assert_eq!(entry_index, Self::entry_index(*vaddr, level_index));
+
+            let entry_paddr = table_paddr + S::ENTRY_SIZE * entry_index as u64;
+            // SAFETY: By the contract of this function, `table_paddr` is a
+            // table of the hierarchy, valid to read via `self.io` at any
+            // index below `S::NUM_TABLE_ENTRIES`, which bounds `entry_index`
+            // by the loop condition.
+            let mut entry = unsafe { self.io.read_entry(table_paddr, entry_index) };
+
+            if entry.present() {
+                // If we reach a non-terminal entry, carry on with the
+                // translation. Otherwise, the desired mapping cannot be a
+                // fresh one.
+                if entry.terminal(level) {
+                    core::hint::cold_path();
+                    return Err(MapError {
+                        paddr: entry_paddr,
+                        vaddr: *vaddr,
+                        kind: MapErrorKind::AlreadyMapped,
+                    });
+                }
+                assert!(
+                    level_index + 1 < S::LEVELS.len(),
+                    "non-terminal present entry at last level {level:?}",
+                );
+                let next_table_paddr = entry.address(level);
+                // SAFETY: `level_index + 1 < S::LEVELS.len()` is asserted
+                // above. `entry` was just read from a table of the hierarchy
+                // and found to be present and not terminal above the last
+                // level, so it addresses a table of the hierarchy at the next
+                // level, which the contract of `Self::map` makes valid to
+                // read and write. `*remaining > 0` by the loop condition, and
+                // the alignment and range requirements are a loop invariant:
+                // they hold on entry, and `*vaddr` and `*paddr` are only
+                // advanced, and `*remaining` reduced, by a common multiple of
+                // `S::PAGE_SIZE` (here or in a nested call).
+                unsafe {
+                    self.map_level(
+                        allocator,
+                        level_index + 1,
+                        next_table_paddr,
+                        vaddr,
+                        paddr,
+                        remaining,
+                        settings,
+                    )?;
+                }
+                entry_index += 1;
+                continue;
+            }
+
+            let terminal = can_be_terminal
+                && map_size <= *remaining
+                && (*vaddr).is_multiple_of(map_size)
+                && (*paddr).is_multiple_of(map_size);
+
+            if terminal {
+                entry.set(
+                    level,
+                    &self.state,
+                    &PagingSettings::Terminal {
+                        address: *paddr,
+                        access: settings.access,
+                        memory: settings.memory,
+                        global: settings.global,
+                    },
+                );
+                // SAFETY: By the contract of this function, `table_paddr` is a
+                // table of the hierarchy, valid to write via `self.io` at
+                // `entry_index`, which is below `S::NUM_TABLE_ENTRIES` by the
+                // loop condition. The caller of `Self::map` guarantees that
+                // nothing else conflicts with a write of the entry and takes
+                // on the TLB maintenance and hardware ordering that it
+                // requires; to that end, the entry replaced was read as not
+                // present, so the write only makes present what was not. The
+                // entry written is terminal and so addresses no table,
+                // leaving the hierarchy to meet the contract of `Self::new`.
+                unsafe {
+                    self.io.write_entry(table_paddr, entry_index, entry);
+                }
+                *vaddr = vaddr.wrapping_add(map_size);
+                *paddr = paddr.wrapping_add(map_size);
+                *remaining -= map_size;
+            } else {
+                assert!(
+                    level_index + 1 < S::LEVELS.len(),
+                    "cannot allocate below last level {level:?}",
+                );
+                let Some(new_table_paddr) = allocator.allocate_zeroed(Self::TABLE_LAYOUT) else {
+                    core::hint::cold_path();
+                    return Err(MapError {
+                        paddr: entry_paddr,
+                        vaddr: *vaddr,
+                        kind: MapErrorKind::AllocationFailure,
+                    });
+                };
+                Self::assert_valid_table_paddr(new_table_paddr);
+
+                // Do not constrain the access permissions of intermediate
+                // entries, leaving that instead to terminal ones.
+                entry.set(
+                    level,
+                    &self.state,
+                    &PagingSettings::NonTerminal {
+                        address: new_table_paddr,
+                        access: AccessPermissions::all(),
+                    },
+                );
+                // SAFETY: As with the write of a terminal entry above, save
+                // for the entry written, which addresses `new_table_paddr`.
+                // That passed `assert_valid_table_paddr()` above, so by the
+                // contract of `Self::map` it is the address of a zeroed table
+                // that nothing else refers to, that meets the contract of
+                // `Self::new`, and whose zeroing the allocator has made
+                // visible as a live hierarchy requires. Its entries are all
+                // not present, so the hierarchy still meets the contract of
+                // `Self::new` - and remains a tree - with the table linked.
+                unsafe {
+                    self.io.write_entry(table_paddr, entry_index, entry);
+                }
+                // SAFETY: `level_index + 1 < S::LEVELS.len()` is asserted
+                // above. `new_table_paddr` was just linked at this level and
+                // so is now a table of the hierarchy at the next, valid to
+                // read and write by the contract of `Self::map`.
+                // `*remaining > 0` by the loop condition, and the alignment
+                // and range requirements are a loop invariant, as above.
+                unsafe {
+                    self.map_level(
+                        allocator,
+                        level_index + 1,
+                        new_table_paddr,
+                        vaddr,
+                        paddr,
+                        remaining,
+                        settings,
+                    )?;
+                }
+            }
+
+            entry_index += 1;
+        }
+
+        Ok(())
+    }
+}
+
 impl<S: PagingScheme, Io: fmt::Debug> fmt::Debug for Paging<S, Io>
 where
     <S::Entry as PageTableEntry>::SystemState: fmt::Debug,
@@ -835,6 +1378,7 @@ mod tests {
     use core::cell::{Cell, RefCell};
     use std::boxed::Box;
     use std::collections::BTreeMap;
+    use std::format;
     use std::vec::Vec;
 
     use super::*;
@@ -849,6 +1393,10 @@ mod tests {
     use crate::x86::paging::{
         FiveLevelPaging, FourLevelPaging, SystemPagingState as X86SystemState,
     };
+
+    const KIB_4: u64 = 0x1000;
+    const MIB_2: u64 = 0x20_0000;
+    const GIB_1: u64 = 0x4000_0000;
 
     /// In-memory page table store for schemes with 512-entry, 4KiB-aligned
     /// tables.
@@ -896,6 +1444,46 @@ mod tests {
                 .get(&table_paddr)
                 .unwrap_or_else(|| panic!("unknown table physical address {table_paddr:#x}"));
             E::from(table[index])
+        }
+    }
+
+    impl<E: PageTableEntry> PageTableReadWriter<E> for &FakePageTables {
+        // This writes only to the map of fake tables, panicking on an unknown
+        // address or an out-of-range index, and so is valid to call with any
+        // arguments.
+        unsafe fn write_entry(&mut self, table_paddr: u64, index: usize, entry: E) {
+            self.set_entry(table_paddr, index, entry);
+        }
+    }
+
+    impl PageTableAllocator for &FakePageTables {
+        fn allocate_zeroed(&mut self, layout: Layout) -> Option<u64> {
+            assert_eq!(layout.size(), 512 * size_of::<u64>());
+            assert_eq!(layout.align(), FakePageTables::TABLE_ALIGN as usize);
+            Some(self.new_table())
+        }
+    }
+
+    /// Allocator wrapper that succeeds for the first `limit` allocations and
+    /// fails thereafter.
+    struct FailingAllocator<A> {
+        inner: A,
+        remaining_successes: usize,
+    }
+
+    impl<A> FailingAllocator<A> {
+        fn new(inner: A, limit: usize) -> Self {
+            Self { inner, remaining_successes: limit }
+        }
+    }
+
+    impl<A: PageTableAllocator> PageTableAllocator for FailingAllocator<A> {
+        fn allocate_zeroed(&mut self, layout: Layout) -> Option<u64> {
+            if self.remaining_successes == 0 {
+                return None;
+            }
+            self.remaining_successes -= 1;
+            self.inner.allocate_zeroed(layout)
         }
     }
 
@@ -980,6 +1568,13 @@ mod tests {
                 access |= AccessPermissions::USER_ACCESSIBLE;
             }
             access
+        }
+
+        fn map_settings(
+            &self,
+            access: AccessPermissions,
+        ) -> MapSettings<<S::Entry as PageTableEntry>::MemoryType> {
+            MapSettings { access, memory: self.memory, global: false }
         }
 
         fn make_non_terminal(
@@ -1677,5 +2272,790 @@ mod tests {
         let result = paging.query(OFFSET).unwrap();
         assert_eq!(result.paddr, PAGE_PADDR | OFFSET);
         assert_eq!(result.page, MappedPage { paddr: PAGE_PADDR, size: PAGE_SIZE });
+    }
+
+    #[test]
+    fn map_error_display() {
+        assert_eq!(MapErrorKind::AllocationFailure.as_str(), "allocation failure");
+        assert_eq!(MapErrorKind::AlreadyMapped.as_str(), "virtual address is already mapped");
+        assert_eq!(format!("{}", MapErrorKind::AllocationFailure), "allocation failure");
+        assert_eq!(format!("{}", MapErrorKind::AlreadyMapped), "virtual address is already mapped");
+
+        let err = MapError { paddr: 0x2008, vaddr: 0x4000, kind: MapErrorKind::AlreadyMapped };
+        let _: &dyn error::Error = &err;
+        assert_eq!(
+            format!("{err}"),
+            "virtual address is already mapped (vaddr 0x4000, entry paddr 0x2008)"
+        );
+    }
+
+    fn mapped_4kib_page<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        //                                   |---9---| |---9---| |---9---| |---9---| |----12----|
+        let page_vaddr = extend_vaddr::<S>(0b111111111_101010101_010101010_100100100_000000000000);
+        let page_paddr = 0xffff_ffff_1000;
+
+        let settings = config.map_settings(config.max_terminal_access());
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut rw = &helper;
+        // SAFETY: `FakePageTables::read_entry()` is valid to call with any
+        // arguments.
+        let mut paging = unsafe { Paging::<S, _>::new(root, &mut rw, config.state) };
+
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(&helper, page_vaddr, KIB_4, page_paddr, &settings).unwrap();
+        }
+
+        for offset in [0u64, 0xabc, 0xfff] {
+            let result = paging.query(page_vaddr | offset).unwrap();
+            assert_eq!(result.paddr, page_paddr | offset);
+            assert_eq!(result.page, MappedPage { paddr: page_paddr, size: KIB_4 });
+            assert_eq!(result.access, config.max_terminal_access());
+        }
+
+        // The page should have the memory type given.
+        let terminal = paging.walk(page_vaddr).last().unwrap();
+        assert!(terminal.entry.memory(terminal.level, paging.state()) == config.memory);
+
+        // Nothing outside of the page should be mapped.
+        assert_eq!(paging.query(page_vaddr - KIB_4), None);
+        assert_eq!(paging.query(page_vaddr + KIB_4), None);
+    }
+    test_for_all_schemes!(mapped_4kib_page);
+
+    fn mapped_non_executable_4kib_page<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        //                                   |---9---| |---9---| |---9---| |---9---| |----12----|
+        let page_vaddr = extend_vaddr::<S>(0b111111111_101010101_010101010_100100100_000000000000);
+        let page_paddr = 0xffff_ffff_1000;
+
+        let access = config.max_terminal_access() - AccessPermissions::EXECUTABLE;
+        let settings = config.map_settings(access);
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(&helper, page_vaddr, KIB_4, page_paddr, &settings).unwrap();
+        }
+
+        let result = paging.query(page_vaddr).unwrap();
+        assert_eq!(result.paddr, page_paddr);
+        assert_eq!(result.page, MappedPage { paddr: page_paddr, size: KIB_4 });
+        assert_eq!(result.access, access);
+    }
+    test_for_all_schemes!(mapped_non_executable_4kib_page);
+
+    fn mapped_2mib_page<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        //                                   |---9---| |---9---| |---9---| |------12 + 9-------|
+        let page_vaddr = extend_vaddr::<S>(0b111111111_101010101_010101010_000000000000000000000);
+        let page_paddr = 0xffff_ff20_0000;
+
+        let settings = config.map_settings(config.max_terminal_access());
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(&helper, page_vaddr, MIB_2, page_paddr, &settings).unwrap();
+        }
+
+        for offset in [0u64, 0xa_bcde, 0x1f_ffff] {
+            let result = paging.query(page_vaddr | offset).unwrap();
+            assert_eq!(result.paddr, page_paddr | offset);
+            assert_eq!(result.page, MappedPage { paddr: page_paddr, size: MIB_2 });
+            assert_eq!(result.access, config.max_terminal_access());
+        }
+    }
+    test_for_all_schemes!(mapped_2mib_page);
+
+    fn mapped_1gib_page<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        //                                   |---9---| |---9---| |---------12 + 9 + 9---------|
+        let page_vaddr = extend_vaddr::<S>(0b111111111_101010101_000000000000000000000000000000);
+        let page_paddr = 0xffff_4000_0000;
+
+        let settings = MapSettings {
+            access: config.max_terminal_access(),
+            memory: config.memory,
+            global: true,
+        };
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(&helper, page_vaddr, GIB_1, page_paddr, &settings).unwrap();
+        }
+
+        let cases = [(0u64, 0u64), (0xabc_def0, 0xaa0_0000), (0x3fff_ffff, 0x3fe0_0000)];
+        for (offset, expected_2m_offset) in cases {
+            let result = paging.query(page_vaddr | offset).unwrap();
+            assert_eq!(result.paddr, page_paddr | offset);
+            if config.one_gib_allowed {
+                assert_eq!(result.page, MappedPage { paddr: page_paddr, size: GIB_1 });
+            } else {
+                // 512 2MiB pages otherwise.
+                assert_eq!(
+                    result.page,
+                    MappedPage { paddr: page_paddr | expected_2m_offset, size: MIB_2 },
+                );
+            }
+            assert_eq!(result.access, config.max_terminal_access());
+
+            let terminal = paging.walk(page_vaddr | offset).last().unwrap();
+            assert!(terminal.entry.global(terminal.level, paging.state()));
+        }
+    }
+    test_for_all_schemes!(mapped_1gib_page);
+
+    fn double_mapping<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        let settings = config.map_settings(config.max_terminal_access());
+
+        for (paddr, size) in [
+            (0xffff_ffff_1000u64, KIB_4),
+            (0xffff_ff20_0000u64, MIB_2),
+            (0xffff_4000_0000u64, GIB_1),
+        ] {
+            let vaddr = extend_vaddr::<S>(paddr);
+            let helper = FakePageTables::new();
+            let root = helper.new_table();
+            let mut paging = new_paging::<S>(root, &helper, config.state);
+
+            // SAFETY: Operating on fake in-memory page tables.
+            unsafe {
+                paging.map(&helper, vaddr, size, paddr, &settings).unwrap();
+            }
+            let expected_entry_paddr = paging.walk(vaddr).last().unwrap().entry_paddr();
+
+            // SAFETY: Operating on fake in-memory page tables.
+            let err = unsafe { paging.map(&helper, vaddr, size, paddr, &settings) }.unwrap_err();
+            assert_eq!(
+                err,
+                MapError { paddr: expected_entry_paddr, vaddr, kind: MapErrorKind::AlreadyMapped },
+            );
+        }
+
+        // Overlapping a smaller mapping inside an existing 2MiB page.
+        {
+            let paddr = 0xffff_ff20_0000u64;
+            let vaddr = extend_vaddr::<S>(paddr);
+            let helper = FakePageTables::new();
+            let root = helper.new_table();
+            let mut paging = new_paging::<S>(root, &helper, config.state);
+
+            // SAFETY: Operating on fake in-memory page tables.
+            unsafe {
+                paging.map(&helper, vaddr, MIB_2, paddr, &settings).unwrap();
+            }
+            let expected_entry_paddr = paging.walk(vaddr + KIB_4).last().unwrap().entry_paddr();
+            // SAFETY: Operating on fake in-memory page tables.
+            let err =
+                unsafe { paging.map(&helper, vaddr + KIB_4, KIB_4, paddr + KIB_4, &settings) }
+                    .unwrap_err();
+            assert_eq!(
+                err,
+                MapError {
+                    paddr: expected_entry_paddr,
+                    vaddr: vaddr + KIB_4,
+                    kind: MapErrorKind::AlreadyMapped,
+                },
+            );
+        }
+
+        // Mapping a 2MiB region that collides with an existing 4KiB page inside it.
+        {
+            let paddr = 0xffff_ff20_0000u64;
+            let vaddr = extend_vaddr::<S>(paddr);
+            let helper = FakePageTables::new();
+            let root = helper.new_table();
+            let mut paging = new_paging::<S>(root, &helper, config.state);
+
+            // SAFETY: Operating on fake in-memory page tables.
+            unsafe {
+                paging.map(&helper, vaddr + KIB_4, KIB_4, paddr + KIB_4, &settings).unwrap();
+            }
+            let expected_entry_paddr = paging.walk(vaddr + KIB_4).last().unwrap().entry_paddr();
+            // SAFETY: Operating on fake in-memory page tables.
+            let err = unsafe { paging.map(&helper, vaddr, MIB_2, paddr, &settings) }.unwrap_err();
+            assert_eq!(
+                err,
+                MapError {
+                    paddr: expected_entry_paddr,
+                    vaddr: vaddr + KIB_4,
+                    kind: MapErrorKind::AlreadyMapped,
+                },
+            );
+
+            // The page before the collision is left mapped; those after the
+            // collision are not.
+            assert_eq!(paging.query(vaddr).unwrap().page, MappedPage { paddr, size: KIB_4 });
+            assert_eq!(paging.query(vaddr + 2 * KIB_4), None);
+        }
+    }
+    test_for_all_schemes!(double_mapping);
+
+    fn map_allocation_failure<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        let vaddr = extend_vaddr::<S>(0xffff_ffff_1000);
+        let paddr = 0x0000_0000_1000;
+        let settings = config.map_settings(config.max_terminal_access());
+
+        // Failing on the i-th allocation prevents allocating the i-th of the
+        // intermediate tables below the root.
+        for i in 0..S::LEVELS.len() - 1 {
+            let helper = FakePageTables::new();
+            let root = helper.new_table();
+            let mut paging = new_paging::<S>(root, &helper, config.state);
+            let mut allocator = FailingAllocator::new(&helper, i);
+
+            // SAFETY: Operating on fake in-memory page tables.
+            let err =
+                unsafe { paging.map(&mut allocator, vaddr, KIB_4, paddr, &settings) }.unwrap_err();
+            let failing_step = paging.walk(vaddr).last().unwrap();
+            assert_eq!(failing_step.level, S::LEVELS[i]);
+            assert!(!failing_step.entry.present());
+            assert_eq!(
+                err,
+                MapError {
+                    paddr: failing_step.entry_paddr(),
+                    vaddr,
+                    kind: MapErrorKind::AllocationFailure,
+                },
+            );
+        }
+    }
+    test_for_all_schemes!(map_allocation_failure);
+
+    fn map_allocation_failure_partway<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        // Two 4KiB pages on either side of a 2MiB boundary, which are mapped
+        // through different tables at the last level.
+        let vaddr = extend_vaddr::<S>(MIB_2 - KIB_4);
+        let paddr = MIB_2 - KIB_4;
+        let settings = config.map_settings(config.max_terminal_access());
+
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // Allocation succeeds for the tables that lead to the first page, and
+        // then fails for the last-level table of the second.
+        let mut allocator = FailingAllocator::new(&helper, S::LEVELS.len() - 1);
+
+        // SAFETY: Operating on fake in-memory page tables.
+        let err =
+            unsafe { paging.map(&mut allocator, vaddr, 2 * KIB_4, paddr, &settings) }.unwrap_err();
+        let failing_step = paging.walk(vaddr + KIB_4).last().unwrap();
+        assert_eq!(failing_step.level, S::LEVELS[S::LEVELS.len() - 2]);
+        assert!(!failing_step.entry.present());
+        assert_eq!(
+            err,
+            MapError {
+                paddr: failing_step.entry_paddr(),
+                vaddr: vaddr + KIB_4,
+                kind: MapErrorKind::AllocationFailure,
+            }
+        );
+
+        // The page before the failure remains mapped.
+        let result = paging.query(vaddr).unwrap();
+        assert_eq!(result.paddr, paddr);
+        assert_eq!(result.page, MappedPage { paddr, size: KIB_4 });
+    }
+    test_for_all_schemes!(map_allocation_failure_partway);
+
+    fn mapped_region_with_multiple_mappings<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        // A mapped region of size 2GiB + 6MiB + 36KiB starting (2MiB + 4KiB)
+        // shy of a 1GiB boundary should yield, in order:
+        // * 1 4KiB page
+        // * 1 2MiB page
+        // * 2 1GiB pages (if 1GiB pages are supported), else 1024 2MiB pages
+        // * 2 2MiB pages
+        // * 8 4KiB pages.
+        let paddr = 0xffff_0000_0000 - MIB_2 - KIB_4;
+        let vaddr = extend_vaddr::<S>(paddr);
+        let size = 2 * GIB_1 + 3 * MIB_2 + 9 * KIB_4;
+
+        let settings = config.map_settings(config.max_terminal_access());
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(&helper, vaddr, size, paddr, &settings).unwrap();
+        }
+
+        // Leading 4KiB page.
+        let result = paging.query(vaddr).unwrap();
+        assert_eq!(result.page, MappedPage { paddr, size: KIB_4 });
+
+        // Leading 2MiB page.
+        let result = paging.query(vaddr + KIB_4).unwrap();
+        assert_eq!(result.page, MappedPage { paddr: paddr + KIB_4, size: MIB_2 });
+
+        // Middle 2GiB.
+        if config.one_gib_allowed {
+            for j in 0..2u64 {
+                let offset = KIB_4 + MIB_2 + j * GIB_1;
+                let result = paging.query(vaddr + offset).unwrap();
+                assert_eq!(result.page, MappedPage { paddr: paddr + offset, size: GIB_1 });
+            }
+        } else {
+            for j in 0..1024u64 {
+                let offset = KIB_4 + MIB_2 + j * MIB_2;
+                let result = paging.query(vaddr + offset).unwrap();
+                assert_eq!(result.page, MappedPage { paddr: paddr + offset, size: MIB_2 });
+            }
+        }
+
+        // Trailing 2 2MiB pages.
+        for j in 0..2u64 {
+            let offset = KIB_4 + MIB_2 + 2 * GIB_1 + j * MIB_2;
+            let result = paging.query(vaddr + offset).unwrap();
+            assert_eq!(result.page, MappedPage { paddr: paddr + offset, size: MIB_2 });
+        }
+
+        // Trailing 8 4KiB pages.
+        for j in 0..8u64 {
+            let offset = KIB_4 + MIB_2 + 2 * GIB_1 + 2 * MIB_2 + j * KIB_4;
+            let result = paging.query(vaddr + offset).unwrap();
+            assert_eq!(result.page, MappedPage { paddr: paddr + offset, size: KIB_4 });
+        }
+    }
+    test_for_all_schemes!(mapped_region_with_multiple_mappings);
+
+    fn mapped_region_with_differently_aligned_physical_range<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        // A 1GiB region whose physical address is not 2MiB-aligned can only
+        // ever be mapped with 4KiB pages, since virtual and physical addresses
+        // never share a higher alignment.
+        let paddr = KIB_4;
+        let vaddr = extend_vaddr::<S>(MIB_2);
+        let size = GIB_1;
+
+        let settings = config.map_settings(config.max_terminal_access());
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(&helper, vaddr, size, paddr, &settings).unwrap();
+        }
+
+        for i in 0..(size / KIB_4) {
+            let offset = i * KIB_4;
+            let result = paging.query(vaddr + offset).unwrap();
+            assert_eq!(result.page, MappedPage { paddr: paddr + offset, size: KIB_4 });
+        }
+    }
+    test_for_all_schemes!(mapped_region_with_differently_aligned_physical_range);
+
+    fn map_zero_size<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        let vaddr = extend_vaddr::<S>(KIB_4);
+        let settings = config.map_settings(config.max_terminal_access());
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // Zero-size map is a no-op and must not allocate.
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(FailingAllocator::new(&helper, 0), vaddr, 0, KIB_4, &settings).unwrap();
+        }
+        assert_eq!(paging.query(vaddr), None);
+    }
+    test_for_all_schemes!(map_zero_size);
+
+    #[test]
+    fn map_top_of_address_space() {
+        fn check<S: PagingScheme>(
+            state: <S::Entry as PageTableEntry>::SystemState,
+            memory: <S::Entry as PageTableEntry>::MemoryType,
+        ) where
+            <S::Entry as PageTableEntry>::SystemState: Copy,
+        {
+            let settings = MapSettings { access: AccessPermissions::all(), memory, global: false };
+
+            // Single 4KiB page ending at u64::MAX.
+            {
+                let vaddr = u64::MAX - KIB_4 + 1;
+                let paddr = KIB_4;
+                let helper = FakePageTables::new();
+                let root = helper.new_table();
+                let mut paging = new_paging::<S>(root, &helper, state);
+
+                // SAFETY: Operating on fake in-memory page tables.
+                unsafe {
+                    paging.map(&helper, vaddr, KIB_4, paddr, &settings).unwrap();
+                }
+                let result = paging.query(u64::MAX).unwrap();
+                assert_eq!(result.paddr, paddr | 0xfff);
+                assert_eq!(result.page, MappedPage { paddr, size: KIB_4 });
+            }
+
+            // Two 2MiB pages ending at u64::MAX.
+            {
+                let size = 2 * MIB_2;
+                let vaddr = u64::MAX - size + 1;
+                let paddr = 2 * MIB_2;
+                let helper = FakePageTables::new();
+                let root = helper.new_table();
+                let mut paging = new_paging::<S>(root, &helper, state);
+
+                // SAFETY: Operating on fake in-memory page tables.
+                unsafe {
+                    paging.map(&helper, vaddr, size, paddr, &settings).unwrap();
+                }
+                let first = paging.query(vaddr).unwrap();
+                assert_eq!(first.page, MappedPage { paddr, size: MIB_2 });
+                let last = paging.query(u64::MAX).unwrap();
+                assert_eq!(last.paddr, (paddr + MIB_2) | 0x1f_ffff);
+                assert_eq!(last.page, MappedPage { paddr: paddr + MIB_2, size: MIB_2 });
+            }
+        }
+
+        check::<Upper4K48Bit>(arm_state(TranslationRegime::DualEl), arm_memory());
+        check::<Sv48>((), RiscvMemoryType::Pma);
+        check::<FourLevelPaging>(X86SystemState { page1gb: true }, ());
+    }
+
+    fn map_reuses_existing_tables<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        let base_paddr = 0xffff_fe00_0000;
+        let base_vaddr = extend_vaddr::<S>(base_paddr);
+        let settings = config.map_settings(config.max_terminal_access());
+
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<S>(root, &helper, config.state);
+
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(&helper, base_vaddr, KIB_4, base_paddr, &settings).unwrap();
+        }
+        let initial_tables: Vec<u64> =
+            paging.walk(base_vaddr).map(|step| step.table_paddr).collect();
+
+        // Mapping a sibling 4KiB page in the same leaf table must reuse every
+        // existing intermediate table without allocating.
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging
+                .map(
+                    FailingAllocator::new(&helper, 0),
+                    base_vaddr + KIB_4,
+                    KIB_4,
+                    base_paddr + KIB_4,
+                    &settings,
+                )
+                .unwrap();
+        }
+        let sibling_tables: Vec<u64> =
+            paging.walk(base_vaddr + KIB_4).map(|step| step.table_paddr).collect();
+        assert_eq!(sibling_tables, initial_tables);
+
+        // Mapping a range that starts in the populated leaf table and crosses
+        // the next 2MiB boundary must reuse the existing leaf table and then
+        // continue into the next entry of the parent table.
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging
+                .map(
+                    FailingAllocator::new(&helper, 1),
+                    base_vaddr + 2 * KIB_4,
+                    MIB_2,
+                    base_paddr + 2 * KIB_4,
+                    &settings,
+                )
+                .unwrap();
+        }
+
+        for offset in [0, KIB_4, 2 * KIB_4, MIB_2 - KIB_4, MIB_2, MIB_2 + KIB_4] {
+            let result = paging.query(base_vaddr + offset).unwrap();
+            assert_eq!(result.page, MappedPage { paddr: base_paddr + offset, size: KIB_4 });
+            assert_eq!(result.access, config.max_terminal_access());
+        }
+
+        let next_tables: Vec<u64> =
+            paging.walk(base_vaddr + MIB_2).map(|step| step.table_paddr).collect();
+        assert_eq!(
+            next_tables[..next_tables.len() - 1],
+            initial_tables[..initial_tables.len() - 1]
+        );
+        assert_ne!(next_tables.last(), initial_tables.last());
+    }
+    test_for_all_schemes!(map_reuses_existing_tables);
+
+    #[test]
+    #[should_panic(expected = "non-canonical hole")]
+    fn map_rejects_canonical_hole_crossing() {
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<Sv48>(root, &helper, ());
+        let settings = MapSettings {
+            access: AccessPermissions::all(),
+            memory: RiscvMemoryType::Pma,
+            global: false,
+        };
+        let vaddr = 0x0000_7fff_ffff_f000;
+        let size = 0xffff_8000_0000_1000 - vaddr;
+        // SAFETY: Operating on fake in-memory page tables.
+        let _ = unsafe { paging.map(&helper, vaddr, size, 0x1000, &settings) };
+    }
+
+    #[test]
+    fn map_applies_memory_and_global() {
+        // RISC-V has a memory type other than the one of zero encoding, and no
+        // system state that fixes whether a mapping is global.
+        for (memory, global) in [(RiscvMemoryType::Pma, false), (RiscvMemoryType::Io, true)] {
+            let helper = FakePageTables::new();
+            let root = helper.new_table();
+            let mut paging = new_paging::<Sv48>(root, &helper, ());
+            let settings = MapSettings { access: READ_WRITE, memory, global };
+
+            // SAFETY: Operating on fake in-memory page tables.
+            unsafe {
+                paging.map(&helper, KIB_4, KIB_4, KIB_4, &settings).unwrap();
+            }
+            let terminal = paging.walk(KIB_4).last().unwrap();
+            assert!(terminal.entry.memory(terminal.level, &()) == memory);
+            assert_eq!(terminal.entry.global(terminal.level, &()), global);
+        }
+    }
+
+    #[test]
+    fn map_across_512gib_boundary() {
+        fn check<S: PagingScheme>(
+            state: <S::Entry as PageTableEntry>::SystemState,
+            memory: <S::Entry as PageTableEntry>::MemoryType,
+        ) where
+            <S::Entry as PageTableEntry>::SystemState: Copy,
+        {
+            // The boundary between the first two entries of the root table.
+            assert_eq!(S::LEVELS.len(), 4);
+            let boundary = 1u64 << 39;
+
+            let helper = FakePageTables::new();
+            let root = helper.new_table();
+            let mut paging = new_paging::<S>(root, &helper, state);
+            let settings = MapSettings { access: READ_WRITE, memory, global: false };
+
+            // SAFETY: Operating on fake in-memory page tables.
+            unsafe {
+                paging.map(&helper, boundary - KIB_4, 2 * KIB_4, KIB_4, &settings).unwrap();
+            }
+
+            for (i, vaddr) in [boundary - KIB_4, boundary].into_iter().enumerate() {
+                let result = paging.query(vaddr).unwrap();
+                assert_eq!(
+                    result.page,
+                    MappedPage { paddr: KIB_4 + i as u64 * KIB_4, size: KIB_4 }
+                );
+                assert_eq!(paging.walk(vaddr).next().unwrap().entry_index, i);
+            }
+        }
+
+        check::<Lower4K48Bit>(arm_state(TranslationRegime::DualEl), arm_memory());
+        check::<Sv48>((), RiscvMemoryType::Pma);
+        check::<FourLevelPaging>(X86SystemState { page1gb: true }, ());
+    }
+
+    const READ_WRITE: AccessPermissions =
+        AccessPermissions::READABLE.union(AccessPermissions::WRITABLE);
+
+    /// Attempts a mapping in an empty x86 hierarchy with an allocator that
+    /// always fails. A call that passes the validation of `Paging::map` ends in
+    /// an allocation failure, so a panic instead shows the arguments to have
+    /// been rejected before any page table was modified.
+    fn map_with_failing_allocator(vaddr: u64, size: u64, paddr: u64, access: AccessPermissions) {
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging =
+            new_paging::<FourLevelPaging>(root, &helper, X86SystemState { page1gb: true });
+        let settings = MapSettings { access, memory: (), global: false };
+
+        // SAFETY: Operating on fake in-memory page tables.
+        let result =
+            unsafe { paging.map(FailingAllocator::new(&helper, 0), vaddr, size, paddr, &settings) };
+        assert_eq!(result.unwrap_err().kind, MapErrorKind::AllocationFailure);
+    }
+
+    #[test]
+    fn map_with_valid_arguments_reaches_allocator() {
+        map_with_failing_allocator(KIB_4, KIB_4, KIB_4, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "virtual address 0x1001 must be")]
+    fn map_rejects_misaligned_vaddr() {
+        map_with_failing_allocator(0x1001, KIB_4, KIB_4, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "physical address 0x1001 must be")]
+    fn map_rejects_misaligned_paddr() {
+        map_with_failing_allocator(KIB_4, KIB_4, 0x1001, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "size 0x1001 must be")]
+    fn map_rejects_misaligned_size() {
+        map_with_failing_allocator(KIB_4, 0x1001, KIB_4, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "virtual address range overflows u64")]
+    fn map_rejects_vaddr_overflow() {
+        map_with_failing_allocator(u64::MAX - KIB_4 + 1, 2 * KIB_4, KIB_4, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "outside the valid range")]
+    fn map_rejects_non_canonical_vaddr() {
+        map_with_failing_allocator(0x0000_8000_0000_0000, KIB_4, KIB_4, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "physical address range overflows u64")]
+    fn map_rejects_paddr_overflow() {
+        map_with_failing_allocator(KIB_4, 2 * KIB_4, u64::MAX - KIB_4 + 1, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds maximum")]
+    fn map_rejects_out_of_range_paddr() {
+        map_with_failing_allocator(KIB_4, KIB_4, 1 << 52, READ_WRITE);
+    }
+
+    #[test]
+    #[should_panic(expected = "execute-only mappings are not permitted")]
+    fn map_rejects_disallowed_execute_only() {
+        map_with_failing_allocator(KIB_4, KIB_4, KIB_4, AccessPermissions::EXECUTABLE);
+    }
+
+    #[test]
+    #[should_panic(expected = "x86 pages are always readable")]
+    fn map_rejects_settings_invalid_for_scheme() {
+        map_with_failing_allocator(KIB_4, KIB_4, KIB_4, AccessPermissions::WRITABLE);
+    }
+
+    // Access that is executable but not readable is only rejected as
+    // execute-only if it is not writable either.
+    #[test]
+    #[should_panic(expected = "x86 pages are always readable")]
+    fn map_rejects_non_readable_write_execute() {
+        map_with_failing_allocator(
+            KIB_4,
+            KIB_4,
+            KIB_4,
+            AccessPermissions::WRITABLE | AccessPermissions::EXECUTABLE,
+        );
+    }
+
+    #[test]
+    fn map_execute_only_where_allowed() {
+        const { assert!(Sv48::EXECUTE_ONLY_ALLOWED) };
+
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<Sv48>(root, &helper, ());
+        let settings = MapSettings {
+            access: AccessPermissions::EXECUTABLE,
+            memory: RiscvMemoryType::Pma,
+            global: false,
+        };
+
+        // The allocator is passed as a trait object, which is an allocator
+        // too.
+        let mut tables = &helper;
+        let allocator: &mut dyn PageTableAllocator = &mut tables;
+        // SAFETY: Operating on fake in-memory page tables.
+        unsafe {
+            paging.map(allocator, KIB_4, KIB_4, KIB_4, &settings).unwrap();
+        }
+        assert_eq!(paging.query(KIB_4).unwrap().access, AccessPermissions::EXECUTABLE);
+    }
+
+    #[test]
+    #[should_panic(expected = "is not 0x1000-aligned")]
+    fn map_rejects_misaligned_allocation() {
+        struct MisalignedAllocator;
+
+        impl PageTableAllocator for MisalignedAllocator {
+            fn allocate_zeroed(&mut self, _layout: Layout) -> Option<u64> {
+                Some(0x1001)
+            }
+        }
+
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let mut paging = new_paging::<Sv48>(root, &helper, ());
+        let settings =
+            MapSettings { access: READ_WRITE, memory: RiscvMemoryType::Pma, global: false };
+        // SAFETY: The allocator returns a misaligned address, which the
+        // contract of `Paging::map()` allows for: soundness rests on that
+        // address being rejected with a panic before it is used (and, failing
+        // that, on the fake page tables being safe to access at any address).
+        let _ = unsafe { paging.map(MisalignedAllocator, KIB_4, KIB_4, KIB_4, &settings) };
+    }
+
+    #[test]
+    #[should_panic(expected = "non-terminal present entry at last level")]
+    fn map_rejects_malformed_last_level() {
+        let config = TestConfig::<Sv39> {
+            state: (),
+            memory: RiscvMemoryType::Pma,
+            one_gib_allowed: true,
+            user_access_allowed: true,
+        };
+        let vaddr = test_vaddr::<Sv39>(3);
+
+        // V = 1 with R = W = X = 0 at the last level.
+        let helper = FakePageTables::new();
+        let tables: Vec<u64> = Sv39::LEVELS.iter().map(|_| helper.new_table()).collect();
+        for i in 0..2 {
+            let entry = config.make_non_terminal(Sv39::LEVELS[i], tables[i + 1]);
+            helper.set_entry(tables[i], INDICES[i], entry);
+        }
+        helper.set_entry(tables[2], INDICES[2], <Sv39 as PagingScheme>::Entry::from(1u64));
+
+        let mut paging = new_paging::<Sv39>(tables[0], &helper, ());
+        let settings = config.map_settings(READ_WRITE);
+        // SAFETY: Operating on fake in-memory page tables.
+        let _ = unsafe { paging.map(&helper, vaddr, KIB_4, KIB_4, &settings) };
     }
 }
