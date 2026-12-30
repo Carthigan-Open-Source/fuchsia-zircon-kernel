@@ -10,7 +10,7 @@
 use core::str::Utf8Error;
 use core::{fmt, ptr};
 
-use boot_options_macro::{check_cpp_layout, option_enum};
+use boot_options_macro::option_enum;
 use zr::ParseInt;
 
 /// The type of a boot option.
@@ -126,7 +126,6 @@ impl<T: OptionType> OptionType for AutoOr<T> {
 }
 
 /// See `kernel.pmm-checker.action` and `kernel.ubsan.action`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,7 +139,6 @@ pub enum CheckFailAction {
 }
 
 /// See `kernel.pmm-checker.enable`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,7 +155,6 @@ pub enum CheckerEnable {
 }
 
 /// See `kernel.compression.storage-strategy`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -171,7 +168,6 @@ pub enum CompressionStorageStrategy {
 }
 
 /// See `kernel.compression.strategy`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,7 +181,6 @@ pub enum CompressionStrategy {
 }
 
 /// See `kernel.entropy-test.src`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,7 +197,6 @@ pub enum EntropyTestSource {
 pub const MAX_ENTROPY_LENGTH: u64 = 1 << 20;
 
 /// See `kernel.scheduler.fair-placement-affinity`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,7 +216,6 @@ pub enum FairPlacementAffinity {
 }
 
 /// See `kernel.oom.behavior`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -236,7 +229,6 @@ pub enum OomBehavior {
 }
 
 /// See `kernel.page-scanner.page-table-eviction-policy`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -253,7 +245,6 @@ pub enum PageTableEvictionPolicy {
 }
 
 /// See `kernel.test.ram.reserve`.
-#[check_cpp_layout]
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RamReservation {
@@ -317,7 +308,6 @@ impl OptionType for stdbind::Optional<RamReservation> {
 /// is in the ZBI item memory, the original command line text of the option's
 /// value is redacted (the buffer modified in place) so it does not propagate
 /// to userland.
-#[check_cpp_layout]
 #[repr(C)]
 #[derive(Clone, Eq)]
 pub struct RedactedHex {
@@ -385,7 +375,6 @@ impl OptionType for RedactedHex {
 }
 
 /// See `kernel.root-job.behavior`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -408,7 +397,6 @@ pub enum RootJobBehavior {
 }
 
 /// See `kernel.page-scanner.lru-action`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -428,7 +416,6 @@ pub enum ScannerLruAction {
 }
 
 /// See `kernel.enable-serial-syscalls`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -450,7 +437,6 @@ pub enum SerialDebugSyscalls {
 /// That is a convention upheld by C++ parsing and not an invariant of the
 /// type that `unsafe` code may rely on. In particular, `RedactedHex::hex` may
 /// be filled in its entirety with no terminator.
-#[check_cpp_layout]
 #[repr(transparent)]
 #[derive(Clone, Debug, Eq)]
 pub struct SmallString([u8; 160]);

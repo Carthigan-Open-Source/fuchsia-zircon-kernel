@@ -17,7 +17,7 @@ use crate::object::{
 use crate::user_copy::UserOutPtr;
 use crate::vm::memory_stats::{
     MapsInfoVersion, VmoInfoVersion, get_compression_stats, get_memory_stats, get_stall_stats,
-    kernel_stats_info_to_version, maps_info_to_version, vmo_info_to_version,
+    kernel_stats_info_to_version, maps_info_to_version, vmo_info_version_bytes,
 };
 use core::sync::atomic::Ordering;
 use debug::ltracef;
@@ -29,28 +29,32 @@ use zx_types::*;
 
 const LOCAL_TRACE: u32 = 0;
 
-// Specialize the VmoInfoWriter to work for any T that is a subset of zx_info_vmo_t. This is
-// currently true for v1 and v2 (v2 being the current version). Being a subset the full
-// zx_info_vmo_t can just be casted and copied.
-struct SubsetVmoInfoWriter<T> {
-    out: UserOutPtr<T>,
+/// Copies the leading prefix of `zx_info_vmo_t` for a requested `VmoInfoVersion` directly to
+/// userspace without staging a converted record on the stack or monomorphizing callers per version.
+struct SubsetVmoInfoWriter {
+    out: UserOutPtr<u8>,
+    record_size: usize,
     base_offset: usize,
 }
 
-impl<T: VmoInfoVersion + IntoBytes + Immutable> SubsetVmoInfoWriter<T> {
-    const _SIZE_ASSERT: () =
-        assert!(core::mem::size_of::<T>() <= core::mem::size_of::<zx_info_vmo_t>());
-
-    fn new(out: UserOutPtr<T>) -> Self {
-        let () = Self::_SIZE_ASSERT;
-        Self { out, base_offset: 0 }
+impl SubsetVmoInfoWriter {
+    fn new<T: VmoInfoVersion>(out: UserOutPtr<u8>) -> Self {
+        const {
+            assert!(T::RECORD_SIZE > 0);
+            assert!(T::RECORD_SIZE <= core::mem::size_of::<zx_info_vmo_t>());
+        }
+        Self { out, record_size: T::RECORD_SIZE, base_offset: 0 }
     }
 }
 
-impl<T: VmoInfoVersion + IntoBytes + Immutable> VmoInfoWriter for SubsetVmoInfoWriter<T> {
+impl VmoInfoWriter for SubsetVmoInfoWriter {
     fn write(&mut self, vmo: &zx_info_vmo_t, offset: usize) -> Result<(), Status> {
-        let versioned_vmo: T = vmo_info_to_version(vmo);
-        self.out.element_offset(offset + self.base_offset).copy_to_user(&versioned_vmo)
+        let byte_offset = offset
+            .checked_add(self.base_offset)
+            .and_then(|index| index.checked_mul(self.record_size))
+            .ok_or(Status::INVALID_ARGS)?;
+        let bytes = vmo.as_bytes().get(..self.record_size).ok_or(Status::INVALID_ARGS)?;
+        self.out.element_offset(byte_offset).copy_slice_to_user(bytes)
     }
 
     fn add_offset(&mut self, offset: usize) {
@@ -390,14 +394,12 @@ fn get_handle_table_info(
     actual_avail_result(actual_records, avail_records, actual, avail)
 }
 
-// actual is an optional return parameter for the number of records returned
-// avail is an optional return parameter for the number of records available
-//
-// Topics which return a fixed number of records will return ZX_ERR_BUFFER_TOO_SMALL
-// if there is not enough buffer space provided.
-// This allows for zx_object_get_info(handle, topic, &info, sizeof(info), NULL, NULL)
-#[syscall]
-pub fn sys_object_get_info(
+/// Kept out of line so large single-record structs (such as exception reports, kmem stats, handle
+/// stats, and VMO info) do not inflate `sys_object_get_info`'s stack frame across deep
+/// multi-record walks (`ZX_INFO_PROCESS_VMOS*`, `ZX_INFO_PROCESS_MAPS*`, `ZX_INFO_VMAR_MAPS`,
+/// `ZX_INFO_HANDLE_TABLE`) that may take user-copy page faults.
+#[inline(never)]
+fn get_object_info_other(
     handle: HandleValue,
     topic: u32,
     buffer: UserOutPtr<u8>,
@@ -405,13 +407,11 @@ pub fn sys_object_get_info(
     actual: UserOutPtr<usize>,
     avail: UserOutPtr<usize>,
 ) -> Result<(), Status> {
-    ltracef!("handle {:?} topic {}\n", handle, topic);
-
     let up = ProcessDispatcher::get_current();
 
     // Helper macro for single-record topic queries that obtain a typed dispatcher with
-    // `ZX_RIGHT_INSPECT` (or rights) and copy the single record into user buffers using
-    // `single_record_result`.
+    // `ZX_RIGHT_INSPECT` (or validate a system resource) and copy the single record into user
+    // buffers using `single_record_result`.
     macro_rules! single_record_info {
         // Infallible method call on a dispatcher with ZX_RIGHT_INSPECT.
         ($dispatcher_type:ty, $method:ident) => {{
@@ -446,14 +446,6 @@ pub fn sys_object_get_info(
             single_record_result(buffer, buffer_size, actual, avail, &record)?;
             Ok(())
         }};
-        // Closure/expression with handle rights lookup.
-        (with_rights: |$disp:ident, $rights:ident| $body:expr) => {{
-            let ($disp, $rights) =
-                up.handle_table().get_dispatcher_and_rights::<Dispatcher>(&up, handle)?;
-            let record = $body;
-            single_record_result(buffer, buffer_size, actual, avail, &record)?;
-            Ok(())
-        }};
         // Version that takes an expression and validates the handle using the base resource
         // of kind ZX_RSRC_KIND_SYSTEM.
         (system_resource: $base:expr, $expr:expr) => {{
@@ -465,48 +457,7 @@ pub fn sys_object_get_info(
     }
 
     match topic {
-        ZX_INFO_HANDLE_VALID => {
-            // This syscall + topic is excepted from the ZX_POL_BAD_HANDLE policy.
-            let _ = up
-                .handle_table()
-                .get_dispatcher_with_rights_no_policy_check::<Dispatcher>(handle, ZX_RIGHT_NONE)?;
-            Ok(())
-        }
-        ZX_INFO_HANDLE_BASIC => {
-            single_record_info!(with_rights: |dispatcher, rights| {
-                dispatcher.get_handle_info(rights)
-            })
-        }
         ZX_INFO_PROCESS => single_record_info!(ProcessDispatcher, get_info),
-        ZX_INFO_PROCESS_THREADS => {
-            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
-                &up,
-                handle,
-                ZX_RIGHT_ENUMERATE,
-            )?;
-
-            // Getting the list of threads is inherently racy (unless the caller has already stopped
-            // all threads.
-            let threads = process.get_threads()?;
-
-            multi_record_result(buffer, buffer_size, actual, avail, &threads)
-        }
-        ZX_INFO_JOB_CHILDREN | ZX_INFO_JOB_PROCESSES => {
-            let job = up.handle_table().get_dispatcher_with_rights::<JobDispatcher>(
-                &up,
-                handle,
-                ZX_RIGHT_ENUMERATE,
-            )?;
-            // Don't recurse; we only want the job's direct children.
-            let max = buffer_size / core::mem::size_of::<zx_koid_t>();
-            let is_jobs = topic == ZX_INFO_JOB_CHILDREN;
-            let mut sje = SimpleJobEnumerator::new(buffer.reinterpret(), max, is_jobs);
-            if !job.enumerate_children(&mut sje) {
-                return Err(Status::INVALID_ARGS);
-            }
-            actual_avail_result(sje.get_count(), sje.get_avail(), actual, avail)?;
-            Ok(())
-        }
         ZX_INFO_THREAD => single_record_info!(ThreadDispatcher, get_info_for_userspace),
         ZX_INFO_THREAD_EXCEPTION_REPORT_V1 => {
             single_record_info!(ThreadDispatcher, |thread| {
@@ -557,98 +508,19 @@ pub fn sys_object_get_info(
             }
             Ok(())
         }
-        ZX_INFO_PROCESS_MAPS_V1 | ZX_INFO_PROCESS_MAPS_V2 | ZX_INFO_PROCESS_MAPS => {
-            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
-                &up,
-                handle,
-                ZX_RIGHT_INSPECT,
-            )?;
-
-            let (count, avail_count) = if topic == ZX_INFO_PROCESS_MAPS_V1 {
-                let mut writer =
-                    SubsetVmarMapsInfoWriter::<zx_info_maps_v1_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_maps_v1_t>();
-                process.get_aspace_maps(&mut writer, max)?
-            } else if topic == ZX_INFO_PROCESS_MAPS_V2 {
-                let mut writer =
-                    SubsetVmarMapsInfoWriter::<zx_info_maps_v2_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_maps_v2_t>();
-                process.get_aspace_maps(&mut writer, max)?
-            } else {
-                let mut writer =
-                    SubsetVmarMapsInfoWriter::<zx_info_maps_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_maps_t>();
-                process.get_aspace_maps(&mut writer, max)?
-            };
-            actual_avail_result(count, avail_count, actual, avail)
-        }
-        ZX_INFO_PROCESS_VMOS_V1
-        | ZX_INFO_PROCESS_VMOS_V2
-        | ZX_INFO_PROCESS_VMOS_V3
-        | ZX_INFO_PROCESS_VMOS => {
-            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
-                &up,
-                handle,
-                ZX_RIGHT_INSPECT,
-            )?;
-
-            let (count, avail_count) = if topic == ZX_INFO_PROCESS_VMOS_V1 {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_v1_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_v1_t>();
-                process.get_vmos(&mut writer, max)?
-            } else if topic == ZX_INFO_PROCESS_VMOS_V2 {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_v2_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_v2_t>();
-                process.get_vmos(&mut writer, max)?
-            } else if topic == ZX_INFO_PROCESS_VMOS_V3 {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_v3_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_v3_t>();
-                process.get_vmos(&mut writer, max)?
-            } else {
-                let mut writer = SubsetVmoInfoWriter::<zx_info_vmo_t>::new(buffer.reinterpret());
-                let max = buffer_size / core::mem::size_of::<zx_info_vmo_t>();
-                process.get_vmos(&mut writer, max)?
-            };
-            actual_avail_result(count, avail_count, actual, avail)
-        }
         ZX_INFO_VMO | ZX_INFO_VMO_V1 | ZX_INFO_VMO_V2 | ZX_INFO_VMO_V3 => {
             let (vmo, rights) =
                 up.handle_table().get_dispatcher_and_rights::<VmObjectDispatcher>(&up, handle)?;
             let info = vmo.get_vmo_info(rights);
-            match topic {
-                ZX_INFO_VMO_V1 => {
-                    let v1: zx_info_vmo_v1_t = vmo_info_to_version(&info);
-                    single_record_result(buffer, buffer_size, actual, avail, &v1)?;
-                }
-                ZX_INFO_VMO_V2 => {
-                    let v2: zx_info_vmo_v2_t = vmo_info_to_version(&info);
-                    single_record_result(buffer, buffer_size, actual, avail, &v2)?;
-                }
-                ZX_INFO_VMO_V3 => {
-                    let v3: zx_info_vmo_v3_t = vmo_info_to_version(&info);
-                    single_record_result(buffer, buffer_size, actual, avail, &v3)?;
-                }
-                _ => {
-                    single_record_result(buffer, buffer_size, actual, avail, &info)?;
-                }
-            }
-            Ok(())
+            let bytes = match topic {
+                ZX_INFO_VMO_V1 => vmo_info_version_bytes::<zx_info_vmo_v1_t>(&info),
+                ZX_INFO_VMO_V2 => vmo_info_version_bytes::<zx_info_vmo_v2_t>(&info),
+                ZX_INFO_VMO_V3 => vmo_info_version_bytes::<zx_info_vmo_v3_t>(&info),
+                _ => vmo_info_version_bytes::<zx_info_vmo_t>(&info),
+            };
+            single_record_bytes_result(buffer, buffer_size, actual, avail, bytes)
         }
         ZX_INFO_VMAR => single_record_info!(VmAddressRegionDispatcher, get_vmar_info),
-        ZX_INFO_VMAR_MAPS => {
-            let vmar = up.handle_table().get_dispatcher_with_rights::<VmAddressRegionDispatcher>(
-                &up,
-                handle,
-                ZX_RIGHT_INSPECT,
-            )?;
-
-            let mut writer = SubsetVmarMapsInfoWriter::<zx_info_maps_t>::new(buffer.reinterpret());
-            let max_records = buffer_size / core::mem::size_of::<zx_info_maps_t>();
-            let (actual_records, avail_records) =
-                get_vmar_maps(vmar.vmar(), &mut writer, max_records)?;
-
-            actual_avail_result(actual_records, avail_records, actual, avail)
-        }
         ZX_INFO_GUEST_STATS => {
             validate_ranged_resource(handle, ZX_RSRC_KIND_SYSTEM, ZX_RSRC_SYSTEM_INFO_BASE, 1)?;
 
@@ -711,14 +583,6 @@ pub fn sys_object_get_info(
         ZX_INFO_PROCESS_HANDLE_STATS => {
             single_record_info!(ProcessDispatcher, |process| get_handle_stats(&process)?)
         }
-        ZX_INFO_HANDLE_TABLE => {
-            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
-                &up,
-                handle,
-                ZX_RIGHT_INSPECT | ZX_RIGHT_MANAGE_PROCESS | ZX_RIGHT_MANAGE_THREAD,
-            )?;
-            get_handle_table_info(&process, buffer, buffer_size, actual, avail)
-        }
         ZX_INFO_SOCKET => single_record_info!(SocketDispatcher, get_info),
         ZX_INFO_JOB => single_record_info!(JobDispatcher, get_info),
         ZX_INFO_TIMER => single_record_info!(TimerDispatcher, get_info),
@@ -750,5 +614,155 @@ pub fn sys_object_get_info(
         ZX_INFO_CLOCK_MAPPED_SIZE => single_record_info!(ClockDispatcher, get_mapped_size?),
         ZX_INFO_INTERRUPT => single_record_info!(InterruptDispatcher, get_info),
         _ => Err(Status::NOT_SUPPORTED),
+    }
+}
+
+// actual is an optional return parameter for the number of records returned
+// avail is an optional return parameter for the number of records available
+//
+// Topics which return a fixed number of records will return ZX_ERR_BUFFER_TOO_SMALL
+// if there is not enough buffer space provided.
+// This allows for zx_object_get_info(handle, topic, &info, sizeof(info), NULL, NULL)
+#[syscall]
+pub fn sys_object_get_info(
+    handle: HandleValue,
+    topic: u32,
+    buffer: UserOutPtr<u8>,
+    buffer_size: usize,
+    actual: UserOutPtr<usize>,
+    avail: UserOutPtr<usize>,
+) -> Result<(), Status> {
+    ltracef!("handle {:?} topic {}\n", handle, topic);
+
+    match topic {
+        ZX_INFO_HANDLE_VALID => {
+            let up = ProcessDispatcher::get_current();
+            // This syscall + topic is excepted from the ZX_POL_BAD_HANDLE policy.
+            let _ = up
+                .handle_table()
+                .get_dispatcher_with_rights_no_policy_check::<Dispatcher>(handle, ZX_RIGHT_NONE)?;
+            Ok(())
+        }
+        ZX_INFO_HANDLE_BASIC => {
+            let up = ProcessDispatcher::get_current();
+            let (dispatcher, rights) =
+                up.handle_table().get_dispatcher_and_rights::<Dispatcher>(&up, handle)?;
+            let record = dispatcher.get_handle_info(rights);
+            single_record_result(buffer, buffer_size, actual, avail, &record)
+        }
+        ZX_INFO_PROCESS_THREADS => {
+            let up = ProcessDispatcher::get_current();
+            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
+                &up,
+                handle,
+                ZX_RIGHT_ENUMERATE,
+            )?;
+
+            // Getting the list of threads is inherently racy (unless the caller has already stopped
+            // all threads.
+            let threads = process.get_threads()?;
+
+            multi_record_result(buffer, buffer_size, actual, avail, &threads)
+        }
+        ZX_INFO_JOB_CHILDREN | ZX_INFO_JOB_PROCESSES => {
+            let up = ProcessDispatcher::get_current();
+            let job = up.handle_table().get_dispatcher_with_rights::<JobDispatcher>(
+                &up,
+                handle,
+                ZX_RIGHT_ENUMERATE,
+            )?;
+            // Don't recurse; we only want the job's direct children.
+            let max = buffer_size / core::mem::size_of::<zx_koid_t>();
+            let is_jobs = topic == ZX_INFO_JOB_CHILDREN;
+            let mut sje = SimpleJobEnumerator::new(buffer.reinterpret(), max, is_jobs);
+            if !job.enumerate_children(&mut sje) {
+                return Err(Status::INVALID_ARGS);
+            }
+            actual_avail_result(sje.get_count(), sje.get_avail(), actual, avail)?;
+            Ok(())
+        }
+        ZX_INFO_PROCESS_MAPS_V1 | ZX_INFO_PROCESS_MAPS_V2 | ZX_INFO_PROCESS_MAPS => {
+            let up = ProcessDispatcher::get_current();
+            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
+                &up,
+                handle,
+                ZX_RIGHT_INSPECT,
+            )?;
+
+            let (count, avail_count) = if topic == ZX_INFO_PROCESS_MAPS_V1 {
+                let mut writer =
+                    SubsetVmarMapsInfoWriter::<zx_info_maps_v1_t>::new(buffer.reinterpret());
+                let max = buffer_size / core::mem::size_of::<zx_info_maps_v1_t>();
+                process.get_aspace_maps(&mut writer, max)?
+            } else if topic == ZX_INFO_PROCESS_MAPS_V2 {
+                let mut writer =
+                    SubsetVmarMapsInfoWriter::<zx_info_maps_v2_t>::new(buffer.reinterpret());
+                let max = buffer_size / core::mem::size_of::<zx_info_maps_v2_t>();
+                process.get_aspace_maps(&mut writer, max)?
+            } else {
+                let mut writer =
+                    SubsetVmarMapsInfoWriter::<zx_info_maps_t>::new(buffer.reinterpret());
+                let max = buffer_size / core::mem::size_of::<zx_info_maps_t>();
+                process.get_aspace_maps(&mut writer, max)?
+            };
+            actual_avail_result(count, avail_count, actual, avail)
+        }
+        ZX_INFO_PROCESS_VMOS_V1
+        | ZX_INFO_PROCESS_VMOS_V2
+        | ZX_INFO_PROCESS_VMOS_V3
+        | ZX_INFO_PROCESS_VMOS => {
+            let up = ProcessDispatcher::get_current();
+            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
+                &up,
+                handle,
+                ZX_RIGHT_INSPECT,
+            )?;
+
+            let (mut writer, max) = match topic {
+                ZX_INFO_PROCESS_VMOS_V1 => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_v1_t>(buffer),
+                    buffer_size / zx_info_vmo_v1_t::RECORD_SIZE,
+                ),
+                ZX_INFO_PROCESS_VMOS_V2 => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_v2_t>(buffer),
+                    buffer_size / zx_info_vmo_v2_t::RECORD_SIZE,
+                ),
+                ZX_INFO_PROCESS_VMOS_V3 => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_v3_t>(buffer),
+                    buffer_size / zx_info_vmo_v3_t::RECORD_SIZE,
+                ),
+                _ => (
+                    SubsetVmoInfoWriter::new::<zx_info_vmo_t>(buffer),
+                    buffer_size / zx_info_vmo_t::RECORD_SIZE,
+                ),
+            };
+            let (count, avail_count) = process.get_vmos(&mut writer, max)?;
+            actual_avail_result(count, avail_count, actual, avail)
+        }
+        ZX_INFO_VMAR_MAPS => {
+            let up = ProcessDispatcher::get_current();
+            let vmar = up.handle_table().get_dispatcher_with_rights::<VmAddressRegionDispatcher>(
+                &up,
+                handle,
+                ZX_RIGHT_INSPECT,
+            )?;
+
+            let mut writer = SubsetVmarMapsInfoWriter::<zx_info_maps_t>::new(buffer.reinterpret());
+            let max_records = buffer_size / core::mem::size_of::<zx_info_maps_t>();
+            let (actual_records, avail_records) =
+                get_vmar_maps(vmar.vmar(), &mut writer, max_records)?;
+
+            actual_avail_result(actual_records, avail_records, actual, avail)
+        }
+        ZX_INFO_HANDLE_TABLE => {
+            let up = ProcessDispatcher::get_current();
+            let process = up.handle_table().get_dispatcher_with_rights::<ProcessDispatcher>(
+                &up,
+                handle,
+                ZX_RIGHT_INSPECT | ZX_RIGHT_MANAGE_PROCESS | ZX_RIGHT_MANAGE_THREAD,
+            )?;
+            get_handle_table_info(&process, buffer, buffer_size, actual, avail)
+        }
+        _ => get_object_info_other(handle, topic, buffer, buffer_size, actual, avail),
     }
 }

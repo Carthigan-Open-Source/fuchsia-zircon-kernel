@@ -21,7 +21,7 @@
 
 #include <ktl/enforce.h>
 
-void SetBootOptions(BootOptions& boot_opts, ktl::optional<EarlyBootZbi> zbi,
+void SetBootOptions(BootOptions* boot_opts, ktl::optional<EarlyBootZbi> zbi,
                     ktl::string_view legacy_cmdline) {
   if (zbi) {
     // Select UART configuration from a UART driver item in the ZBI.
@@ -29,7 +29,7 @@ void SetBootOptions(BootOptions& boot_opts, ktl::optional<EarlyBootZbi> zbi,
       if (header->type == ZBI_TYPE_KERNEL_DRIVER) {
         ktl::span payload = wrapped_payload.get();
         if (ktl::optional config = uart::all::Config<>::Match(*header, payload.data())) {
-          *rust_boot_options_serial_mut(&boot_opts) = *config;
+          *rust_boot_options_serial_mut(boot_opts) = *config;
         }
       }
     }
@@ -39,23 +39,25 @@ void SetBootOptions(BootOptions& boot_opts, ktl::optional<EarlyBootZbi> zbi,
     for (auto [header, wrapped_payload] : *zbi) {
       if (header->type == ZBI_TYPE_CMDLINE) {
         ktl::span payload = wrapped_payload.get();
-        boot_opts.SetMany({reinterpret_cast<const char*>(payload.data()), payload.size()});
+        rust_boot_options_set(boot_opts,
+                              const_cast<char*>(reinterpret_cast<const char*>(payload.data())),
+                              payload.size());
       }
     }
     zbi->ignore_error();
   }
 
   // At last the bootloader provided arguments trumps everything.
-  boot_opts.SetMany(legacy_cmdline);
+  rust_boot_options_set(boot_opts, const_cast<char*>(legacy_cmdline.data()), legacy_cmdline.size());
 }
 
-void SetBootOptionsWithoutEntropy(BootOptions& boot_opts, ktl::optional<EarlyBootZbi> zbi,
+void SetBootOptionsWithoutEntropy(BootOptions* boot_opts, ktl::optional<EarlyBootZbi> zbi,
                                   ktl::string_view legacy_cmdline) {
   SetBootOptions(boot_opts, ktl::move(zbi), legacy_cmdline);
   // Restore the entropy bits.
   // We only use boot-options parsing for kernel.serial and ignore the rest.
   // But it destructively scrubs the RedactedHex input so we have to undo that.
-  if (RedactedHex* entropy_mixin = rust_boot_options_entropy_mixin_mut(&boot_opts);
+  if (RedactedHex* entropy_mixin = rust_boot_options_entropy_mixin_mut(boot_opts);
       entropy_mixin->len > 0) {
     // BootOptions already parsed and redacted, so put it back.
     for (auto word : WordView(legacy_cmdline)) {

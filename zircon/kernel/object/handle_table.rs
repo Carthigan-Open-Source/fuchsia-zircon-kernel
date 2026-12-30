@@ -752,8 +752,8 @@ impl HandleTable {
         self.for_each_handle_batched_impl(&mut func)
     }
 
-    // Kept out of line and non-generic so the 1 KiB `Batch` buffer is emitted once and never
-    // hoisted under LTO into callers' prologues (such as `ProcessDispatcher::get_vmos` or
+    // Kept out of line and non-generic so the `Batch` buffer is emitted once and never hoisted
+    // under LTO into callers' prologues (such as `ProcessDispatcher::get_vmos` or
     // `get_handle_table_info`) across unrelated work or user-copy page faults.
     #[inline(never)]
     fn for_each_handle_batched_impl(
@@ -781,16 +781,17 @@ impl HandleTable {
             }
             // The smaller this value is, the more we'll acquire/release the handle table lock.  The
             // larger it is, the longer the duration we'll hold the lock.  This value also impacts
-            // the required stack size.
-            const MAX_BATCH_SIZE: usize = 64;
+            // the required stack size, which remains live while `func` runs (for example across
+            // user-copy page faults).
+            const MAX_BATCH_SIZE: usize = 16;
             // Option<Args> has the same 16-byte size as Args due to RefPtr's NonNull niche,
             // avoiding unsafe MaybeUninit while automatically dropping any remaining dispatchers
             // if func returns early with an error.
             type Batch = [Option<Args>; MAX_BATCH_SIZE];
             let mut batch: Batch = [const { None }; MAX_BATCH_SIZE];
 
-            // Don't use too much stack space.  The limit here is somewhat arbitrary.
-            zr::static_assert!(core::mem::size_of::<Batch>() <= 1024);
+            // Bound the stack footprint kept live across `func`.
+            zr::static_assert!(core::mem::size_of::<Batch>() <= 256);
 
             let mut count = 0;
 
@@ -947,7 +948,7 @@ mod tests {
         drop(ep1);
     }
 
-    /// Tests batched handle iteration with >64 handles.
+    /// Tests batched handle iteration across multiple batches.
     #[test]
     fn test_handle_table_for_each_handle_batched() {
         stack_pin_init!(let table = HandleTable::init());

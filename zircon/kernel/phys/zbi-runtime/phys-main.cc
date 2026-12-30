@@ -18,7 +18,7 @@
 #include <ktl/enforce.h>
 
 void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
-  BootOptions& boot_options = BootOptions::GetMut();
+  BootOptions* boot_options = rust_boot_options_get_mut();
 
   // Construct a view into our ZBI suitable for early data access while the
   // data cache is possibly off and dirty.
@@ -33,8 +33,8 @@ void CppPhysMain(void* zbi_ptr, arch::EarlyTicks ticks) {
   // Note we don't do this after parsing ZBI items and before parsing command
   // line options, because if kernel.serial overrode what the ZBI items said,
   // we shouldn't be sending output to the wrong UART in between.
-  gPhysStdout.set_uart(*rust_boot_options_serial(&boot_options));
-  gPhysStdout.set_verbosity(rust_boot_options_phys_verbose(&boot_options));
+  gPhysStdout.set_uart(*rust_boot_options_serial(boot_options));
+  gPhysStdout.set_verbosity(rust_boot_options_phys_verbose(boot_options));
 
   // Perform any architecture-specific set-up dependent on ZBI state.
   const ArchInitInfo init_info = ArchInitFromZbi(early_zbi);

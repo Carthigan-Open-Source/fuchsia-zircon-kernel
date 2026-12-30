@@ -51,7 +51,6 @@ import("//build/tools/bazel2gn/bazel_migration.gni")
 
 cc_test_executable("concurrent-test") {
   sources = [
-    "chainlock.cc",
     "copy.cc",
     "seqlock.cc",
   ]

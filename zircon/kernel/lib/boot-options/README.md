@@ -4,27 +4,23 @@ This library provides a single source of truth and centralized definition for
 all boot options that the kernel parses from the "kernel command line" passed
 via `ZBI_TYPE_CMDLINE`.
 
-See [`options.inc`](include/lib/boot-options/options.inc) for details on how to
-define a boot option.  All options are defined in that file or in an additional
-[`$cpu.inc` file](include/lib/boot-options/x86.inc) for architecture-specific
-options.  Each option must also be defined, and is documented, as a field of
-the Rust [`BootOptions` struct](src/lib.rs); the two definitions are checked
-against each other at build time.
+All options are defined and documented as fields of the Rust
+[`BootOptions` struct](src/lib.rs).
 
-## BootOptions class
+## BootOptions
 
-Code in the kernel uses the
-[`BootOptions` class](include/lib/boot-options/boot-options.h) to
-read boot option values.  Each option is a simple member held in the internal
-form of its type (`uint32_t`, `bool`, `enum Something`, etc.), so just
-accessing `BootOptions::Get().my_option` is all that's required.
+Rust code in the kernel accesses boot options directly via
+`boot_options::BootOptions::get()`.
 
-In ['physboot`](../../phys) startup, each `ZBI_TYPE_CMDLINE` item is fed to
-`BootOptions::Set` to parse any recognized options and update the members.
+C++ code (in `phys`) accesses the opaque [`BootOptions`
+pointer](include/lib/boot-options/boot-options.h) via `rust_boot_options_get()`
+/ `rust_boot_options_get_mut()` and reads or updates fields through the
+`rust_boot_options_*` FFI accessors defined in [`src/ffi.rs`](src/ffi.rs).
 
-`physboot` hands off the `BootOptions`
-structure to the kernel proper and that is the only means of accessing
-boot options inside the kernel.
+In [`physboot`](../../phys) startup, each `ZBI_TYPE_CMDLINE` item is fed to
+`rust_boot_options_set` to parse any recognized options and update the members.
+`physboot` hands off the `BootOptions` structure to the kernel proper and that
+is the only means of accessing boot options inside the kernel.
 
 To support this hand-off between `physboot` and the kernel proper, all data
 types used in `BootOptions` members are restricted to trivially-copyable data

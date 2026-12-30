@@ -18,7 +18,7 @@
 void CppPhysMain(void* bootloader_data, arch::EarlyTicks ticks) {
   gPhysStdout.set_uart(uart::qemu::kConfig);
 
-  *rust_boot_options_serial_mut(&BootOptions::GetMut()) = uart::qemu::kConfig;
+  *rust_boot_options_serial_mut(rust_boot_options_get_mut()) = uart::qemu::kConfig;
 
   // Early boot may have filled the screen with logs. Add a newline to
   // terminate any previous line, and another newline to leave a blank.

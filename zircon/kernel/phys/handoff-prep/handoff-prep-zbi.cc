@@ -27,7 +27,7 @@
 
 #include <ktl/enforce.h>
 
-void HandoffPrep::SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi, BootOptions& handoff_options) {
+void HandoffPrep::SummarizeMiscZbiItems(ktl::span<ktl::byte> zbi, BootOptions* handoff_options) {
   const size_t page_size = AddressSpace::PageSize();
   size_t zbi_size = zbi.size_bytes();
   handoff_->zbi =

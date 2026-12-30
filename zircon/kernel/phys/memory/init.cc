@@ -30,9 +30,9 @@ namespace {
 
 bool EnableMmu() {
 #if defined(__aarch64__)
-  return rust_boot_options_arm64_phys_mmu(&BootOptions::Get());
+  return rust_boot_options_arm64_phys_mmu(rust_boot_options_get());
 #elif defined(__riscv)
-  return rust_boot_options_riscv64_phys_mmu(&BootOptions::Get());
+  return rust_boot_options_riscv64_phys_mmu(rust_boot_options_get());
 #elif defined(__x86_64__)
   // x86-64 always has the MMU enabled.
   return true;
@@ -75,7 +75,7 @@ void InitMemoryFromRanges(ktl::span<memalloc::Range> ranges,
   // Now that memory is accounted for, truncate the address range before any
   // further allocations.
   memalloc::Pool& pool = Allocation::GetPool();
-  if (const uint64_t memory_limit_mb = rust_boot_options_memory_limit_mb(&BootOptions::Get());
+  if (const uint64_t memory_limit_mb = rust_boot_options_memory_limit_mb(rust_boot_options_get());
       memory_limit_mb > 0) {
     constexpr uint64_t kBytesPerMib = 0x100'000;
     uint64_t limit_mb =

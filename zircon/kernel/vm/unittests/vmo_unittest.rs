@@ -3598,6 +3598,357 @@ mod vmo_rs {
         let _ = pages;
     }
 
+    /// Tests `hint_range(DontNeed)` on mapped and accessed pages.
+    #[test]
+    fn vmo_dont_need_mapped_accessed_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let query = |mapping: &UserMemory, page_idx: usize| {
+            let vaddr = mapping.base() + page_idx * PAGE_SIZE_USIZE;
+            mapping.aspace().arch_aspace().query(vaddr).map(|_| ())
+        };
+        let touch = |mapping: &UserMemory, page_idx: usize| {
+            mapping.get::<u8>(page_idx * PAGE_SIZE_USIZE).map(|_| ())
+        };
+        let verify_reaccess_protects_from_eviction =
+            subtest!(|root: &VmObjectPaged,
+                      hint_target: &dyn VmObjectInterface,
+                      mapping: &UserMemory| {
+                let [page] = unwrap_ok!(supply_pager_vmo_pages::<1>(root, 0));
+                assert_ok!(touch(mapping, 0));
+                assert_ok!(hint_target.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+                expect_err!(query(mapping, 0), Status::NOT_FOUND);
+                // SAFETY: `page` is attached to `root` and the VM scanner is disabled.
+                expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(page) });
+
+                assert_ok!(touch(mapping, 0));
+                expect_ok!(query(mapping, 0));
+                // TODO(https://fxbug.dev/412464435): On riscv64, unmap does not yet harvest
+                // accessed bits and page faults disable `mark_accessed`, so reclamation evicts the
+                // page instead of observing the post-hint access.
+                if !cfg!(target_arch = "riscv64") {
+                    let cow_pages = unwrap_some!(root.debug_get_cow_pages());
+                    // SAFETY: `compressor` is `None`, and no conflicting locks or
+                    // `ChainLockTransaction` are held in this blockable test thread.
+                    let reclaimed = unsafe {
+                        cow_pages.reclaim_page(page, 0, EvictionAction::FollowHint, None)
+                    };
+                    assert_true!(reclaimed == Err(VmCowReclaimFailure::EvictAccessed));
+                    // SAFETY: `page` is attached to `root` and the VM scanner is disabled.
+                    expect_false!(unsafe {
+                        pmm::page_queues().debug_page_is_reclaim_isolate(page)
+                    });
+                    // SAFETY: `page` is attached to `root` and the VM scanner is disabled.
+                    let queue =
+                        unwrap_some!(unsafe { pmm::page_queues().debug_page_is_reclaim(page) });
+                    expect_eq!(0, queue);
+                }
+            });
+
+        // 1. Root VMO mapped and accessed before `DontNeed` is unmapped and reclaimable.
+        let (vmo, [page]) = unwrap_ok!(make_committed_pager_vmo::<1>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        let mapping = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            0,
+            0
+        ));
+        assert_ok!(touch(&mapping, 0));
+        expect_ok!(query(&mapping, 0));
+
+        assert_ok!(vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+        expect_err!(query(&mapping, 0), Status::NOT_FOUND);
+        // SAFETY: `page` is attached to `vmo` and the VM scanner is disabled.
+        expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(page) });
+
+        let cow_pages = unwrap_some!(vmo.debug_get_cow_pages());
+        // SAFETY: `compressor` is `None`, and no conflicting locks or `ChainLockTransaction` are
+        // held in this blockable test thread.
+        let reclaimed =
+            unsafe { cow_pages.reclaim_page(page, 0, EvictionAction::FollowHint, None) };
+        expect_true!(reclaimed.is_ok());
+        if let Ok(success) = reclaimed {
+            expect_eq!(1, success.num_pages + success.num_loaned_pages);
+        }
+        expect_true!(AttributionCounts::zero() == vmo.get_attributed_memory_in_range(0, PAGE_SIZE));
+
+        // 2. Accessing a mapped page after `DontNeed` faults and protects it from eviction.
+        expect_true!(verify_reaccess_protects_from_eviction(&vmo, &*vmo, &mapping));
+
+        // 3. Mixed clean, dirty, and pinned root pages: pinned pages remain mapped, and only
+        // clean, unpinned pages are isolated and reclaimed.
+        {
+            let (mixed_vmo, mixed_pages) = unwrap_ok!(make_committed_pager_vmo::<5>(
+                /*trap_dirty=*/ true, /*resizable=*/ false
+            ));
+            assert_ok!(mixed_vmo.dirty_pages(PAGE_SIZE, PAGE_SIZE));
+            let _pinned = unwrap_ok!(PinnedVmObject::create(
+                VmObjectPaged::into_vm_object(mixed_vmo.clone()),
+                3 * PAGE_SIZE,
+                PAGE_SIZE,
+                false,
+            ));
+            let mixed_mapping = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(mixed_vmo.clone()),
+                0,
+                0
+            ));
+            for i in 0..5 {
+                assert_ok!(touch(&mixed_mapping, i));
+                expect_ok!(query(&mixed_mapping, i));
+            }
+
+            assert_ok!(mixed_vmo.hint_range(0, 5 * PAGE_SIZE, EvictionHint::DontNeed));
+            for i in [0, 2, 4] {
+                expect_err!(query(&mixed_mapping, i), Status::NOT_FOUND);
+                // SAFETY: `mixed_pages[i]` is attached to `mixed_vmo` and scanner is disabled.
+                expect_true!(unsafe {
+                    pmm::page_queues().debug_page_is_reclaim_isolate(mixed_pages[i])
+                });
+            }
+            expect_ok!(query(&mixed_mapping, 3));
+            for i in [1, 3] {
+                // SAFETY: `mixed_pages[i]` is attached to `mixed_vmo` and scanner is disabled.
+                expect_false!(unsafe {
+                    pmm::page_queues().debug_page_is_reclaim_isolate(mixed_pages[i])
+                });
+            }
+
+            let mixed_cow = unwrap_some!(mixed_vmo.debug_get_cow_pages());
+            // SAFETY: `compressor` is `None`, and no conflicting locks or `ChainLockTransaction`
+            // are held in this blockable test thread.
+            let reclaimed = unsafe {
+                mixed_cow.reclaim_page(mixed_pages[0], 0, EvictionAction::FollowHint, None)
+            };
+            expect_true!(reclaimed.is_ok());
+            if let Ok(success) = reclaimed {
+                expect_eq!(3, success.num_pages + success.num_loaned_pages);
+            }
+            for i in [0, 2, 4] {
+                expect_true!(mixed_vmo.debug_get_page(i as u64 * PAGE_SIZE).is_none());
+            }
+            for i in [1, 3] {
+                expect_true!(mixed_vmo.debug_get_page(i as u64 * PAGE_SIZE).is_some());
+            }
+        }
+
+        // 4. COW clone with forked pages 1 and 3: hinting `DontNeed` across all 4 pages via the
+        // clone unmaps and isolates root pages 0 and 2 across both mappings while keeping root
+        // pages 1 and 3 (hidden by the clone's forks) out of isolate and un-reclaimed.
+        let (root_vmo, root_pages) = unwrap_ok!(make_committed_pager_vmo::<4>(
+            /*trap_dirty=*/ false, /*resizable=*/ false
+        ));
+        let root_cow = unwrap_some!(root_vmo.debug_get_cow_pages());
+        let root_mapping = unwrap_some!(UserMemory::create_from_vmo(
+            VmObjectPaged::into_vm_object(root_vmo.clone()),
+            0,
+            0
+        ));
+        let clone = unwrap_ok!(root_vmo.create_clone(
+            Resizability::NonResizable,
+            SnapshotType::OnWrite,
+            0,
+            4 * PAGE_SIZE,
+            true,
+        ));
+        assert_ok!(clone.commit_range(PAGE_SIZE, PAGE_SIZE));
+        assert_ok!(clone.commit_range(3 * PAGE_SIZE, PAGE_SIZE));
+        let clone_mapping = unwrap_some!(UserMemory::create_from_vmo(clone.clone(), 0, 0));
+        for i in 0..4 {
+            assert_ok!(touch(&root_mapping, i));
+            assert_ok!(touch(&clone_mapping, i));
+            expect_ok!(query(&root_mapping, i));
+            expect_ok!(query(&clone_mapping, i));
+        }
+
+        assert_ok!(clone.hint_range(0, 4 * PAGE_SIZE, EvictionHint::DontNeed));
+        for i in [0, 2] {
+            expect_err!(query(&root_mapping, i), Status::NOT_FOUND);
+            expect_err!(query(&clone_mapping, i), Status::NOT_FOUND);
+            // SAFETY: `root_pages[i]` is attached to `root_vmo` and the scanner is disabled.
+            expect_true!(unsafe {
+                pmm::page_queues().debug_page_is_reclaim_isolate(root_pages[i])
+            });
+        }
+        for i in [1, 3] {
+            // SAFETY: `root_pages[i]` is attached to `root_vmo` and the scanner is disabled.
+            expect_false!(unsafe {
+                pmm::page_queues().debug_page_is_reclaim_isolate(root_pages[i])
+            });
+        }
+        expect_ok!(query(&clone_mapping, 3));
+
+        // SAFETY: `compressor` is `None`, and no conflicting locks or `ChainLockTransaction` are
+        // held in this blockable test thread.
+        let reclaimed =
+            unsafe { root_cow.reclaim_page(root_pages[0], 0, EvictionAction::FollowHint, None) };
+        expect_true!(reclaimed.is_ok());
+        if let Ok(success) = reclaimed {
+            expect_eq!(2, success.num_pages + success.num_loaned_pages);
+        }
+        expect_true!(root_vmo.debug_get_page(0).is_none());
+        expect_true!(root_vmo.debug_get_page(PAGE_SIZE).is_some());
+        expect_true!(root_vmo.debug_get_page(2 * PAGE_SIZE).is_none());
+        expect_true!(root_vmo.debug_get_page(3 * PAGE_SIZE).is_some());
+
+        // 5. Re-accessing a root page after a clone's `DontNeed` hint protects it from eviction.
+        expect_true!(verify_reaccess_protects_from_eviction(&root_vmo, &*clone, &root_mapping));
+
+        // 6. Clone at a non-zero parent offset translates root offsets properly when unmapping.
+        {
+            let (offset_root, offset_pages) = unwrap_ok!(make_committed_pager_vmo::<2>(
+                /*trap_dirty=*/ false, /*resizable=*/ false
+            ));
+            let offset_cow = unwrap_some!(offset_root.debug_get_cow_pages());
+            let offset_root_mapping = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(offset_root.clone()),
+                0,
+                0
+            ));
+            let offset_clone = unwrap_ok!(offset_root.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::OnWrite,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                true,
+            ));
+            let offset_mapping =
+                unwrap_some!(UserMemory::create_from_vmo(offset_clone.clone(), 0, 0));
+            assert_ok!(touch(&offset_root_mapping, 1));
+            assert_ok!(touch(&offset_mapping, 0));
+            assert_ok!(offset_clone.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+            expect_err!(query(&offset_root_mapping, 1), Status::NOT_FOUND);
+            expect_err!(query(&offset_mapping, 0), Status::NOT_FOUND);
+            // SAFETY: `compressor` is `None`, and no conflicting locks or `ChainLockTransaction`
+            // are held in this blockable test thread.
+            let reclaimed = unsafe {
+                offset_cow.reclaim_page(
+                    offset_pages[1],
+                    PAGE_SIZE,
+                    EvictionAction::FollowHint,
+                    None,
+                )
+            };
+            expect_true!(reclaimed.is_ok());
+            if let Ok(success) = reclaimed {
+                expect_eq!(1, success.num_pages + success.num_loaned_pages);
+            }
+        }
+
+        // 7. Clone hint clamps to `parent_limit` so root pages past `parent_limit` stay mapped.
+        {
+            let (resized_vmo, resized_pages) = unwrap_ok!(make_committed_pager_vmo::<2>(
+                /*trap_dirty=*/ false, /*resizable=*/ true
+            ));
+            let resized_clone = unwrap_ok!(resized_vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::OnWrite,
+                0,
+                2 * PAGE_SIZE,
+                true,
+            ));
+            assert_ok!(resized_vmo.resize(PAGE_SIZE));
+            assert_ok!(resized_vmo.resize(2 * PAGE_SIZE));
+            assert_ok!(resized_vmo.commit_range(PAGE_SIZE, PAGE_SIZE));
+            // `resize` inserts a dirty zero interval past the shrunk size; clean `new_page1` via
+            // writeback so non-isolation below exercises `parent_limit` clamping rather than the
+            // dirty-page skip.
+            assert_ok!(resized_vmo.writeback_begin(PAGE_SIZE, PAGE_SIZE, false));
+            assert_ok!(resized_vmo.writeback_end(PAGE_SIZE, PAGE_SIZE));
+            let new_page1 = unwrap_some!(resized_vmo.debug_get_page(PAGE_SIZE));
+            // SAFETY: `new_page1` is attached to `resized_vmo` and the scanner is disabled.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_reclaim(new_page1) }.is_some());
+            let resized_root_mapping = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(resized_vmo.clone()),
+                0,
+                0
+            ));
+            assert_ok!(touch(&resized_root_mapping, 0));
+            assert_ok!(touch(&resized_root_mapping, 1));
+
+            // Hinting strictly past `parent_limit` does nothing on root.
+            assert_ok!(resized_clone.hint_range(PAGE_SIZE, PAGE_SIZE, EvictionHint::DontNeed));
+            expect_ok!(query(&resized_root_mapping, 0));
+            expect_ok!(query(&resized_root_mapping, 1));
+
+            // Hinting across `parent_limit` unmaps and isolates only page 0, leaving page 1 mapped.
+            assert_ok!(resized_clone.hint_range(0, 2 * PAGE_SIZE, EvictionHint::DontNeed));
+            expect_err!(query(&resized_root_mapping, 0), Status::NOT_FOUND);
+            expect_ok!(query(&resized_root_mapping, 1));
+            // SAFETY: `resized_pages[0]` and `new_page1` are attached to `resized_vmo` and the
+            // scanner is disabled.
+            expect_true!(unsafe {
+                pmm::page_queues().debug_page_is_reclaim_isolate(resized_pages[0])
+            });
+            // SAFETY: `new_page1` is attached to `resized_vmo` and the scanner is disabled.
+            expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(new_page1) });
+        }
+
+        // 8. High-priority root VMO: `DontNeed` on either the root or a clone skips unmapping and
+        // leaves pages in the high-priority queue (while out-of-range hints still fail).
+        {
+            let (hp_vmo, [hp_page]) = unwrap_ok!(make_committed_pager_vmo::<1>(
+                /*trap_dirty=*/ false, /*resizable=*/ false
+            ));
+            let hp_clone = unwrap_ok!(hp_vmo.create_clone(
+                Resizability::NonResizable,
+                SnapshotType::OnWrite,
+                0,
+                PAGE_SIZE,
+                true,
+            ));
+            const ADD_HIGH_PRIORITY: NonZeroI64 = NonZeroI64::new(1).unwrap();
+            const REMOVE_HIGH_PRIORITY: NonZeroI64 = NonZeroI64::new(-1).unwrap();
+            change_vmo_high_priority_count(&hp_vmo, ADD_HIGH_PRIORITY);
+            let _hp_cleanup = DropGuard::new(hp_vmo.clone(), |vmo| {
+                change_vmo_high_priority_count(&vmo, REMOVE_HIGH_PRIORITY);
+            });
+
+            let hp_root_mapping = unwrap_some!(UserMemory::create_from_vmo(
+                VmObjectPaged::into_vm_object(hp_vmo.clone()),
+                0,
+                0
+            ));
+            let hp_clone_mapping =
+                unwrap_some!(UserMemory::create_from_vmo(hp_clone.clone(), 0, 0));
+            assert_ok!(touch(&hp_root_mapping, 0));
+            assert_ok!(touch(&hp_clone_mapping, 0));
+            expect_ok!(query(&hp_root_mapping, 0));
+            expect_ok!(query(&hp_clone_mapping, 0));
+
+            // Out-of-range hints still return `OUT_OF_RANGE` even when high-priority.
+            expect_err!(
+                hp_vmo.hint_range(PAGE_SIZE, PAGE_SIZE, EvictionHint::DontNeed),
+                Status::OUT_OF_RANGE
+            );
+            expect_err!(
+                hp_clone.hint_range(PAGE_SIZE, PAGE_SIZE, EvictionHint::DontNeed),
+                Status::OUT_OF_RANGE
+            );
+
+            // Hinting via the high-priority root leaves both mappings intact and the page in
+            // `HIGH_PRIORITY`.
+            assert_ok!(hp_vmo.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+            expect_ok!(query(&hp_root_mapping, 0));
+            expect_ok!(query(&hp_clone_mapping, 0));
+            // SAFETY: `hp_page` is attached to `hp_vmo` and the scanner is disabled.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_high_priority(hp_page) });
+            // SAFETY: `hp_page` is attached to `hp_vmo` and the scanner is disabled.
+            expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(hp_page) });
+
+            // Hinting via a non-high-priority clone of the high-priority root also leaves both
+            // mappings intact and the page in `HIGH_PRIORITY`.
+            assert_ok!(hp_clone.hint_range(0, PAGE_SIZE, EvictionHint::DontNeed));
+            expect_ok!(query(&hp_root_mapping, 0));
+            expect_ok!(query(&hp_clone_mapping, 0));
+            // SAFETY: `hp_page` is attached to `hp_vmo` and the scanner is disabled.
+            expect_true!(unsafe { pmm::page_queues().debug_page_is_high_priority(hp_page) });
+            // SAFETY: `hp_page` is attached to `hp_vmo` and the scanner is disabled.
+            expect_false!(unsafe { pmm::page_queues().debug_page_is_reclaim_isolate(hp_page) });
+        }
+    }
+
     /// Tests `hint_range(AlwaysNeed)` evicts loaned pages.
     #[test]
     fn vmo_always_need_evicts_loaned_test() {

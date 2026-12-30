@@ -2018,6 +2018,41 @@ mod aspace_rs {
         expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
     }
 
+    /// Tests `OFFSET_IS_UPPER_LIMIT` in a VMAR that ends at the top of the address space.
+    #[test]
+    fn vmar_upper_limit_top_of_address_space_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let size = 8 * PAGE_SIZE_USIZE;
+        let (sub_vmar, base) = unwrap_some!(reserve_kernel_aspace_top(size));
+        expect_eq!(base.wrapping_add(size), 0);
+        // Destroy the sub-VMAR and its mappings, also if an assert below fails.
+        let sub_vmar = DropGuard::new(sub_vmar, |sub_vmar| {
+            let _ = sub_vmar.destroy();
+        });
+
+        // The VMO has no pages, and the mapping never maps any, so only the VMAR bookkeeping runs.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, size as u64));
+        // An upper limit at the end of the VMAR allows a mapping of the whole VMAR, up to its last
+        // page.
+        let mapping = unwrap_ok!(sub_vmar.create_vm_mapping_no_overwrite(
+            size,
+            size,
+            0,
+            vmar::flag::OFFSET_IS_UPPER_LIMIT
+                | vmar::flag::DEBUG_DYNAMIC_KERNEL_MAPPING
+                | vmar::flag::CAN_RWX_FLAGS,
+            VmObjectPaged::into_vm_object(vmo),
+            0,
+            ARCH_RW_FLAGS,
+        ))
+        .mapping;
+        expect_eq!(mapping.base().0, base);
+        expect_eq!(mapping.size(), size);
+
+        expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
+    }
+
     /// Returns the read, write and execute permissions of the page at `va` in `mapping`.
     fn page_perms(mapping: &VmMapping, va: usize) -> ArchMmuFlags {
         lock!(let guard = mapping.lock().lock());

@@ -48,7 +48,7 @@ ArchInitInfo ArmPsciSetup(const zbi_dcfg_arm_psci_driver_t* cfg) {
 
   const uint64_t* reset_args = nullptr;
   const Arm64PhysPsciReset psci_reset =
-      rust_boot_options_arm64_phys_psci_reset(&BootOptions::Get());
+      rust_boot_options_arm64_phys_psci_reset(rust_boot_options_get());
   switch (psci_reset) {
     case Arm64PhysPsciReset::kDisabled:
       info.smccc_disabled = true;

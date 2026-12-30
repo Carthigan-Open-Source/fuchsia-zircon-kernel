@@ -12,7 +12,6 @@ package(default_applicable_licenses = ["//:license"])
 fx_cc_test_binary(
     name = "concurrent-test",
     srcs = [
-        "chainlock.cc",
         "copy.cc",
         "seqlock.cc",
     ],

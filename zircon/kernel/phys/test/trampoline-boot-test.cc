@@ -266,7 +266,7 @@ uint64_t GetRandomSeed(auto& zbi) {
   }
 
   // Otherwise use the command-line data if available.
-  if (const RedactedHex* entropy_mixin = rust_boot_options_entropy_mixin(&BootOptions::Get());
+  if (const RedactedHex* entropy_mixin = rust_boot_options_entropy_mixin(rust_boot_options_get());
       entropy_mixin->len > 0) {
     return ParseHex(
         ktl::string_view{entropy_mixin->c_str(), ktl::min<size_t>(16, entropy_mixin->len)});

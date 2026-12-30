@@ -4,15 +4,7 @@
 // license that can be found in the LICENSE file or at
 // https://opensource.org/licenses/MIT
 
-//! Rust definitions of the C++ `BootOptions` struct and its member types.
-//!
-//! These are spelled out by hand and must be kept in sync with the C++
-//! definitions under `include/lib/boot-options/`. Each is annotated with
-//! `#[check_cpp_layout]`, which statically asserts that its layout is that of the
-//! bindgen-generated definition of the C++ type.
-//!
-//! TODO(https://fxbug.dev/576429247): Remove layout checks once the Rust is the
-//! source of truth.
+//! The kernel's `BootOptions` struct and its member types.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -27,16 +19,11 @@ pub use x86::*;
 
 use core::{fmt, mem};
 
-use boot_options_bindings as bindings;
-use boot_options_macro::{boot_options, check_cpp_layout};
+use boot_options_macro::boot_options;
 
 /// The kernel's boot options. The doc comment of each field is the
 /// documentation of its option, from which `//docs/gen/boot-options.md` is
 /// generated.
-///
-/// The fields are in one-to-one correspondence with those of the C++
-/// `BootOptions`, which are defined by `include/lib/boot-options/options.inc`
-/// and the architecture-specific `.inc` files beside it.
 ///
 /// Each field is annotated with `#[option($name (, default = $val)?)]`, which
 /// gives the name of the option as spelled on the kernel command line and its
@@ -86,7 +73,6 @@ use boot_options_macro::{boot_options, check_cpp_layout};
 /// impl serde::Serialize for BootOptions { ... }
 /// ```
 #[boot_options]
-#[check_cpp_layout]
 #[repr(C)]
 #[derive(Debug, Eq, PartialEq)]
 pub struct BootOptions {
@@ -1654,10 +1640,9 @@ impl BootOptions {
         let options = boot_options_extern_storage_mut();
         // SAFETY: Whoever defines `boot_options_extern_storage_mut()`
         // guarantees that the pointer is non-null and aligned, and points to
-        // a fully initialized `BootOptions` (the layout being that of C++, as
-        // asserted above, and each field holding a valid value of its type),
-        // and the caller guarantees that access through the reference is
-        // exclusive.
+        // a fully initialized `BootOptions` (each field holding a valid value
+        // of its type), and the caller guarantees that access through the
+        // reference is exclusive.
         unsafe { options.as_mut_unchecked() }
     }
 }

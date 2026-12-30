@@ -7,10 +7,9 @@
 //! The types of x86-specific boot options, which are defined on all
 //! architectures.
 
-use boot_options_macro::{check_cpp_layout, option_enum};
+use boot_options_macro::option_enum;
 
 /// See `kernel.x86.hwp_policy`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,7 +38,6 @@ pub enum IntelHwpPolicy {
 }
 
 /// See `kernel.x86.wallclock`.
-#[check_cpp_layout]
 #[option_enum]
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

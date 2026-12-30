@@ -4,24 +4,7 @@
 # license that can be found in the LICENSE file or at
 # https://opensource.org/licenses/MIT
 
-if (is_kernel) {
-  source_set("kernel-tests") {
-    testonly = true
-    sources = [ "kernel-tests.cc" ]
-
-    deps = [
-      "//zircon/kernel/lib/boot-options",
-      "//zircon/kernel/lib/ktl",
-      "//zircon/kernel/lib/unittest",
-      "//zircon/system/ulib/fbl",
-    ]
-  }
-
-  group("phys-tests") {
-    testonly = true
-    deps = [ ":kernel-tests" ]
-  }
-} else {
+if (!is_kernel) {
   import("//build/dist/resource.gni")
   import("//build/fuzz.gni")
   import("//build/rust/rustc_fuzzer.gni")

@@ -1255,7 +1255,9 @@ impl VmAddressRegion {
             } else {
                 // If we're not mapping to a specific place, search for an opening.
                 let upper_bound = if is_upper_bound {
-                    VAddr(self.base().0.wrapping_add(offset))
+                    // This only overflows at 2^64 when `offset == self.size()`, where
+                    // `usize::MAX` acts as the unbounded sentinel in `SpotSearch`.
+                    VAddr(self.base().0.saturating_add(offset))
                 } else {
                     VAddr(usize::MAX)
                 };

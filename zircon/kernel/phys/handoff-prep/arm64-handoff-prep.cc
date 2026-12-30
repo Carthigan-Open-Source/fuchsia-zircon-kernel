@@ -128,7 +128,7 @@ Arm64AlternateVbar AutoAlternateVbar(const ArchInitInfo& init_info) {
 }
 
 Arm64AlternateVbar GetAlternateVbar(const ArchInitInfo& init_info) {
-  const Arm64AlternateVbar vbar = rust_boot_options_arm64_alternate_vbar(&BootOptions::Get());
+  const Arm64AlternateVbar vbar = rust_boot_options_arm64_alternate_vbar(rust_boot_options_get());
   if (vbar == Arm64AlternateVbar::kAuto) {
     return AutoAlternateVbar(init_info);
   }
@@ -150,7 +150,7 @@ Arm64Atomics AutoAtomics() {
 }
 
 Arm64Atomics UseAtomics() {
-  Arm64Atomics choice = rust_boot_options_arm64_atomics(&BootOptions::Get());
+  Arm64Atomics choice = rust_boot_options_arm64_atomics(rust_boot_options_get());
   switch (choice) {
     case Arm64Atomics::kAuto:
       return AutoAtomics();

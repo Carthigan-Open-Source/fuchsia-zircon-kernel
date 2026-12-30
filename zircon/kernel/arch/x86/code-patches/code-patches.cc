@@ -38,7 +38,7 @@ bool ArchPatchCode(code_patching::Patcher& patcher, const ArchPatchInfo& patch_i
       // `nop` out the mitigation if the bug is not present, if we could not
       // mitigate it even if it was, or if we generally want mitigations off.
       const bool present = arch::HasX86SwapgsBug(cpuid);
-      if (!present || rust_boot_options_x86_disable_spec_mitigations(&BootOptions::Get())) {
+      if (!present || rust_boot_options_x86_disable_spec_mitigations(rust_boot_options_get())) {
         patcher.NopFill(insns);
         ktl::string_view qualifier = !present ? "bug not present"sv : "all mitigations disabled"sv;
         print({"swapgs bug mitigation disabled (", qualifier, ")"});
@@ -53,7 +53,7 @@ bool ArchPatchCode(code_patching::Patcher& patcher, const ArchPatchInfo& patch_i
       const bool present = arch::HasX86MdsTaaBugs(cpuid, msr);
       const bool can_mitigate = arch::CanMitigateX86MdsTaaBugs(cpuid);
       if (!present || !can_mitigate ||
-          rust_boot_options_x86_disable_spec_mitigations(&BootOptions::Get())) {
+          rust_boot_options_x86_disable_spec_mitigations(rust_boot_options_get())) {
         patcher.NopFill(insns);
         ktl::string_view qualifier = !present        ? "bug not present"
                                      : !can_mitigate ? "unable to mitigate"

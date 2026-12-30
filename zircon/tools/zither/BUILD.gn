@@ -19,6 +19,7 @@ group("tests") {
   deps = [
     # basic unit tests
     ":zither-unittests($host_toolchain)",
+    ":zither_cmd_test($host_toolchain)",
     "backends/kernel:kernel_test($host_toolchain)",
     "backends/zxgen_curry:zxgen_curry_test($host_toolchain)",
 
@@ -843,6 +844,13 @@ if (is_host) {
   fidlgentest_go_test("zither-unittests") {
     sources = [ "zither_ir_test.go" ]
     embed = [ ":common" ]
+    deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
+  }
+}
+if (is_host) {
+  go_test("zither_cmd_test") {
+    sources = [ "cmd/main_test.go" ]
+    embed = [ ":main" ]
     deps = [ "//third_party/golibs:github.com/google/go-cmp/cmp" ]
   }
 }

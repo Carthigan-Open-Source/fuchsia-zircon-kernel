@@ -10,7 +10,6 @@ import("//build/rust/rustc_binary.gni")
 import("//build/rust/rustc_library.gni")
 import("//build/testing/golden_files.gni")
 import("//build/toolchain/toolchain_environment.gni")
-import("//zircon/kernel/kernel_bindgen_crate.gni")
 import("//zircon/kernel/kernel_rust_mod.gni")
 
 if (current_toolchain == default_toolchain) {
@@ -69,7 +68,14 @@ static_library("boot-options") {
 }
 
 library_headers("headers") {
-  headers = []
+  headers = [
+    "lib/boot-options/arm64.h",
+    "lib/boot-options/boot-options.h",
+    "lib/boot-options/riscv64.h",
+    "lib/boot-options/types.h",
+    "lib/boot-options/word-view.h",
+    "lib/boot-options/x86.h",
+  ]
   public_deps = [
     "//src/lib/stdbind:headers",
     "//zircon/system/ulib/uart:headers",
@@ -77,81 +83,6 @@ library_headers("headers") {
   if (is_kernel) {
     public_deps += [ "//zircon/kernel/lib/ktl:headers" ]
   }
-}
-
-kernel_bindgen_crate("boot-options-bindings") {
-  visibility = [ ":*" ]
-
-  notice_year = "2026"
-
-  cpp = true
-  headers = [ "include/lib/boot-options/boot-options.h" ]
-  non_rust_deps = [ ":headers" ]
-  deps = [ "//src/lib/stdbind:stdbind-rs" ]
-
-  # The layout of BootOptions is compilation-dependent and very load-bearing,
-  # so these tests represent an important regression stop against drift.
-  layout_tests = true
-
-  # It's a big struct and so explicit padding can make it difficult to inspect.
-  explicit_padding = false
-
-  # No functions needed at this time.
-  function_blocklist = [ ".*" ]
-
-  # The arch-specific option types are defined on all architectures, but are
-  # only reachable from BootOptions on their own.
-  type_allowlist = [
-    "Arm64AlternateVbar",
-    "Arm64Atomics",
-    "Arm64PhysPsciReset",
-    "BootOptions",
-    "IntelHwpPolicy",
-    "X86WallclockType",
-  ]
-  type_blocklist = [
-    "BootOptions_WordResult",  # Not needed.
-    "stdbind::optional(_.*)?",  # Ready-made bindings swapped in instead
-    "AutoOr",  # Aliased in raw_lines.
-  ]
-
-  opaque_types = [
-    # On the host, this is a libc struct with fields that are not snake-case.
-    "FILE",
-    "_IO_FILE",
-    "std::.*",
-    "uart::.*",
-  ]
-
-  # Always better.
-  rustified_enum = [ ".*" ]
-
-  expect_lints = [
-    "non_camel_case_types",
-    "non_upper_case_globals",
-  ]
-
-  raw_lines = [
-    "#![no_std]",
-    "use stdbind::Optional as stdbind_optional;",
-    "",
-    "pub type AutoOr<T> = stdbind::Optional<T>;",
-  ]
-
-  replacements = [
-    # A more convenient representation of SmallString.
-    [
-      "pub type SmallString = __BindgenOpaqueArray<\\[u8; ([0-9]+)usize\\]>",
-      "pub type SmallString = [u8; \\1]",
-    ],
-
-    # Drop "k" prefixes since that's a C++-ism that doesn't help with
-    # readability on the Rust side.
-    [
-      "\bk([A-Z0-9])",
-      "\\1",
-    ],
-  ]
 }
 
 rustc_library("boot-options-rs") {
@@ -166,7 +97,6 @@ rustc_library("boot-options-rs") {
     "src/x86.rs",
   ]
   deps = [
-    ":boot-options-bindings",
     "//src/lib/stdbind:stdbind-rs",
     "//src/lib/zr",
     "//zircon/kernel/lib/debug",
@@ -234,12 +164,10 @@ group("tests") {
 
 group("kernel-tests") {
   testonly = true
-  deps = [ "tests:kernel-tests" ]
 }
 
 group("phys-tests") {
   testonly = true
-  deps = [ "tests:phys-tests" ]
 }
 
 group("boot_tests") {
