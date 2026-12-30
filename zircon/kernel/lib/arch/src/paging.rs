@@ -534,6 +534,35 @@ impl<S, R: fmt::Debug> fmt::Debug for PageTableWalk<S, R> {
     }
 }
 
+/// The physical extent of a mapped page returned as part of [`QueryResult`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MappedPage {
+    /// The base physical address of the mapped page.
+    pub paddr: u64,
+    /// The size in bytes of the mapped page.
+    pub size: u64,
+}
+
+/// The page information associated with a mapped virtual address, returned by
+/// [`Paging::query`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueryResult {
+    /// The physical address to which the queried virtual address is mapped.
+    pub paddr: u64,
+    /// The page in which the queried virtual address is mapped.
+    pub page: MappedPage,
+    /// The access permissions of the associated page: the intersection of
+    /// [`PageTableEntry::access`] across the entries visited in translating
+    /// the address, which models permissions that narrow hierarchically.
+    ///
+    /// These are effective only insofar as the system state given to
+    /// [`Paging::new`] captures how the hardware combines permissions. A
+    /// control that it does not capture (e.g., one that has the hardware
+    /// disregard the permissions of non-terminal entries) is not accounted
+    /// for.
+    pub access: AccessPermissions,
+}
+
 /// Operations over a page table hierarchy using scheme `S` and I/O backend
 /// `Io`.
 pub struct Paging<S: PagingScheme, Io> {
@@ -712,6 +741,11 @@ impl<S: PagingScheme, Io> Paging<S, Io> {
         let low = Self::level_shift(level_index);
         ((vaddr >> low) & Self::ENTRY_INDEX_MASK) as usize
     }
+
+    /// The size of a page mapped at `S::LEVELS[level_index]`.
+    const fn map_size(level_index: usize) -> u64 {
+        1 << Self::level_shift(level_index)
+    }
 }
 
 impl<S: PagingScheme, Io: PageTableReader<S::Entry>> Paging<S, Io> {
@@ -733,6 +767,53 @@ impl<S: PagingScheme, Io: PageTableReader<S::Entry>> Paging<S, Io> {
             next_table_paddr: self.root_paddr,
             _scheme: PhantomData,
         }
+    }
+
+    /// A diagnostic utility that returns the page information associated with
+    /// a mapped virtual address `vaddr`, or `None` if `vaddr` is not mapped:
+    /// that is, if its walk ends at an entry that is not present or is
+    /// [malformed](WalkStepKind::Malformed).
+    ///
+    /// The result is derived from the entries as encoded. Beyond presence and
+    /// terminality, no check is made that the hardware would accept the
+    /// terminal entry: one that the hardware would fault on for another reason
+    /// (e.g., a superpage entry whose address is misaligned for its level, or
+    /// a large page entry at a level where the system does not support them)
+    /// is reported as a mapping all the same. In the case of a misaligned
+    /// address, the bits below the page size are disregarded, so that the
+    /// result is that of the aligned page containing it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `vaddr` is outside the scheme's valid virtual address range.
+    pub fn query(&self, vaddr: u64) -> Option<QueryResult> {
+        let mut access = AccessPermissions::all();
+        for (level_index, step) in self.walk(vaddr).enumerate() {
+            match step.kind() {
+                WalkStepKind::NotPresent | WalkStepKind::Malformed => return None,
+                WalkStepKind::NonTerminal => {
+                    access &= step.entry.access(step.level, &self.state);
+                }
+                WalkStepKind::Terminal => {
+                    access &= step.entry.access(step.level, &self.state);
+                    let page_size = Self::map_size(level_index);
+                    // An entry's address need not be aligned for its level
+                    // (e.g., RISC-V encodes addresses with 4KiB granularity
+                    // at every level), so the bits that overlap the offset
+                    // are masked off rather than merged with it.
+                    let page_paddr = step.entry.address(step.level) & !(page_size - 1);
+                    let offset = vaddr & (page_size - 1);
+                    return Some(QueryResult {
+                        paddr: page_paddr | offset,
+                        page: MappedPage { paddr: page_paddr, size: page_size },
+                        access,
+                    });
+                }
+            }
+        }
+        // Not reached: a walk always ends on a step of one of the kinds
+        // handled above.
+        None
     }
 }
 
@@ -1276,5 +1357,325 @@ mod tests {
     fn new_rejects_out_of_range_root() {
         let helper = FakePageTables::new();
         let _ = new_paging::<Sv48>(1 << 56, &helper, ());
+    }
+
+    /// Maps a page at `page_paddr` through a terminal entry
+    /// `levels_above_last` levels above the last and checks the queries of
+    /// addresses within that page.
+    fn check_query_of_page<S: PagingScheme>(
+        config: &TestConfig<S>,
+        levels_above_last: usize,
+        page_paddr: u64,
+    ) where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        let depth = S::LEVELS.len() - levels_above_last;
+        let page_size = 1u64 << (12 + 9 * levels_above_last);
+        let page_vaddr = test_vaddr::<S>(depth);
+
+        let helper = FakePageTables::new();
+        let tables: Vec<u64> = (0..depth).map(|_| helper.new_table()).collect();
+        for i in 0..depth {
+            let level = S::LEVELS[i];
+            let entry = if i + 1 < depth {
+                config.make_non_terminal(level, tables[i + 1])
+            } else {
+                config.make_terminal(level, page_paddr)
+            };
+            helper.set_entry(tables[i], INDICES[i], entry);
+        }
+
+        let paging = new_paging::<S>(tables[0], &helper, config.state);
+        for offset in [0, 0x2abc_defa & (page_size - 1), page_size - 1] {
+            let result = paging.query(page_vaddr | offset).unwrap();
+            assert_eq!(result.paddr, page_paddr | offset);
+            assert_eq!(result.page, MappedPage { paddr: page_paddr, size: page_size });
+            assert_eq!(result.access, config.max_terminal_access());
+        }
+    }
+
+    fn query_4kib_page<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        check_query_of_page(&config, 0, PAGE_PADDR);
+    }
+    test_for_all_schemes!(query_4kib_page);
+
+    fn query_2mib_page<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        check_query_of_page(&config, 1, PAGE_PADDR);
+    }
+    test_for_all_schemes!(query_2mib_page);
+
+    fn query_1gib_page<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        if !config.one_gib_allowed {
+            return;
+        }
+        check_query_of_page(&config, 2, PAGE_PADDR);
+    }
+    test_for_all_schemes!(query_1gib_page);
+
+    // Only the RISC-V schemes here permit pages larger than 1GiB.
+    #[test]
+    fn query_largest_pages() {
+        // Aligned for a page of up to 256TiB.
+        const PADDR: u64 = 1 << 48;
+
+        let sv48 = TestConfig::<Sv48> {
+            state: (),
+            memory: RiscvMemoryType::Pma,
+            one_gib_allowed: true,
+            user_access_allowed: true,
+        };
+        let sv57 = TestConfig::<Sv57> {
+            state: (),
+            memory: RiscvMemoryType::Pma,
+            one_gib_allowed: true,
+            user_access_allowed: true,
+        };
+
+        // 512GiB pages.
+        check_query_of_page(&sv48, 3, PADDR);
+        check_query_of_page(&sv57, 3, PADDR);
+
+        // 256TiB pages.
+        check_query_of_page(&sv57, 4, PADDR);
+    }
+
+    fn query_translation_fault<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        let vaddr = test_vaddr::<S>(S::LEVELS.len());
+
+        let helper = FakePageTables::new();
+        let tables: Vec<u64> = S::LEVELS.iter().map(|_| helper.new_table()).collect();
+        let paging = new_paging::<S>(tables[0], &helper, config.state);
+
+        // Each pass finds the translation cut short one level deeper, and then
+        // extends the hierarchy by a level for the next.
+        for (i, &level) in S::LEVELS.iter().enumerate() {
+            assert_eq!(paging.query(vaddr), None);
+
+            let entry = match tables.get(i + 1) {
+                Some(&next) => config.make_non_terminal(level, next),
+                None => config.make_terminal(level, PAGE_PADDR),
+            };
+            helper.set_entry(tables[i], INDICES[i], entry);
+        }
+
+        let result = paging.query(vaddr).unwrap();
+        assert_eq!(result.paddr, PAGE_PADDR);
+        assert_eq!(result.page, MappedPage { paddr: PAGE_PADDR, size: 0x1000 });
+        assert_eq!(result.access, config.max_terminal_access());
+    }
+    test_for_all_schemes!(query_translation_fault);
+
+    fn query_reports_terminal_permissions<S: PagingScheme>(config: TestConfig<S>)
+    where
+        <S::Entry as PageTableEntry>::SystemState: Copy,
+    {
+        let last = S::LEVELS.len() - 1;
+        let vaddr = test_vaddr::<S>(S::LEVELS.len());
+
+        // The tables above the page are maximally permissive, so the result
+        // should be the access of the terminal entry alone.
+        let helper = FakePageTables::new();
+        let tables: Vec<u64> = S::LEVELS.iter().map(|_| helper.new_table()).collect();
+        for i in 0..last {
+            let entry = config.make_non_terminal(S::LEVELS[i], tables[i + 1]);
+            helper.set_entry(tables[i], INDICES[i], entry);
+        }
+        let mut terminal = S::Entry::default();
+        terminal.set(
+            S::LEVELS[last],
+            &config.state,
+            &PagingSettings::Terminal {
+                address: PAGE_PADDR,
+                access: AccessPermissions::READABLE,
+                memory: config.memory,
+                global: false,
+            },
+        );
+        helper.set_entry(tables[last], INDICES[last], terminal);
+
+        let paging = new_paging::<S>(tables[0], &helper, config.state);
+        let result = paging.query(vaddr).unwrap();
+        assert_eq!(result.access, AccessPermissions::READABLE);
+    }
+    test_for_all_schemes!(query_reports_terminal_permissions);
+
+    #[test]
+    #[should_panic(expected = "outside the valid range")]
+    fn query_rejects_non_canonical_vaddr() {
+        let helper = FakePageTables::new();
+        let root = helper.new_table();
+        let paging = new_paging::<Sv48>(root, &helper, ());
+        let _ = paging.query(0x0000_8000_0000_0000);
+    }
+
+    #[test]
+    fn query_intersects_non_terminal_permissions() {
+        /// Checks the access reported for a page of access `terminal_access`
+        /// mapped through a table that narrows access to `table_access`.
+        fn check<S: PagingScheme>(
+            state: <S::Entry as PageTableEntry>::SystemState,
+            memory: <S::Entry as PageTableEntry>::MemoryType,
+            table_access: AccessPermissions,
+            terminal_access: AccessPermissions,
+            expected: AccessPermissions,
+        ) where
+            <S::Entry as PageTableEntry>::SystemState: Copy,
+        {
+            let config =
+                TestConfig::<S> { state, memory, one_gib_allowed: true, user_access_allowed: true };
+            let vaddr = extend_vaddr::<S>(0x20_1000);
+            let paddr = 0x10_1000;
+
+            let helper = FakePageTables::new();
+            let first = helper.new_table();
+            let second = helper.new_table();
+            let third = helper.new_table();
+            let fourth = helper.new_table();
+
+            let mut restricted = S::Entry::default();
+            restricted.set(
+                S::LEVELS[1],
+                &state,
+                &PagingSettings::NonTerminal { address: third, access: table_access },
+            );
+
+            let mut terminal = S::Entry::default();
+            terminal.set(
+                S::LEVELS[3],
+                &state,
+                &PagingSettings::Terminal {
+                    address: paddr,
+                    access: terminal_access,
+                    memory,
+                    global: false,
+                },
+            );
+
+            helper.set_entry(first, 0, config.make_non_terminal(S::LEVELS[0], second));
+            helper.set_entry(second, 0, restricted);
+            helper.set_entry(third, 1, config.make_non_terminal(S::LEVELS[2], fourth));
+            helper.set_entry(fourth, 1, terminal);
+
+            let paging = new_paging::<S>(first, &helper, state);
+            let result = paging.query(vaddr).unwrap();
+            assert_eq!(result.paddr, paddr);
+            assert_eq!(result.access, expected);
+        }
+
+        let all = AccessPermissions::all();
+        let rx = AccessPermissions::READABLE | AccessPermissions::EXECUTABLE;
+        let rwu = all - AccessPermissions::EXECUTABLE;
+        for (table_access, terminal_access, expected) in [
+            // A table narrows the access of a maximally permissive page.
+            (rx, all, rx),
+            // A table and the page each withhold what the other grants.
+            (rx, rwu, AccessPermissions::READABLE),
+            // A table withholds executability alone.
+            (rwu, all, rwu),
+        ] {
+            check::<Lower4K48Bit>(
+                arm_state(TranslationRegime::DualEl),
+                arm_memory(),
+                table_access,
+                terminal_access,
+                expected,
+            );
+            check::<FourLevelPaging>(
+                X86SystemState { page1gb: true },
+                (),
+                table_access,
+                terminal_access,
+                expected,
+            );
+        }
+    }
+
+    #[test]
+    fn query_non_terminal_last_level_returns_none() {
+        fn check<S: PagingScheme>(
+            state: <S::Entry as PageTableEntry>::SystemState,
+            memory: <S::Entry as PageTableEntry>::MemoryType,
+            invalid_leaf: S::Entry,
+        ) where
+            <S::Entry as PageTableEntry>::SystemState: Copy,
+        {
+            let config =
+                TestConfig::<S> { state, memory, one_gib_allowed: true, user_access_allowed: true };
+            assert!(invalid_leaf.present());
+            assert!(!invalid_leaf.terminal(S::LEVELS[3]));
+
+            let vaddr = extend_vaddr::<S>(0x1000);
+            let helper = FakePageTables::new();
+            let first = helper.new_table();
+            let second = helper.new_table();
+            let third = helper.new_table();
+            let fourth = helper.new_table();
+
+            helper.set_entry(first, 0, config.make_non_terminal(S::LEVELS[0], second));
+            helper.set_entry(second, 0, config.make_non_terminal(S::LEVELS[1], third));
+            helper.set_entry(third, 0, config.make_non_terminal(S::LEVELS[2], fourth));
+            helper.set_entry(fourth, 1, invalid_leaf);
+
+            let paging = new_paging::<S>(first, &helper, state);
+            assert_eq!(paging.walk(vaddr).count(), 4);
+            assert_eq!(paging.query(vaddr), None);
+        }
+
+        // The valid bit (bit 0) set on its own. On ARM, this encodes a block,
+        // which is reserved at the last level; on RISC-V, a pointer to a
+        // next-level table, of which there is none.
+        check::<Lower4K48Bit>(
+            arm_state(TranslationRegime::DualEl),
+            arm_memory(),
+            <Lower4K48Bit as PagingScheme>::Entry::from(1u64),
+        );
+        check::<Sv48>((), RiscvMemoryType::Pma, <Sv48 as PagingScheme>::Entry::from(1u64));
+    }
+
+    #[test]
+    fn query_misaligned_superpage() {
+        const PAGE_SIZE: u64 = 0x20_0000;
+        const PAGE_PADDR: u64 = 0x4020_0000;
+        const OFFSET: u64 = 0x12_3456;
+
+        let config = TestConfig::<Sv48> {
+            state: (),
+            memory: RiscvMemoryType::Pma,
+            one_gib_allowed: true,
+            user_access_allowed: true,
+        };
+
+        let helper = FakePageTables::new();
+        let first = helper.new_table();
+        let second = helper.new_table();
+        let third = helper.new_table();
+
+        // A RISC-V entry encodes its address with 4KiB granularity at every
+        // level, the PPN beginning at bit 10. Setting the lowest PPN bit of a
+        // 2MiB page entry leaves its address misaligned by 4KiB.
+        let aligned: u64 = config.make_terminal(Sv48::LEVELS[2], PAGE_PADDR).into();
+        let misaligned = <Sv48 as PagingScheme>::Entry::from(aligned | (1 << 10));
+        assert_eq!(misaligned.address(Sv48::LEVELS[2]), PAGE_PADDR | 0x1000);
+
+        helper.set_entry(first, 0, config.make_non_terminal(Sv48::LEVELS[0], second));
+        helper.set_entry(second, 0, config.make_non_terminal(Sv48::LEVELS[1], third));
+        helper.set_entry(third, 0, misaligned);
+
+        let paging = new_paging::<Sv48>(first, &helper, ());
+        let result = paging.query(OFFSET).unwrap();
+        assert_eq!(result.paddr, PAGE_PADDR | OFFSET);
+        assert_eq!(result.page, MappedPage { paddr: PAGE_PADDR, size: PAGE_SIZE });
     }
 }
