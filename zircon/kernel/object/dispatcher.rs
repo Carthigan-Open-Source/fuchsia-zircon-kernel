@@ -3639,7 +3639,7 @@ mod deferred_delete_tests {
     fn drop_vmo_in_scope_defers_to_scope_exit() {
         assert_false!(deferred_deleter::tests::has_active_scope());
 
-        let (vmo, mut handle) = unwrap_ok!(create_observed_vmo_dispatcher());
+        let (vmo, handle) = unwrap_ok!(create_observed_vmo_dispatcher());
         assert_eq!(2, vmo.ref_count().ref_count_debug());
 
         {
@@ -3650,7 +3650,7 @@ mod deferred_delete_tests {
             let _guard = unsafe { DeferredDeleteGuard::enter(&mut scope) };
             expect_true!(deferred_deleter::tests::has_active_scope());
 
-            handle.reset();
+            drop(handle);
             expect_eq!(2, vmo.ref_count().ref_count_debug());
         }
 
@@ -3663,10 +3663,10 @@ mod deferred_delete_tests {
     fn drop_vmo_without_scope_destroys_synchronously() {
         assert_false!(deferred_deleter::tests::has_active_scope());
 
-        let (vmo, mut handle) = unwrap_ok!(create_observed_vmo_dispatcher());
+        let (vmo, handle) = unwrap_ok!(create_observed_vmo_dispatcher());
         assert_eq!(2, vmo.ref_count().ref_count_debug());
 
-        handle.reset();
+        drop(handle);
         expect_eq!(1, vmo.ref_count().ref_count_debug());
     }
 

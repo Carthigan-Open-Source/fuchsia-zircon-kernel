@@ -31,7 +31,7 @@ pub struct Exceptionate {
     #[mutex]
     lock: KMutex<TrackedMutex>,
     #[guarded_by(lock)]
-    channel_handle: KernelHandle<ChannelDispatcher>,
+    channel_handle: Option<KernelHandle<ChannelDispatcher>>,
     #[guarded_by(lock)]
     thread_rights: zx_rights_t,
     #[guarded_by(lock)]
@@ -49,7 +49,7 @@ impl Exceptionate {
             type_,
             has_channel: AtomicBool::new(false),
             lock <- KMutex::init(),
-            channel_handle: KernelHandle::empty().into(),
+            channel_handle: None.into(),
             thread_rights: 0.into(),
             process_rights: 0.into(),
             is_shutdown: false.into(),
@@ -81,7 +81,6 @@ impl Exceptionate {
     /// through this channel.
     ///
     /// Returns:
-    /// * `Err(Status::INVALID_ARGS)` if `channel_handle` is empty.
     /// * `Err(Status::ALREADY_BOUND)` if there is already a valid channel.
     /// * `Err(Status::BAD_STATE)` if [`Self::shutdown`] has already been called.
     pub fn set_channel(
@@ -90,10 +89,6 @@ impl Exceptionate {
         thread_rights: zx_rights_t,
         process_rights: zx_rights_t,
     ) -> Result<(), Status> {
-        if !channel_handle.is_valid() {
-            return Err(Status::INVALID_ARGS);
-        }
-
         ksync::lock!(let mut guard = self.lock_lock());
 
         if *guard.fields().is_shutdown {
@@ -108,7 +103,7 @@ impl Exceptionate {
         // dead channel with no peer (since channel endpoints can't re-open) so we
         // can overwrite it.
         let fields = guard.as_mut().fields_mut();
-        *fields.channel_handle = channel_handle;
+        *fields.channel_handle = Some(channel_handle);
         *fields.thread_rights = thread_rights;
         *fields.process_rights = process_rights;
         self.has_channel.store(true, Ordering::Release);
@@ -123,7 +118,7 @@ impl Exceptionate {
     pub fn shutdown(&self) {
         ksync::lock!(let mut guard = self.lock_lock());
         let fields = guard.as_mut().fields_mut();
-        fields.channel_handle.reset();
+        *fields.channel_handle = None;
         *fields.is_shutdown = true;
         self.has_channel.store(false, Ordering::Release);
     }
@@ -143,8 +138,8 @@ impl Exceptionate {
         Self::has_valid_channel_locked(guard.fields().channel_handle)
     }
 
-    fn has_valid_channel_locked(channel_handle: &KernelHandle<ChannelDispatcher>) -> bool {
-        channel_handle.is_valid() && !channel_handle.dispatcher().peer_has_closed()
+    fn has_valid_channel_locked(channel_handle: &Option<KernelHandle<ChannelDispatcher>>) -> bool {
+        channel_handle.as_ref().is_some_and(|ch| !ch.dispatcher().peer_has_closed())
     }
 
     /// Sends an exception to userspace.
@@ -163,9 +158,9 @@ impl Exceptionate {
 
         ksync::lock!(let mut guard = self.lock_lock());
 
-        if !guard.fields().channel_handle.is_valid() {
+        let Some(channel_handle) = guard.fields().channel_handle.as_ref() else {
             return Err(Status::NEXT);
-        }
+        };
 
         let mut info = zx_exception_info_t::new_zeroed();
         info.tid = exception.thread().get_koid();
@@ -197,7 +192,7 @@ impl Exceptionate {
         }
         message.set_owns_handles(true);
 
-        let result = guard.fields().channel_handle.dispatcher().write(ZX_KOID_INVALID, message);
+        let result = channel_handle.dispatcher().write(ZX_KOID_INVALID, message);
 
         // If sending failed for any reason, the exception handle never made it to
         // userspace and has now gone out of scope, triggering on_zero_handles(),
@@ -210,7 +205,7 @@ impl Exceptionate {
         // to receive exceptions, simplify things for callers by collapsing this
         // into the ZX_ERR_NEXT case since it means the same thing.
         if result == Err(Status::PEER_CLOSED) {
-            guard.as_mut().fields_mut().channel_handle.reset();
+            *guard.as_mut().fields_mut().channel_handle = None;
             self.has_channel.store(false, Ordering::Release);
             return Err(Status::NEXT);
         }
@@ -227,8 +222,8 @@ impl PinnedDrop for Exceptionate {
         //
         // In most cases the task manually shuts down the exceptionate when transitioning to a
         // dead state, so `channel_handle` is already empty here. Since `drop` has exclusive
-        // `&mut Self` access, reset `channel_handle` directly without acquiring `self.lock`.
-        self.project().channel_handle.get_inner_mut().reset();
+        // `&mut Self` access, clear `channel_handle` directly without acquiring `self.lock`.
+        *self.project().channel_handle.get_inner_mut() = None;
     }
 }
 
@@ -242,9 +237,7 @@ mod tests {
     use crate::object::job_dispatcher::JobDispatcher;
     use crate::object::process_dispatcher::ProcessDispatcher;
     use crate::object::thread_dispatcher::ThreadDispatcher;
-    use crate::object::{
-        ChannelDispatcher, ExceptionDispatcher, KernelHandle, get_root_job_dispatcher,
-    };
+    use crate::object::{ChannelDispatcher, ExceptionDispatcher, get_root_job_dispatcher};
     use pin_init::stack_pin_init;
     use unittest::{assert_ok, expect_eq, expect_false, expect_ok, expect_true, unwrap_ok};
     use zerocopy::FromZeros;
@@ -264,9 +257,6 @@ mod tests {
             expect_eq!(exceptionate.type_(), ZX_EXCEPTION_CHANNEL_TYPE_THREAD);
             expect_false!(exceptionate.has_channel());
             expect_false!(exceptionate.has_valid_channel());
-            expect_true!(
-                exceptionate.set_channel(KernelHandle::empty(), 0, 0) == Err(Status::INVALID_ARGS)
-            );
 
             assert_ok!(exceptionate.set_channel(ch0, 0, 0), "initial set_channel succeeds");
             expect_true!(exceptionate.has_channel());
@@ -276,7 +266,7 @@ mod tests {
         // Dropping `Exceptionate` without `shutdown()` still closes the peer endpoint.
         expect_true!(ch1.dispatcher().peer_has_closed());
 
-        let (ch0, mut ch1, _rights) = unwrap_ok!(ChannelDispatcher::create(), "channel 0 created");
+        let (ch0, ch1, _rights) = unwrap_ok!(ChannelDispatcher::create(), "channel 0 created");
         let (ch2, _ch3, _rights) = unwrap_ok!(ChannelDispatcher::create(), "channel 1 created");
         let (ch4, ch5, _rights) = unwrap_ok!(ChannelDispatcher::create(), "channel 2 created");
         let (ch6, _ch7, _rights) = unwrap_ok!(ChannelDispatcher::create(), "channel 3 created");
@@ -286,7 +276,7 @@ mod tests {
         expect_true!(exceptionate.set_channel(ch2, 0, 0) == Err(Status::ALREADY_BOUND));
 
         // Closing the peer endpoint makes the channel invalid and allows replacing it.
-        ch1.reset();
+        drop(ch1);
         expect_true!(exceptionate.has_channel());
         expect_false!(exceptionate.has_valid_channel());
         expect_ok!(exceptionate.set_channel(ch4, 0, 0));
@@ -338,12 +328,12 @@ mod tests {
         expect_false!(exception.is_response_event_signaled());
 
         // 2. Peer-closed channel clears the channel, discards handle close, and returns `NEXT`.
-        let (ch0, mut ch1, _rights) = unwrap_ok!(ChannelDispatcher::create(), "channel 0 created");
+        let (ch0, ch1, _rights) = unwrap_ok!(ChannelDispatcher::create(), "channel 0 created");
         assert_ok!(
             exceptionate.set_channel(ch0, ZX_RIGHT_READ, ZX_RIGHT_WRITE),
             "set_channel succeeds"
         );
-        ch1.reset();
+        drop(ch1);
         exception.set_disposition(ZX_EXCEPTION_STATE_HANDLED);
 
         expect_true!(exceptionate.send_exception(&exception) == Err(Status::NEXT));
@@ -352,7 +342,7 @@ mod tests {
         expect_eq!(exception.get_disposition(), ZX_EXCEPTION_STATE_TRY_NEXT);
         {
             ksync::lock!(let guard = exceptionate.lock_lock());
-            expect_false!(guard.fields().channel_handle.is_valid());
+            expect_true!(guard.fields().channel_handle.is_none());
         }
 
         // 3. Active channel delivers the `zx_exception_info_t` message and exception handle.
