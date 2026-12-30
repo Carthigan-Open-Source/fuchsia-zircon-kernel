@@ -79,10 +79,6 @@ void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
   pool->set_access_callback(cb);
 }
 
-bool cpp_pool_truncate_total_ram(Pool* pool, uint64_t new_capacity_bytes) {
-  return pool->TruncateTotalRam(new_capacity_bytes).is_ok();
-}
-
 bool cpp_pool_mark_as_peripheral(Pool* pool, const Range* range) {
   return pool->MarkAsPeripheral(*range).is_ok();
 }

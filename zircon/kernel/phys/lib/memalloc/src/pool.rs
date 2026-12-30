@@ -40,10 +40,6 @@ unsafe extern "C" {
     fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
-    fn cpp_pool_truncate_total_ram(
-        pool: *mut bindings::memalloc_Pool,
-        new_capacity_bytes: u64,
-    ) -> bool;
     fn cpp_pool_mark_as_peripheral(pool: *mut bindings::memalloc_Pool, range: *const Range)
     -> bool;
     fn cpp_pool_coalesce_peripherals(
@@ -1109,10 +1105,34 @@ impl Pool {
     /// would result from truncating a range.
     pub fn truncate_total_ram(
         self: Pin<&mut Self>,
-        new_capacity_bytes: u64,
+        mut new_capacity_bytes: u64,
     ) -> Result<(), PoolError> {
-        let ok = unsafe { cpp_pool_truncate_total_ram(self.as_cpp_mut_ptr(), new_capacity_bytes) };
-        if ok { Ok(()) } else { Err(PoolError) }
+        let mut next = self.front_cursor();
+        while let Some(mut cursor) = next {
+            let range = cursor.range();
+            if !range.ty().is_ram() || range.ty() == Type::Nvram {
+                // Skip range.
+                next = cursor.into_next();
+                continue;
+            }
+            if range.size() <= new_capacity_bytes {
+                // Decrement capacity.
+                new_capacity_bytes -= range.size();
+            } else if new_capacity_bytes == 0 {
+                // Truncate the range.
+                cursor.set_type(Type::TruncatedRam);
+                cursor.coalesce();
+            } else {
+                // Truncate the part of this range which exceeds the capacity.
+                let start = range.addr() + new_capacity_bytes;
+                let tail = Range::new(start, range.end() - start, Type::TruncatedRam);
+                cursor.insert_subrange(tail)?;
+                cursor.coalesce();
+                new_capacity_bytes = 0;
+            }
+            next = cursor.into_next();
+        }
+        Ok(())
     }
 
     /// Mark the provided range as peripheral, if it exists within the pool.

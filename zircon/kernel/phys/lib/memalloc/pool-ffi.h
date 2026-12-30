@@ -60,8 +60,6 @@ const Range* cpp_pool_iter_next_back(PoolIteratorState* state);
 
 void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t));
 
-bool cpp_pool_truncate_total_ram(Pool* pool, uint64_t new_capacity_bytes);
-
 bool cpp_pool_mark_as_peripheral(Pool* pool, const Range* range);
 
 bool cpp_pool_coalesce_peripherals(Pool* pool, const size_t* alignments, size_t count);
