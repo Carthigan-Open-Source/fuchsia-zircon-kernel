@@ -17,3 +17,22 @@ fx_cc_library(
     deps = ["//zircon/system/ulib/zxtest"],
     alwayslink = True,
 )
+
+# Hosted core tests use these implementations instead of the ones in the
+# unified kernel test binary.
+fx_cc_library(
+    name = "standalone-hosted",
+    testonly = True,
+    srcs = [
+        "get-vmos-hosted.cc",
+        "needs-next-hosted.cc",
+    ],
+    implementation_deps = [
+        ":needs-next",
+        "//sdk/lib/fdio",
+        "//src/zircon/testing/standalone-test:headers",
+        "//zircon/system/ulib/fbl",
+    ],
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    visibility = ["//visibility:private"],
+)

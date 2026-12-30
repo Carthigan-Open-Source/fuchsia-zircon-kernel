@@ -274,23 +274,6 @@ if (is_fuchsia) {
       forward_variables_from(_concurrent_jobs.vars, "*")
     }
   }
-
-  # TODO(https://fxbug.dev/592360908): partial migration: kept in GN until //src/zircon/testing/standalone-test:headers migrate
-  static_library("standalone-hosted") {
-    testonly = true
-    visibility = [ ":*" ]
-
-    sources = [
-      "get-vmos-hosted.cc",
-      "needs-next-hosted.cc",
-    ]
-    deps = [
-      ":needs-next",
-      "//sdk/lib/fdio",
-      "//src/zircon/testing/standalone-test:headers",
-      "//zircon/system/ulib/fbl",
-    ]
-  }
 }
 
 boot_tests = [ ":core-tests" ]
@@ -423,5 +406,21 @@ if (is_fuchsia) {
       "//zircon/system/utest/core/*",
     ]
     public_deps = [ "//zircon/system/ulib/zxtest" ]
+  }
+}
+if (is_fuchsia) {
+  static_library("standalone-hosted") {
+    testonly = true
+    sources = [
+      "get-vmos-hosted.cc",
+      "needs-next-hosted.cc",
+    ]
+    deps = [
+      ":needs-next",
+      "//sdk/lib/fdio",
+      "//src/zircon/testing/standalone-test:headers",
+      "//zircon/system/ulib/fbl",
+    ]
+    visibility = [ ":*" ]
   }
 }
