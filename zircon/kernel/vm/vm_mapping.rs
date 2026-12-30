@@ -269,9 +269,20 @@ impl ProtectionRanges {
     }
 
     /// Replaces the flags of the existing transition at `key`. Panics if there is none.
-    #[inline]
+    // Only a protect that starts after the base of the mapping needs this lookup.
+    #[inline(never)]
     fn replace_range(&mut self, key: usize, flags: ArchMmuFlags) {
-        self.0.find_mut(&key).replace(flags);
+        // Only a broken mapping reaches this panic.
+        #[cold]
+        #[inline(never)]
+        fn missing_protection_range() -> ! {
+            panic!("no protection range at the key");
+        }
+
+        let Some(slot) = self.0.get_mut(&key) else {
+            missing_protection_range();
+        };
+        *slot = flags;
     }
 }
 
