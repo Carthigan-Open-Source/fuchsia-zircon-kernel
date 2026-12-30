@@ -40,12 +40,6 @@ unsafe extern "C" {
     fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
-    fn cpp_pool_update_ram_subranges(
-        pool: *mut bindings::memalloc_Pool,
-        ty: Type,
-        addr: u64,
-        size: u64,
-    ) -> bool;
     fn cpp_pool_truncate_total_ram(
         pool: *mut bindings::memalloc_Pool,
         new_capacity_bytes: u64,
@@ -152,6 +146,12 @@ impl PoolCursor<'_> {
     /// Set the underlying range pointed at by the cursor.
     fn set_range(&mut self, range: Range) {
         self.cursor.get_mut().unwrap().set_range(range);
+    }
+
+    /// Set the type of the range pointed at by the cursor.
+    fn set_type(&mut self, ty: Type) {
+        let range = self.range();
+        self.set_range(Range::new(range.addr(), range.size(), ty));
     }
 
     /// Advance to the next range.
@@ -1056,15 +1056,41 @@ impl Pool {
     ///
     /// Panics if `addr + size > u64::MAX` or if `ty` is not an allocated type.
     pub fn update_ram_subranges(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         ty: Type,
         addr: u64,
         size: u64,
     ) -> Result<(), PoolError> {
         assert!(ty.is_allocated());
-        assert!(addr.checked_add(size).is_some());
-        let ok = unsafe { cpp_pool_update_ram_subranges(self.as_cpp_mut_ptr(), ty, addr, size) };
-        if ok { Ok(()) } else { Err(PoolError) }
+        let end = addr.checked_add(size).expect("range end overflow");
+
+        if size == 0 {
+            return Ok(());
+        }
+
+        self.as_mut().try_to_ensure_two_bookkeeping_nodes();
+
+        let mut next = self.front_cursor();
+        while let Some(mut cursor) = next {
+            let range = cursor.range();
+            if range.addr() >= end {
+                break;
+            }
+            if range.end() > addr && range.ty().is_ram() && range.ty() != ty {
+                if addr <= range.addr() && range.end() <= end {
+                    // The range is entirely contained by input.
+                    cursor.set_type(ty);
+                } else {
+                    // The range overlaps the start or end of the input.
+                    let first = range.addr().max(addr);
+                    let last = range.end().min(end);
+                    cursor.insert_subrange(Range::new(first, last - first, ty))?;
+                }
+                cursor.coalesce();
+            }
+            next = cursor.into_next();
+        }
+        Ok(())
     }
 
     /// Truncate all of RAM (free or allocated).

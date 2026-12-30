@@ -79,10 +79,6 @@ void cpp_set_access_callback(Pool* pool, void (*cb)(uint64_t, uint64_t)) {
   pool->set_access_callback(cb);
 }
 
-bool cpp_pool_update_ram_subranges(Pool* pool, Type type, uint64_t addr, uint64_t size) {
-  return pool->UpdateRamSubranges(type, addr, size).is_ok();
-}
-
 bool cpp_pool_truncate_total_ram(Pool* pool, uint64_t new_capacity_bytes) {
   return pool->TruncateTotalRam(new_capacity_bytes).is_ok();
 }
