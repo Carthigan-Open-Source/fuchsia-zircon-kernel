@@ -271,6 +271,79 @@ impl PoolCursor<'_> {
             self.remove_next();
         }
     }
+
+    /// Fallibly insert a subrange contained in the range pointed at by the cursor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` is not contained by the cursor's range.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There are no bookkeeping nodes left to track the new ranges created by this
+    /// insertion.
+    fn insert_subrange(&mut self, range: Range) -> Result<(), PoolError> {
+        let containing = self.range();
+        debug_assert!(range.size() > 0);
+        assert!(containing.addr() <= range.addr() && range.end() <= containing.end());
+
+        // Case 1: identity.
+        //
+        // Input:      <------------->
+        // Containing: [             ]
+        // Output:     [             ]
+        if containing.addr() == range.addr() && containing.size() == range.size() {
+            self.set_range(range);
+        }
+        // Case 2: aligned left.
+        //
+        // Input:      <--->
+        // Containing: [             ]
+        // Output:     [   ][        ]
+        else if containing.addr() == range.addr() {
+            debug_assert!(range.size() < containing.size());
+            let after = Range::new(
+                containing.addr() + range.size(),
+                containing.size() - range.size(),
+                containing.ty(),
+            );
+            self.insert_after(after)?;
+            self.set_range(range);
+        }
+        // Case 3: aligned right.
+        //
+        // Input:                <--->
+        // Containing: [             ]
+        // Output:     [        ][   ]
+        else if range.end() == containing.end() {
+            debug_assert!(containing.addr() < range.addr());
+            let before =
+                Range::new(containing.addr(), containing.size() - range.size(), containing.ty());
+            self.insert_before(before)?;
+            self.set_range(range);
+        }
+        // Case 4: strictly contained.
+        //
+        // Input:           <--->
+        // Containing: [             ]
+        // Output:     [   ][   ][   ]
+        else {
+            debug_assert!(containing.addr() < range.addr());
+            debug_assert!(range.end() < containing.end());
+            if !self.unused.as_mut().has_two_nodes() {
+                return Err(PoolError);
+            }
+
+            let before =
+                Range::new(containing.addr(), range.addr() - containing.addr(), containing.ty());
+            let after = Range::new(range.end(), containing.end() - range.end(), containing.ty());
+            self.insert_before(before)?;
+            self.insert_after(after)?;
+            self.set_range(range);
+        }
+
+        Ok(())
+    }
 }
 
 /// The memory pool.
@@ -453,68 +526,11 @@ impl Pool {
     ///
     /// [`PoolError`] - There are no bookkeeping nodes left to track the new ranges created by this
     /// insertion.
-    fn insert_subrange(mut self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
-        let has_two_nodes = self.as_mut().project().unused.has_two_nodes();
+    fn insert_subrange(self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
         let mut cursor = self
             .get_cursor_at_range(range.addr(), range.size())
             .expect("subrange is not contained in any tracked range");
-        let containing = cursor.range();
-
-        // Case 1: identity.
-        //
-        // Input:      <------------->
-        // Containing: [             ]
-        // Output:     [             ]
-        if containing.addr() == range.addr() && containing.size() == range.size() {
-            cursor.set_range(range);
-        }
-        // Case 2: aligned left.
-        //
-        // Input:      <--->
-        // Containing: [             ]
-        // Output:     [   ][        ]
-        else if containing.addr() == range.addr() {
-            debug_assert!(range.size() < containing.size());
-            let after = Range::new(
-                containing.addr() + range.size(),
-                containing.size() - range.size(),
-                containing.ty(),
-            );
-            cursor.insert_after(after)?;
-            cursor.set_range(range);
-        }
-        // Case 3: aligned right.
-        //
-        // Input:                <--->
-        // Containing: [             ]
-        // Output:     [        ][   ]
-        else if range.end() == containing.end() {
-            debug_assert!(containing.addr() < range.addr());
-            let before =
-                Range::new(containing.addr(), containing.size() - range.size(), containing.ty());
-            cursor.insert_before(before)?;
-            cursor.set_range(range);
-        }
-        // Case 4: strictly contained.
-        //
-        // Input:           <--->
-        // Containing: [             ]
-        // Output:     [   ][   ][   ]
-        else {
-            debug_assert!(containing.addr() < range.addr());
-            debug_assert!(range.end() < containing.end());
-            if !has_two_nodes {
-                return Err(PoolError);
-            }
-
-            let before =
-                Range::new(containing.addr(), range.addr() - containing.addr(), containing.ty());
-            let after = Range::new(range.end(), containing.end() - range.end(), containing.ty());
-            cursor.insert_before(before)?;
-            cursor.insert_after(after)?;
-            cursor.set_range(range);
-        }
-
+        cursor.insert_subrange(range)?;
         cursor.coalesce();
         Ok(())
     }
