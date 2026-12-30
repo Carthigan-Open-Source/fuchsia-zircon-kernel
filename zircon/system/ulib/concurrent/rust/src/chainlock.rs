@@ -2,9 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use core::marker::{PhantomData, PhantomPinned};
-use core::mem::offset_of;
-use core::ptr::NonNull;
+use core::marker::PhantomPinned;
 use core::sync::atomic::Ordering;
 
 use crate::chainlock_transaction::{
@@ -66,24 +64,22 @@ pub enum Result {
 
 /// Specifies whether [`ChainLock::try_acquire_with_options`] is allowed when the active
 /// transaction has already been finalized.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllowFinalized {
     /// Disallow acquiring the lock if the active transaction is already finalized.
-    No = 0,
+    No,
     /// Allow acquiring the lock even if the active transaction is already finalized.
-    Yes = 1,
+    Yes,
 }
 
 /// Specifies whether [`ChainLock::try_acquire_with_options`] should record contention backoff
 /// state if acquisition fails due to a higher-priority transaction holding the lock.
-#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecordBackoff {
     /// Do not record backoff state on contention.
-    No = 0,
+    No,
     /// Record backoff state on contention with a higher-priority transaction.
-    Yes = 1,
+    Yes,
 }
 
 /// Result of a single uncontended acquire CAS attempt.
@@ -135,14 +131,11 @@ mod borrowed_token {
 }
 
 /// Environment-independent chain lock interface and protocol.
-#[repr(C)]
 pub struct ChainLock<T: Transaction> {
     state: AtomicToken,
     contention_state: T::ContentionState,
-    // Wrapped in `PhantomData` so `#[repr(C)]` structs embedding a `ChainLock` (e.g. the kernel's
-    // `Thread`) stay FFI-safe when named in `extern` signatures (`improper_ctypes` rejects a bare
-    // `PhantomPinned`, but ignores `PhantomData` fields).
-    _pin: PhantomData<PhantomPinned>,
+    /// Keeps `ChainLock` `!Unpin`.
+    _pin: PhantomPinned,
 }
 
 #[cold]
@@ -202,7 +195,7 @@ impl<T: Transaction> ChainLock<T> {
         Self {
             state: AtomicToken::new(Self::UNLOCKED_TOKEN),
             contention_state: T::ContentionState::INIT,
-            _pin: PhantomData,
+            _pin: PhantomPinned,
         }
     }
 
@@ -650,100 +643,14 @@ pub fn acquire_both_or_backoff<T: Transaction>(
     false
 }
 
-// Verify layout equivalence with C++ `concurrent::ChainLock<Transaction>` for both 32-bit
-// (`AtomicU32`, i.e., `ktl::atomic<cpu_mask_t>` in the kernel) and 64-bit (`AtomicU64`) contention
-// states.
-struct DummyTxU32;
-impl Transaction for DummyTxU32 {
-    type ContentionState = core::sync::atomic::AtomicU32;
-    fn active() -> Option<NonNull<Self>> {
-        None
-    }
-    fn active_ref(_: &ChainLockTransactionToken<Self>) -> &Self {
-        unimplemented!()
-    }
-    fn yield_cpu() {}
-    fn token(&self) -> Token {
-        Token::UNLOCKED
-    }
-    fn assert_not_finalized(&self) {}
-    fn assert_num_locks_held(&self, _: u32) {}
-    fn on_acquire(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn on_release(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn on_contention(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn record_backoff_or_retry(
-        &self,
-        _: Token,
-        _: &AtomicToken,
-        _: &Self::ContentionState,
-        _: &ChainLockTransactionToken<Self>,
-    ) -> bool {
-        true
-    }
-    fn release_and_notify<F: FnOnce()>(
-        &self,
-        _: &Self::ContentionState,
-        do_release: F,
-        _: &ChainLockTransactionToken<Self>,
-    ) {
-        do_release();
-    }
-}
-
-struct DummyTxU64;
-impl Transaction for DummyTxU64 {
-    type ContentionState = core::sync::atomic::AtomicU64;
-    fn active() -> Option<NonNull<Self>> {
-        None
-    }
-    fn active_ref(_: &ChainLockTransactionToken<Self>) -> &Self {
-        unimplemented!()
-    }
-    fn yield_cpu() {}
-    fn token(&self) -> Token {
-        Token::UNLOCKED
-    }
-    fn assert_not_finalized(&self) {}
-    fn assert_num_locks_held(&self, _: u32) {}
-    fn on_acquire(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn on_release(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn on_contention(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn record_backoff_or_retry(
-        &self,
-        _: Token,
-        _: &AtomicToken,
-        _: &Self::ContentionState,
-        _: &ChainLockTransactionToken<Self>,
-    ) -> bool {
-        true
-    }
-    fn release_and_notify<F: FnOnce()>(
-        &self,
-        _: &Self::ContentionState,
-        do_release: F,
-        _: &ChainLockTransactionToken<Self>,
-    ) {
-        do_release();
-    }
-}
-
-zr::static_assert!(size_of::<BorrowedToken<'_, DummyTxU32>>() == 0);
-zr::static_assert!(align_of::<BorrowedToken<'_, DummyTxU32>>() == 1);
-
-zr::static_assert!(size_of::<ChainLock<DummyTxU32>>() == 16);
-zr::static_assert!(align_of::<ChainLock<DummyTxU32>>() == 8);
-zr::static_assert!(offset_of!(ChainLock<DummyTxU32>, state) == 0);
-zr::static_assert!(offset_of!(ChainLock<DummyTxU32>, contention_state) == 8);
-
-zr::static_assert!(size_of::<ChainLock<DummyTxU64>>() == 16);
-zr::static_assert!(align_of::<ChainLock<DummyTxU64>>() == 8);
-zr::static_assert!(offset_of!(ChainLock<DummyTxU64>, state) == 0);
-zr::static_assert!(offset_of!(ChainLock<DummyTxU64>, contention_state) == 8);
+zr::static_assert!(size_of::<BorrowedToken<'_, u64>>() == 0);
+zr::static_assert!(align_of::<BorrowedToken<'_, u64>>() == 1);
 
 #[cfg(test)]
 mod tests {
     use core::cell::{Cell, RefCell};
     use core::mem::DropGuard;
+    use core::ptr::NonNull;
     use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::boxed::Box;
     use std::rc::Rc;
@@ -762,7 +669,6 @@ mod tests {
     const DEBUG_ENABLED: bool = true;
     const TRACING_ENABLED: bool = true;
 
-    #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     struct CallsiteInfo {
         tag: &'static str,

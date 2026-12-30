@@ -2,9 +2,6 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-use core::mem::offset_of;
-use core::ptr::NonNull;
-
 use crate::chainlock::{AllowFinalized, ChainLock, RecordBackoff};
 use crate::chainlock_transaction::{ChainLockTransactionToken, Transaction};
 
@@ -14,7 +11,6 @@ use crate::chainlock_transaction::{ChainLockTransactionToken, Transaction};
 // as acquiring a single lock class, having its order dependencies with other lock classes tracked.
 
 /// RAII-style acquire/release guard for [`ChainLock`].
-#[repr(C)]
 #[must_use = "if unused, the ChainLock will immediately be released"]
 pub struct ChainLockGuard<'a, T: Transaction> {
     lock: &'a ChainLock<T>,
@@ -212,48 +208,3 @@ impl<T: Transaction> Drop for ChainLockGuard<'_, T> {
         }
     }
 }
-
-// Verify layout equivalence with C++ `concurrent::ChainLockGuard<Transaction>`.
-// In C++: `ChainLock<Transaction>& lock_` (offset 0, size 8) + `bool held_` (offset 8, size 1) ->
-// total size 16, align 8.
-struct DummyTx;
-impl Transaction for DummyTx {
-    type ContentionState = core::sync::atomic::AtomicU32;
-    fn active() -> Option<NonNull<Self>> {
-        None
-    }
-    fn active_ref(_: &ChainLockTransactionToken<Self>) -> &Self {
-        unimplemented!()
-    }
-    fn yield_cpu() {}
-    fn token(&self) -> crate::Token {
-        crate::Token::UNLOCKED
-    }
-    fn assert_not_finalized(&self) {}
-    fn assert_num_locks_held(&self, _: u32) {}
-    fn on_acquire(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn on_release(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn on_contention(&self, _: &ChainLockTransactionToken<Self>) {}
-    fn record_backoff_or_retry(
-        &self,
-        _: crate::Token,
-        _: &crate::AtomicToken,
-        _: &Self::ContentionState,
-        _: &ChainLockTransactionToken<Self>,
-    ) -> bool {
-        true
-    }
-    fn release_and_notify<F: FnOnce()>(
-        &self,
-        _: &Self::ContentionState,
-        do_release: F,
-        _: &ChainLockTransactionToken<Self>,
-    ) {
-        do_release();
-    }
-}
-
-zr::static_assert!(size_of::<ChainLockGuard<'static, DummyTx>>() == 16);
-zr::static_assert!(align_of::<ChainLockGuard<'static, DummyTx>>() == 8);
-zr::static_assert!(offset_of!(ChainLockGuard<'static, DummyTx>, lock) == 0);
-zr::static_assert!(offset_of!(ChainLockGuard<'static, DummyTx>, held) == 8);

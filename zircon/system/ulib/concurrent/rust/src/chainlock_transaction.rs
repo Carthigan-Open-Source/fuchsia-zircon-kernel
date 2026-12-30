@@ -5,7 +5,6 @@
 use core::cell::Cell;
 use core::fmt;
 use core::marker::{PhantomData, PhantomPinned};
-use core::mem::offset_of;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -84,7 +83,6 @@ impl<T> ChainLockTransactionToken<T> {
 
 /// A transaction generation token used to identify the owning transaction of a `ChainLock` and
 /// arbitrate priority when contention occurs.
-#[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Token(u64);
 
@@ -127,7 +125,6 @@ impl Token {
 }
 
 /// Atomic storage for a [`Token`].
-#[repr(transparent)]
 #[derive(Debug, Default)]
 pub struct AtomicToken(AtomicU64);
 
@@ -170,7 +167,6 @@ impl AtomicToken {
 /// [`ChainLockTransaction::save_state_and_use_reserved_token`] and
 /// [`ChainLockTransaction::save_state_initial`], used to restore an active transaction across
 /// context switches.
-#[repr(C)]
 pub struct SavedState<E: TransactionHooks> {
     // Safety invariant: Points to the `ChainLockTransaction<E>` from which this `SavedState` was
     // created via `with_replacement`. Callers of `restore_state` must ensure that transaction is
@@ -338,15 +334,14 @@ impl<T> IntoTransactionResult for TransactionResult<T> {
 }
 
 /// Lifecycle state of a [`ChainLockTransaction`].
-#[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// Transaction has started and may acquire locks or back off.
-    Started = 0,
+    Started,
     /// Transaction has acquired all needed locks and been finalized.
-    Finalized = 1,
+    Finalized,
     /// Transaction is complete.
-    Complete = 2,
+    Complete,
 }
 
 /// Trait for contention state stored inside a [`ChainLock`](crate::ChainLock).
@@ -454,8 +449,7 @@ pub trait AccountingStorage: Default {
     fn set_finalized(&self, finalized: bool);
 }
 
-/// Storage for debug accounting when `DebugAccountingEnabled` is `true`.
-#[repr(C)]
+/// Storage when debug accounting is enabled.
 #[derive(Default)]
 pub struct AccountingStorageEnabled {
     locks_held: Cell<u32>,
@@ -496,8 +490,7 @@ impl AccountingStorage for AccountingStorageEnabled {
     }
 }
 
-/// Zero-sized storage for debug accounting when `DebugAccountingEnabled` is `false`.
-#[repr(C)]
+/// Zero-sized storage when debug accounting is disabled.
 #[derive(Default)]
 pub struct AccountingStorageDisabled;
 
@@ -551,7 +544,6 @@ pub trait TraceStorage<C: Copy> {
 }
 
 /// Extra state when contention tracing is enabled.
-#[repr(C)]
 pub struct TraceStorageEnabled<C: Copy> {
     contention_start_ticks: Cell<i64>,
     callsite_info: Cell<C>,
@@ -607,7 +599,6 @@ impl<C: Copy> TraceStorage<C> for TraceStorageEnabled<C> {
 }
 
 /// Zero-sized storage when contention tracing is disabled.
-#[repr(C)]
 #[derive(Default)]
 pub struct TraceStorageDisabled;
 
@@ -955,7 +946,6 @@ pub unsafe trait TransactionHooks: Sized + 'static {
 /// Chain lock transactions are a layer on top of chain locks that track the state necessary for
 /// entities (i.e. CPUs) to acquire a series of one or more chain locks and correctly handle
 /// arbitration with other entities contending for the same locks.
-#[repr(C)]
 pub struct ChainLockTransaction<E: TransactionHooks> {
     token: Cell<Token>,
     state: Cell<State>,
@@ -1462,9 +1452,8 @@ impl<E: TransactionHooks> ChainLockTransaction<E> {
 impl<E: TransactionHooks> Drop for ChainLockTransaction<E> {
     #[inline(always)]
     fn drop(&mut self) {
-        // SAFETY: Unconditionally unregister `self` on drop (matching C++
-        // `~ChainLockTransaction`), asserting in debug builds that `self` is the active
-        // transaction. Because `self` is being dropped, no valid
+        // SAFETY: Unconditionally unregister `self` on drop, asserting in debug builds that `self`
+        // is the active transaction. Because `self` is being dropped, no valid
         // `ChainLockTransactionToken<Self>` may access it after this point.
         unsafe {
             self.unregister();
@@ -1548,132 +1537,12 @@ impl<E: TransactionHooks> Transaction for ChainLockTransaction<E> {
     }
 }
 
-// Verify layout across all 4 combinations of `(DEBUG_ACCOUNTING_ENABLED,
-// CONTENTION_TRACING_ENABLED)` for both empty `ExtraState` (`concurrent::ChainLockTransaction`)
-// and 8-byte `ExtraState` (e.g. `Cell<u64>` in kernel `kconcurrent`).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct DummyKernelCallsiteInfo {
-    label: *const u8,
-    line_number: u32,
-}
-
-macro_rules! impl_dummy_hooks {
-    ($name:ident, $debug:expr, $trace:expr, $extra:ty) => {
-        struct $name;
-        // SAFETY: `$name` is an uninstantiated type used solely for compile-time layout
-        // assertions; `active()` always returns `None` and `set_active()` is never called at
-        // runtime.
-        unsafe impl TransactionHooks for $name {
-            type ContentionState = AtomicU32;
-            type CallsiteInfo = DummyKernelCallsiteInfo;
-            type Accounting = SelectAccounting<$debug>;
-            type Tracing = SelectTracing<$trace, Self::CallsiteInfo>;
-            type ExtraState = $extra;
-
-            fn active() -> core::option::Option<NonNull<ChainLockTransaction<Self>>> {
-                None
-            }
-            unsafe fn set_active(_: core::option::Option<NonNull<ChainLockTransaction<Self>>>) {}
-            fn yield_cpu() {}
-            fn allocate_reserved_token() -> Token {
-                Token::UNLOCKED
-            }
-            fn record_backoff_or_retry(
-                _: &ChainLockTransaction<Self>,
-                _: Token,
-                _: &AtomicToken,
-                _: &Self::ContentionState,
-            ) -> bool {
-                true
-            }
-            fn release_and_notify<F: FnOnce()>(
-                _: &ChainLockTransaction<Self>,
-                _: &Self::ContentionState,
-                do_release: F,
-            ) {
-                do_release();
-            }
-        }
-    };
-}
-
-impl_dummy_hooks!(BaseFalseFalse, false, false, ());
-impl_dummy_hooks!(BaseTrueFalse, true, false, ());
-impl_dummy_hooks!(BaseFalseTrue, false, true, ());
-impl_dummy_hooks!(BaseTrueTrue, true, true, ());
-
-impl_dummy_hooks!(KernelFalseFalse, false, false, Cell<u64>);
-impl_dummy_hooks!(KernelTrueFalse, true, false, Cell<u64>);
-impl_dummy_hooks!(KernelFalseTrue, false, true, Cell<u64>);
-impl_dummy_hooks!(KernelTrueTrue, true, true, Cell<u64>);
-
-zr::static_assert!(
-    size_of::<ChainLockTransactionToken<ChainLockTransaction<BaseFalseFalse>>>() == 0
-);
-zr::static_assert!(
-    align_of::<ChainLockTransactionToken<ChainLockTransaction<BaseFalseFalse>>>() == 1
-);
-zr::static_assert!(size_of::<Token>() == 8);
-zr::static_assert!(align_of::<Token>() == 8);
-zr::static_assert!(size_of::<AtomicToken>() == 8);
-zr::static_assert!(align_of::<AtomicToken>() == 8);
-zr::static_assert!(size_of::<SavedState<BaseFalseFalse>>() == 16);
-zr::static_assert!(align_of::<SavedState<BaseFalseFalse>>() == 8);
-zr::static_assert!(offset_of!(SavedState<BaseFalseFalse>, transaction) == 0);
-zr::static_assert!(offset_of!(SavedState<BaseFalseFalse>, token) == 8);
-zr::static_assert!(size_of::<State>() == 4);
-zr::static_assert!(align_of::<State>() == 4);
-
-zr::static_assert!(size_of::<DummyKernelCallsiteInfo>() == 16);
-zr::static_assert!(align_of::<DummyKernelCallsiteInfo>() == 8);
-
-zr::static_assert!(size_of::<AccountingStorageEnabled>() == 8);
-zr::static_assert!(align_of::<AccountingStorageEnabled>() == 4);
-zr::static_assert!(offset_of!(AccountingStorageEnabled, locks_held) == 0);
-zr::static_assert!(offset_of!(AccountingStorageEnabled, finalized) == 4);
-
-// Base `concurrent::ChainLockTransaction` layout assertions:
-zr::static_assert!(size_of::<ChainLockTransaction<BaseFalseFalse>>() == 24);
-zr::static_assert!(align_of::<ChainLockTransaction<BaseFalseFalse>>() == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseFalseFalse>, token) == 0);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseFalseFalse>, state) == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseFalseFalse>, backoff_count) == 16);
-
-zr::static_assert!(size_of::<ChainLockTransaction<BaseTrueFalse>>() == 32);
-zr::static_assert!(align_of::<ChainLockTransaction<BaseTrueFalse>>() == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueFalse>, token) == 0);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueFalse>, state) == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueFalse>, accounting) == 12);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueFalse>, backoff_count) == 24);
-
-zr::static_assert!(size_of::<ChainLockTransaction<BaseFalseTrue>>() == 48);
-zr::static_assert!(align_of::<ChainLockTransaction<BaseFalseTrue>>() == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseFalseTrue>, token) == 0);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseFalseTrue>, state) == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseFalseTrue>, tracing) == 16);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseFalseTrue>, backoff_count) == 40);
-
-zr::static_assert!(size_of::<ChainLockTransaction<BaseTrueTrue>>() == 56);
-zr::static_assert!(align_of::<ChainLockTransaction<BaseTrueTrue>>() == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, token) == 0);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, state) == 8);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, accounting) == 12);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, tracing) == 24);
-zr::static_assert!(offset_of!(ChainLockTransaction<BaseTrueTrue>, backoff_count) == 48);
-
-// 8-byte `ExtraState` (`Cell<u64>`) `ChainLockTransaction` layout assertions:
-zr::static_assert!(size_of::<ChainLockTransaction<KernelFalseFalse>>() == 32);
-zr::static_assert!(offset_of!(ChainLockTransaction<KernelFalseFalse>, extra) == 24);
-
-zr::static_assert!(size_of::<ChainLockTransaction<KernelTrueFalse>>() == 40);
-zr::static_assert!(offset_of!(ChainLockTransaction<KernelTrueFalse>, extra) == 32);
-
-zr::static_assert!(size_of::<ChainLockTransaction<KernelFalseTrue>>() == 56);
-zr::static_assert!(offset_of!(ChainLockTransaction<KernelFalseTrue>, extra) == 48);
-
-zr::static_assert!(size_of::<ChainLockTransaction<KernelTrueTrue>>() == 64);
-zr::static_assert!(offset_of!(ChainLockTransaction<KernelTrueTrue>, extra) == 56);
+zr::static_assert!(size_of::<ChainLockTransactionToken<u64>>() == 0);
+zr::static_assert!(align_of::<ChainLockTransactionToken<u64>>() == 1);
+zr::static_assert!(size_of::<SelectAccounting<false>>() == 0);
+zr::static_assert!(align_of::<SelectAccounting<false>>() == 1);
+zr::static_assert!(size_of::<SelectTracing<false, u64>>() == 0);
+zr::static_assert!(align_of::<SelectTracing<false, u64>>() == 1);
 zr::static_assert!(size_of::<TokenGenerator>() == size_of::<AtomicU64>());
 zr::static_assert!(align_of::<TokenGenerator>() == align_of::<AtomicU64>());
 
