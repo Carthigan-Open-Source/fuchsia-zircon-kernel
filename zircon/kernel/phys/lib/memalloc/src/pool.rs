@@ -85,6 +85,49 @@ impl PoolNode {
     }
 }
 
+/// List of unused bookkeeping nodes owned by a [`Pool`].
+#[repr(transparent)]
+#[pin_data]
+struct UnusedList {
+    #[pin]
+    list: List<NonNull<PoolNode>>,
+}
+
+impl UnusedList {
+    /// Returns true if there are at least two unused nodes available.
+    fn has_two_nodes(self: Pin<&mut Self>) -> bool {
+        let mut cursor = self.project().list.cursor_front_mut();
+        if cursor.get().is_none() {
+            return false;
+        }
+        cursor.move_next();
+        cursor.get().is_some()
+    }
+
+    /// Pop an unused node and initialize its range.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There are no unused nodes left.
+    fn pop(self: Pin<&mut Self>, range: Range) -> Result<NonNull<PoolNode>, PoolError> {
+        let mut node = self.project().list.pop_back().ok_or(PoolError)?;
+        // SAFETY: `node` was popped from `list` and is unlinked, pinned, and exclusively owned.
+        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        Ok(node)
+    }
+
+    /// Return an unlinked node to the back of the unused list.
+    ///
+    /// # Safety
+    ///
+    /// `node` must point to a valid, unlinked, pinned `PoolNode` that outlives the pool and is
+    /// not accessed elsewhere while in the list.
+    unsafe fn push_raw(self: Pin<&mut Self>, node: NonNull<PoolNode>) {
+        // SAFETY: Callers guarantee `node` satisfies `List::push_back_raw`'s preconditions.
+        unsafe { self.project().list.push_back_raw(node) };
+    }
+}
+
 /// The pool cursor.
 ///
 /// This is the only object through which the contents of a [`Pool`] can be edited after init() has
@@ -95,7 +138,7 @@ impl PoolNode {
 struct PoolCursor<'a> {
     cursor: CursorMut<'a, NonNull<PoolNode>>,
     index: usize,
-    unused: Pin<&'a mut List<NonNull<PoolNode>>>,
+    unused: Pin<&'a mut UnusedList>,
     num_ranges: &'a mut usize,
 }
 
@@ -166,7 +209,7 @@ impl PoolCursor<'_> {
         let node = self.cursor.erase().unwrap();
         *self.num_ranges -= 1;
         // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
-        unsafe { self.unused.as_mut().push_back_raw(node) };
+        unsafe { self.unused.as_mut().push_raw(node) };
     }
 
     /// Remove the next range, or do nothing if at the back.
@@ -175,7 +218,7 @@ impl PoolCursor<'_> {
         if let Some(node) = self.cursor.erase() {
             *self.num_ranges -= 1;
             // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
-            unsafe { self.unused.as_mut().push_back_raw(node) };
+            unsafe { self.unused.as_mut().push_raw(node) };
         }
         self.cursor.move_prev();
     }
@@ -186,9 +229,7 @@ impl PoolCursor<'_> {
     ///
     /// [`PoolError`] - There are no unused nodes left to use.
     fn insert_before(&mut self, range: Range) -> Result<(), PoolError> {
-        let mut node = self.unused.as_mut().pop_back().ok_or(PoolError)?;
-        // SAFETY: `node` was popped from `unused`.
-        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        let node = self.unused.as_mut().pop(range)?;
         *self.num_ranges += 1;
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_before_raw(node) };
@@ -202,9 +243,7 @@ impl PoolCursor<'_> {
     ///
     /// [`PoolError`] - There are no unused nodes left to use.
     fn insert_after(&mut self, range: Range) -> Result<(), PoolError> {
-        let mut node = self.unused.as_mut().pop_back().ok_or(PoolError)?;
-        // SAFETY: `node` was popped from `unused`.
-        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        let node = self.unused.as_mut().pop(range)?;
         *self.num_ranges += 1;
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_after_raw(node) };
@@ -250,7 +289,7 @@ pub struct Pool {
     #[pin]
     access_callback: Opaque<bindings::memalloc_Pool_AccessCallback>,
     #[pin]
-    unused: List<NonNull<PoolNode>>,
+    unused: UnusedList,
     #[pin]
     ranges: List<NonNull<PoolNode>>,
     default_min_addr: u64,
@@ -338,16 +377,6 @@ impl Pool {
         }
     }
 
-    /// Returns true if there are two unused bookkeeping nodes available.
-    fn has_two_bookkeeping_nodes(self: Pin<&mut Self>) -> bool {
-        let mut cursor = self.project().unused.cursor_front_mut();
-        if cursor.get().is_none() {
-            return false;
-        }
-        cursor.move_next();
-        cursor.get().is_some()
-    }
-
     /// Push a range onto the pool's `ranges` list.
     ///
     /// This is how the [`Pool`] adds its first set of tracked ranges during the initialization
@@ -359,9 +388,7 @@ impl Pool {
     /// [`PoolError`] - No unused nodes left.
     fn push_back(self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
         let this = self.project();
-        let mut node = this.unused.pop_back().ok_or(PoolError)?;
-        // SAFETY: `node` was popped from `unused`.
-        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        let node = this.unused.pop(range)?;
         *this.num_ranges += 1;
         // SAFETY: `node` pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { this.ranges.push_back_raw(node) };
@@ -405,9 +432,7 @@ impl Pool {
         while remaining >= node_size {
             // SAFETY: `current` will be pinned in bookkeeping memory for the lifetime of the pool.
             unsafe {
-                this.unused
-                    .as_mut()
-                    .push_back_raw(NonNull::new_unchecked(current.cast::<PoolNode>()));
+                this.unused.as_mut().push_raw(NonNull::new_unchecked(current.cast::<PoolNode>()));
             }
             // SAFETY: `remaining >= node_size`.
             current = unsafe { current.add(node_size) };
@@ -429,7 +454,7 @@ impl Pool {
     /// [`PoolError`] - There are no bookkeeping nodes left to track the new ranges created by this
     /// insertion.
     fn insert_subrange(mut self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
-        let has_two_nodes = self.as_mut().has_two_bookkeeping_nodes();
+        let has_two_nodes = self.as_mut().project().unused.has_two_nodes();
         let mut cursor = self
             .get_cursor_at_range(range.addr(), range.size())
             .expect("subrange is not contained in any tracked range");
@@ -559,7 +584,7 @@ impl Pool {
     /// bookkeeping chunk, this function makes it so that space is tracked as bookkeeping.
     /// Otherwise, nothing happens.
     fn try_to_ensure_two_bookkeeping_nodes(mut self: Pin<&mut Self>) {
-        if self.as_mut().has_two_bookkeeping_nodes() {
+        if self.as_mut().project().unused.has_two_nodes() {
             return;
         }
         let Some(addr) = self.as_ref().find_allocatable(
