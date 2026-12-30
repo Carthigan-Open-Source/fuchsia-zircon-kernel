@@ -3,6 +3,8 @@
 # found in the LICENSE file.
 
 load("//build/bazel/rules/cc:fx_cc_library.bzl", "fx_cc_library")
+load("//build/bazel/rules/cc:fx_cc_test_binary.bzl", "fx_cc_test_binary")
+load("//build/bazel/rules/testing:fx_bootfs_test.bzl", "fx_bootfs_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -35,4 +37,57 @@ fx_cc_library(
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = ["//visibility:private"],
+)
+
+# These binaries are only for BootFS. GN builds the packaged versions in
+# its all_test_executables loop, so do not generate duplicate GN binaries.
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-assert",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/assert",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-assert-bootfs-test",
+    binary = ":core-assert",
+    test_name = "core-assert",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-handle-wait",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/handle-wait",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-handle-wait-bootfs-test",
+    binary = ":core-handle-wait",
+    test_name = "core-handle-wait",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-version",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/version",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-version-bootfs-test",
+    binary = ":core-version",
+    test_name = "core-version",
+    visibility = ["//src/bringup/tests:__pkg__"],
 )

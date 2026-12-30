@@ -166,7 +166,15 @@ foreach(test_name, all_test_executables) {
   }
 }
 
-foreach(test_name, all_bootfs_tests) {
+# Only filter the standalone BootFS registrations. The unified kernel test
+# binary below still links every source set in all_bootfs_tests.
+gn_bootfs_tests = all_bootfs_tests - [
+                    "assert",
+                    "handle-wait",
+                    "version",
+                  ]
+
+foreach(test_name, gn_bootfs_tests) {
   bootfs_test("core-$test_name-bootfs-test") {
     name = "core-$test_name"
     deps = [ ":$test_name" ]
@@ -176,7 +184,7 @@ foreach(test_name, all_bootfs_tests) {
 group("bootfs-tests") {
   testonly = true
   deps = []
-  foreach(test_name, all_bootfs_tests) {
+  foreach(test_name, gn_bootfs_tests) {
     deps += [ ":core-$test_name-bootfs-test" ]
   }
 }
