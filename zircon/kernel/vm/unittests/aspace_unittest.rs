@@ -65,10 +65,10 @@ mod aspace_rs {
     use core::ffi::c_void;
     use core::fmt::Write;
     use core::mem::{DropGuard, MaybeUninit, size_of, size_of_val};
-    use core::ptr::from_ref;
+    use core::ptr::{NonNull, from_ref};
     use core::sync::atomic::{AtomicBool, Ordering};
     use debug::dprintf::KernelConsoleWriter;
-    use fbl::{NameArray, RefPtr};
+    use fbl::{HasRefCount, NameArray, Recyclable, RefCounted, RefPtr};
     use kprint::kprintln;
     use ksync::lock;
     use page::SIZE as PAGE_SIZE_USIZE;
@@ -4658,6 +4658,263 @@ mod aspace_rs {
                 expect_true!(flags.read);
             }
         }
+    }
+
+    /// Harvest across multiple user aspaces including destroyed, dying, and skipped entries.
+    #[test]
+    fn vmaspace_harvest_all_user_multiple_aspaces_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let make_mapped = |name: &[u8]| -> Result<_, Status> {
+            let aspace = VmAspace::create(Type::User, &NameArray::from_bytes(name))
+                .ok_or(Status::NO_MEMORY)?;
+            let aspace_guard = DropGuard::new(aspace, |a| {
+                let _ = a.destroy();
+            });
+            let (vmo, _pages) = make_committed_pager_vmo::<1>(
+                /*trap_dirty=*/ false, /*resizable=*/ false,
+            )?;
+            let vmar = aspace_guard.root_vmar().ok_or(Status::BAD_STATE)?;
+            let res = vmar.create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(vmo),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )?;
+            let mapping_guard = DropGuard::new(res.mapping, |m| {
+                let _ = m.destroy();
+            });
+            mapping_guard.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false)?;
+            aspace_guard.arch_aspace().query(res.base)?;
+            Ok((aspace_guard, mapping_guard, res.base))
+        };
+
+        // `harvest_all_user_accessed_bits` walks back-to-front, so list order here is
+        // `a_old`, `a_mid`, `a_dying`, `a_high`, `a_new` and the scan visits them in reverse.
+        let (a_old, m_old, base_old) = unwrap_ok!(make_mapped(b"harvest_multi_old"));
+        let a_mid = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"harvest_multi_mid") }
+        ));
+        // Destroy `a_mid` while retaining its `RefPtr` so it stays linked in the global aspace list
+        // with no remaining mappings.
+        assert_ok!(a_mid.destroy());
+
+        // Drop `a_dying`'s sole reference count to 0 without calling `recycle` yet, keeping it
+        // linked in the global aspace list to deterministically exercise a failed
+        // `RefPtr::make_ref_ptr_upgrade_from_raw` between `a_new` and `a_old`.
+        let a_dying = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"harvest_multi_dying") }
+        ));
+        assert_ok!(a_dying.destroy());
+        let dying_raw = RefPtr::into_raw(a_dying);
+        // SAFETY: `dying_raw` came from `RefPtr::into_raw` on a live, initialized `VmAspace` to
+        // which this test owns one reference, so it is non-null, aligned, and unaliased by `&mut`.
+        // The temporary shared borrow ends before `release_raw` runs below.
+        let dying_ref_count = from_ref(unsafe { (*dying_raw).ref_count() });
+        // SAFETY: `dying_ref_count` is non-null, aligned, and points to `a_dying`'s live,
+        // initialized `RefCounted`. This test transfers its single owned reference into
+        // `release_raw` and accesses `dying_raw` afterwards only if it returns `true`.
+        let released_last = unsafe { RefCounted::release_raw(dying_ref_count) };
+        assert_true!(released_last);
+        let dying_guard = DropGuard::new(dying_raw, |raw| {
+            // SAFETY: `raw` came from `RefPtr::into_raw` on a heap-allocated user `VmAspace`
+            // (non-null, aligned, initialized, full-allocation provenance, `Send`), and
+            // `release_raw` returned `true` above so no `RefPtr` remains (and upgrades reject
+            // refcount 0). `raw` is not used after `recycle`.
+            unsafe { <VmAspace as Recyclable>::recycle(NonNull::new_unchecked(raw.cast_mut())) };
+        });
+
+        let (a_high, _m_high, base_high) = unwrap_ok!(make_mapped(b"harvest_multi_high"));
+        let high_vmar = unwrap_some!(a_high.root_vmar());
+        assert_ok!(high_vmar.set_memory_priority(MemoryPriority::High));
+        let (a_new, _m_new, base_new) = unwrap_ok!(make_mapped(b"harvest_multi_new"));
+
+        // Two `FreeUnaccessed` passes walk across `a_new`, skip `a_high`, fail to upgrade
+        // `a_dying`, harvest empty `a_mid`, and reach `a_old`. (On x86_64 `map_range` leaves the
+        // accessed bit clear so unmapping can occur on pass 1; two passes cover both x86_64 and
+        // aarch64.)
+        harvest_access_bits(NonTerminalAction::FreeUnaccessed, TerminalAction::UpdateAgeAndHarvest);
+        harvest_access_bits(NonTerminalAction::FreeUnaccessed, TerminalAction::UpdateAgeAndHarvest);
+
+        // SAFETY: `dying_raw` stays live, aligned, initialized, and unaliased by `&mut` until
+        // `dying_guard` recycles it immediately below.
+        let dying_ref_count_after = unsafe { (*dying_raw).ref_count().ref_count_debug() };
+        expect_eq!(0, dying_ref_count_after);
+        drop(dying_guard);
+
+        // High-priority `a_high` must remain mapped on all architectures.
+        expect_ok!(a_high.arch_aspace().query(base_high).map(|_| ()));
+
+        // With `a_old`, `a_mid`, and `a_new` all idle, a `Retain` pass must skip all three.
+        let skipped_before = VmAspace::accessed_harvests_skipped_for_test();
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        let skipped_after = VmAspace::accessed_harvests_skipped_for_test();
+        expect_true!(skipped_after - skipped_before >= 3);
+
+        // RISC-V does not currently track accessed bits in intermediate page tables, so it cannot
+        // reclaim page tables for `NonTerminalAction::FreeUnaccessed`; the traversal above still
+        // runs there.
+        if !cfg!(target_arch = "riscv64") {
+            expect_err!(a_old.arch_aspace().query(base_old), Status::NOT_FOUND);
+            expect_err!(a_new.arch_aspace().query(base_new), Status::NOT_FOUND);
+
+            // Re-map only `a_old` and verify two more `FreeUnaccessed` passes skip the already-idle
+            // `a_new` and `a_mid` entries (`pt_harvest_since_active == 2`) and still reclaim
+            // `a_old`.
+            assert_ok!(m_old.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
+            expect_ok!(a_old.arch_aspace().query(base_old).map(|_| ()));
+            let skipped_before = VmAspace::accessed_harvests_skipped_for_test();
+            harvest_access_bits(
+                NonTerminalAction::FreeUnaccessed,
+                TerminalAction::UpdateAgeAndHarvest,
+            );
+            harvest_access_bits(
+                NonTerminalAction::FreeUnaccessed,
+                TerminalAction::UpdateAgeAndHarvest,
+            );
+            let skipped_after = VmAspace::accessed_harvests_skipped_for_test();
+            expect_true!(skipped_after - skipped_before >= 4);
+            expect_err!(a_old.arch_aspace().query(base_old), Status::NOT_FOUND);
+            expect_ok!(a_high.arch_aspace().query(base_high).map(|_| ()));
+        }
+
+        drop(a_mid);
+    }
+
+    /// Harvest concurrently with user aspace create/destroy churn and a second harvester.
+    #[test]
+    fn vmaspace_harvest_all_user_concurrent_churn_test() {
+        const HARVEST_ITERATIONS: usize = 16;
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let (vmo, _pages) = unwrap_ok!(make_committed_pager_vmo::<1>(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+
+        struct ChurnState<'a> {
+            running: AtomicBool,
+            failed: AtomicBool,
+            started: &'a AutounsignalEvent,
+            vmo: RefPtr<VmObject>,
+        }
+
+        fn churn_once(vmo: &RefPtr<VmObject>) -> Result<(), Status> {
+            let aspace =
+                VmAspace::create(Type::User, &const { NameArray::from_bytes(b"harvest_churn") })
+                    .ok_or(Status::NO_MEMORY)?;
+            let map_result = (|| -> Result<(), Status> {
+                let vmar = aspace.root_vmar().ok_or(Status::BAD_STATE)?;
+                let res = vmar.create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    0,
+                    vmo.clone(),
+                    0,
+                    ARCH_RW_USER_FLAGS,
+                )?;
+                res.mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false)
+            })();
+            let destroy_result = aspace.destroy();
+            map_result.and(destroy_result)
+        }
+
+        extern "C" fn churn_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to a live, aligned, `Sync` `ChurnState` that outlives this
+            // thread because the spawning test joins it via `DropGuard` before `state` drops.
+            let state = unsafe { arg.cast::<ChurnState<'_>>().as_ref_unchecked() };
+            let mut signaled = false;
+            while state.running.load(Ordering::Acquire) {
+                let result = churn_once(&state.vmo);
+                if !signaled {
+                    signaled = true;
+                    state.started.signal();
+                }
+                if result.is_err() {
+                    state.failed.store(true, Ordering::Release);
+                    return -1;
+                }
+            }
+            if !signaled {
+                state.started.signal();
+            }
+            0
+        }
+
+        extern "C" fn harvest_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to a live, aligned, `Sync` `ChurnState` that outlives this
+            // thread because the spawning test joins it via `DropGuard` before `state` drops.
+            let state = unsafe { arg.cast::<ChurnState<'_>>().as_ref_unchecked() };
+            let mut iteration = 0usize;
+            while state.running.load(Ordering::Acquire) {
+                let action = if iteration.is_multiple_of(2) {
+                    NonTerminalAction::FreeUnaccessed
+                } else {
+                    NonTerminalAction::Retain
+                };
+                VmAspace::harvest_all_user_accessed_bits(
+                    action,
+                    TerminalAction::UpdateAgeAndHarvest,
+                );
+                iteration += 1;
+            }
+            0
+        }
+
+        stack_pin_init!(let started = AutounsignalEvent::init_unsignaled());
+        let state = ChurnState {
+            running: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            started: &started,
+            vmo: VmObjectPaged::into_vm_object(vmo),
+        };
+        fn assert_sync<T: Sync>(_: &T) {}
+        assert_sync(&state);
+        let arg = from_ref(&state).cast_mut().cast::<c_void>();
+
+        // SAFETY: The name is a NUL-terminated C string literal, `churn_worker` and `arg` are safe
+        // to run on a new thread while `state` (verified `Sync` above) stays alive until
+        // `churn_guard` joins it below, and this test runs in a blockable context with no spinlocks
+        // or active `ChainLockTransaction` held.
+        let churn_thread =
+            unwrap_ok!(unsafe { thread::spawn(c"harvest-churn".as_ptr(), churn_worker, arg) });
+        let churn_guard = DropGuard::new(churn_thread, |t| {
+            state.running.store(false, Ordering::Release);
+            // SAFETY: `t` is a distinct, undetached, unjoined thread owned solely by this guard,
+            // no `&Thread` to it is live, and this test is in a blockable context holding neither
+            // thread locks nor an active `ChainLockTransaction`.
+            let _ = unsafe { t.join(InstantMono::INFINITE) };
+        });
+
+        // SAFETY: Same preconditions as `churn_thread` above, for `harvest_worker`, joined by
+        // `harvest_guard` below before `state` drops.
+        let harvest_thread =
+            unwrap_ok!(unsafe { thread::spawn(c"harvest-peer".as_ptr(), harvest_worker, arg) });
+        let harvest_guard = DropGuard::new(harvest_thread, |t| {
+            state.running.store(false, Ordering::Release);
+            // SAFETY: Same preconditions as joining `churn_thread` above.
+            let _ = unsafe { t.join(InstantMono::INFINITE) };
+        });
+
+        let _ = started.wait(&Deadline::infinite());
+        for iteration in 0..HARVEST_ITERATIONS {
+            let action = if iteration.is_multiple_of(2) {
+                NonTerminalAction::FreeUnaccessed
+            } else {
+                NonTerminalAction::Retain
+            };
+            VmAspace::harvest_all_user_accessed_bits(action, TerminalAction::UpdateAgeAndHarvest);
+        }
+
+        state.running.store(false, Ordering::Release);
+        drop(harvest_guard);
+        drop(churn_guard);
+        expect_false!(state.failed.load(Ordering::Acquire));
     }
 
     /// Doesn't do anything, just prints all aspaces.
