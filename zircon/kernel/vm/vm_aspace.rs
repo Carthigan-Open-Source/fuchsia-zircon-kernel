@@ -40,7 +40,7 @@ use boot_options::BootOptions;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::hint;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::{DropGuard, ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicI64, Ordering};
@@ -1822,6 +1822,11 @@ impl VmAspace {
     /// Internal use function for mapping VMOs.  Do not use.  This is exposed in
     /// the public API purely for tests.
     ///
+    /// Returns `Err(Status::BAD_STATE)` if `self` has no root VMAR (for example, if it has been
+    /// destroyed). On error, any mapping created by this call is destroyed and the pin added by
+    /// this call is released, unless destroying the mapping fails with an error other than
+    /// `Status::BAD_STATE` (in which case both the mapping and pin remain in place).
+    ///
     /// # Safety
     ///
     /// The caller must ensure that creating a mapping with the specified range and flags is sound.
@@ -1853,6 +1858,11 @@ impl VmAspace {
     }
 
     /// Internal implementation for mapping a VMO into this address space.
+    ///
+    /// Returns `Err(Status::BAD_STATE)` if `self` has no root VMAR (for example, if it has been
+    /// destroyed). On error, any mapping created by this call is destroyed and the pin added by
+    /// this call is released, unless destroying the mapping fails with an error other than
+    /// `Status::BAD_STATE` (in which case both the mapping and pin remain in place).
     ///
     /// # Safety
     ///
@@ -1917,9 +1927,15 @@ impl VmAspace {
         // TODO: Enforce all callers to be passing `Commit::Yes`; the range is committed here
         // either way.
         vmo.commit_range_pinned(offset, size as u64, true)?;
+        // Keep an owning reference across both mapping creation and `map_range`: a concurrent
+        // `VmAspace::destroy` clears the mapping's VMO reference without unpinning.
+        let unpin = DropGuard::new(vmo.clone(), |vmo| {
+            hint::cold_path();
+            vmo.unpin(offset, size as u64);
+        });
 
         // allocate a region and put it in the aspace list
-        let r = self.root_vmar().expect("root vmar is null").create_vm_mapping_no_overwrite(
+        let r = self.root_vmar().ok_or(Status::BAD_STATE)?.create_vm_mapping_no_overwrite(
             vmar_offset,
             size,
             align_pow2,
@@ -1928,12 +1944,25 @@ impl VmAspace {
             offset,
             arch_mmu_flags,
         )?;
+        // Destroy the mapping before unpinning, as in `free_region`, so we never unpin a live
+        // mapping. `Status::BAD_STATE` means the mapping is already dead (for example, from a
+        // concurrent `VmAspace::destroy`, which does not unpin); any other error leaves the mapping
+        // alive, so keep the pin in that case.
+        let cleanup = DropGuard::new((r.mapping, unpin), |(mapping, unpin)| {
+            hint::cold_path();
+            if !matches!(mapping.destroy(), Ok(()) | Err(Status::BAD_STATE)) {
+                let _ = DropGuard::dismiss(unpin);
+            }
+        });
 
         // if we're committing it, map the region now
         // TODO: Enforce all callers to be passing `Commit::Yes`.
         if commit == Commit::Yes {
-            r.mapping.map_range(0, size, true, false)?;
+            cleanup.0.map_range(0, size, true, false)?;
         }
+
+        let (_, unpin) = DropGuard::dismiss(cleanup);
+        let _ = DropGuard::dismiss(unpin);
 
         // return the vaddr
         Ok(r.base)

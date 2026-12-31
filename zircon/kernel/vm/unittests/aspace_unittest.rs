@@ -61,6 +61,7 @@ mod aspace_rs {
         make_private_attribution_counts, reserve_kernel_aspace_top,
         verify_continuous_attribution_bytes, verify_mapped_page_range,
     };
+    use core::cell::Cell;
     use core::ffi::c_void;
     use core::fmt::Write;
     use core::mem::{DropGuard, MaybeUninit, size_of, size_of_val};
@@ -281,6 +282,235 @@ mod aspace_rs {
             )
         };
         assert_err!(err, Status::INVALID_ARGS);
+    }
+
+    /// Checks that `VmAspace::map_object_internal` cleans up mappings and pins on failure.
+    #[test]
+    fn vmm_map_object_internal_failure_unpins() {
+        const VMO_SIZE: u64 = 3 * PAGE_SIZE;
+        const MAP_OFFSET: u64 = PAGE_SIZE;
+        const MAP_SIZE: usize = 2 * PAGE_SIZE_USIZE;
+
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        // Cleared if `aspace.destroy()` fails so `vm_page` is leaked rather than freed while a
+        // mapping of `pa` could still exist.
+        let may_free_page = Cell::new(true);
+        // Declared before `aspace` so `aspace` is destroyed before `vm_page` returns to the PMM.
+        let _free_page = DropGuard::new(vm_page, |page| {
+            if !may_free_page.get() {
+                return;
+            }
+            // SAFETY: `page` is a valid, allocated, non-loaned page from `pmm::alloc_page(0)` that
+            // is exclusively owned by this test, has not been freed, and is not in any page queue.
+            // Only `pa` is passed to `alloc_physical` (which does not take ownership of or enqueue
+            // `page`), and `aspace` was either never created or successfully destroyed before this
+            // guard runs (otherwise `may_free_page` is `false`). Ownership transfers to the PMM,
+            // and neither `page` nor `pa` is used afterward.
+            unsafe { pmm::free_page(page) };
+        });
+
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::LowKernel,
+            &const { NameArray::from_bytes(b"map-fail-test") },
+        ));
+        let aspace = DropGuard::new(aspace, |a| {
+            if a.destroy().is_err() {
+                may_free_page.set(false);
+            }
+        });
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+
+        // Fill the entire root VMAR so `create_vm_mapping_no_overwrite` fails after pinning.
+        let filler = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            root_vmar.size(),
+            0,
+            vmar::flag::SPECIFIC,
+            &const { NameArray::from_bytes(b"filler") },
+        ));
+
+        // Use a non-zero offset and multi-page size so unpinning the wrong offset or only a single
+        // page is caught.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, VMO_SIZE));
+        let base_vmo = VmObjectPaged::into_vm_object(vmo.clone());
+        // SAFETY: `base_vmo` is a fresh, test-owned paged VMO of size `VMO_SIZE`,
+        // `[MAP_OFFSET, MAP_OFFSET + MAP_SIZE)` is an in-bounds page-aligned range, `ARCH_RW_FLAGS`
+        // selects cached kernel read-write permissions matching the VMO's RAM cache policy, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space.
+        let err = unsafe {
+            aspace.map_object_internal(
+                base_vmo,
+                &const { NameArray::from_bytes(b"test") },
+                MAP_OFFSET,
+                MAP_SIZE,
+                0,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(err, Status::NO_RESOURCES);
+        expect_eq!(vmo.vmo().num_mappings(), 0);
+        expect_false!(vmo.debug_is_range_pinned(MAP_OFFSET, PAGE_SIZE));
+        expect_false!(vmo.debug_is_range_pinned(MAP_OFFSET + PAGE_SIZE, PAGE_SIZE));
+        // SAFETY: No future mappings of `vmo` are created before it is dropped; per
+        // `set_mapping_cache_policy`'s contract, any unexpectedly remaining mapping or pin returns
+        // `Err(Status::BAD_STATE)` without changing the policy.
+        expect_ok!(unsafe { vmo.set_mapping_cache_policy(CachePolicy::Uncached) });
+
+        // `alloc_contiguous` and `alloc_physical` share `map_object_internal_impl`; on a `SPECIFIC`
+        // collision they must unpin their newly created VMO before dropping it.
+        // SAFETY: `alloc_contiguous` backs the single-page `PAGE_SIZE_USIZE` mapping with a fresh
+        // contiguous paged VMO, `ARCH_RW_FLAGS` selects cached kernel read-write permissions, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space whose
+        // `filler` sub-VMAR contains no live mappings (so `aspace.base()` is never loaded or
+        // dereferenced).
+        let contig_err = unsafe {
+            aspace.alloc_contiguous(
+                &const { NameArray::from_bytes(b"test-contig") },
+                PAGE_SIZE_USIZE,
+                Some(aspace.base()),
+                0,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(contig_err, Status::ALREADY_EXISTS);
+
+        // SAFETY: `[pa, pa + PAGE_SIZE_USIZE)` is a single, page-aligned, exclusively owned PMM RAM
+        // page kept allocated until after `aspace` is successfully destroyed, `ARCH_RW_FLAGS` uses
+        // `CachePolicy::Cached` (matching the physmap) with kernel read-write permissions, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space.
+        let phys_err = unsafe {
+            aspace.alloc_physical(
+                &const { NameArray::from_bytes(b"test-phys") },
+                PAGE_SIZE_USIZE,
+                Some(aspace.base()),
+                0,
+                pa,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(phys_err, Status::ALREADY_EXISTS);
+
+        // Release `filler` and trigger a `map_range` failure after `create_vm_mapping_no_overwrite`
+        // succeeds: write-only flags (without `read`) pass VMAR flag validation and are rejected by
+        // `ArchVmAspace::map` on all architectures.
+        assert_ok!(filler.destroy());
+        let vmo2 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, VMO_SIZE));
+        let base_vmo2 = VmObjectPaged::into_vm_object(vmo2.clone());
+        let write_only = ArchMmuFlags { write: true, ..ArchMmuFlags::new() };
+        // SAFETY: `base_vmo2` is a fresh, test-owned paged VMO of size `VMO_SIZE`,
+        // `[MAP_OFFSET, MAP_OFFSET + MAP_SIZE)` is a non-empty, in-bounds, page-aligned range,
+        // `write_only` keeps `CachePolicy::Cached` with `read: false`, `aspace` is a test-owned,
+        // non-user, never-activated `Type::LowKernel` address space, and per `ArchVmAspace::map`'s
+        // documented contract, non-empty calls with `!mmu_flags.read` return
+        // `Err(Status::INVALID_ARGS)` without mapping any pages.
+        let map_range_err = unsafe {
+            aspace.map_object_internal(
+                base_vmo2,
+                &const { NameArray::from_bytes(b"test-wo") },
+                MAP_OFFSET,
+                MAP_SIZE,
+                0,
+                Commit::Yes,
+                write_only,
+            )
+        };
+        expect_err!(map_range_err, Status::INVALID_ARGS);
+        expect_eq!(vmo2.vmo().num_mappings(), 0);
+        expect_false!(vmo2.debug_is_range_pinned(MAP_OFFSET, PAGE_SIZE));
+        expect_false!(vmo2.debug_is_range_pinned(MAP_OFFSET + PAGE_SIZE, PAGE_SIZE));
+        // SAFETY: No future mappings of `vmo2` are created before it is dropped; per
+        // `set_mapping_cache_policy`'s contract, any unexpectedly remaining mapping or pin returns
+        // `Err(Status::BAD_STATE)` without changing the policy.
+        expect_ok!(unsafe { vmo2.set_mapping_cache_policy(CachePolicy::Uncached) });
+
+        // Also verify `map_range` failure teardown for `alloc_contiguous` and `alloc_physical`
+        // (including the physical-VMO branch of `VmMapping::map_range`).
+        // SAFETY: `alloc_contiguous` backs the non-empty, single-page `PAGE_SIZE_USIZE` mapping
+        // with a fresh contiguous paged VMO, `write_only` keeps `CachePolicy::Cached` with
+        // `read: false`, `aspace` is a test-owned, non-user, never-activated `Type::LowKernel`
+        // address space, and per `ArchVmAspace::map`'s documented contract, non-empty calls with
+        // `!mmu_flags.read` return `Err(Status::INVALID_ARGS)` without mapping any pages.
+        let contig_map_range_err = unsafe {
+            aspace.alloc_contiguous(
+                &const { NameArray::from_bytes(b"test-contig-wo") },
+                PAGE_SIZE_USIZE,
+                None,
+                0,
+                Commit::Yes,
+                write_only,
+            )
+        };
+        expect_err!(contig_map_range_err, Status::INVALID_ARGS);
+
+        // SAFETY: `[pa, pa + PAGE_SIZE_USIZE)` is a non-empty, single, page-aligned, exclusively
+        // owned PMM RAM page kept allocated until after `aspace` is successfully destroyed,
+        // `write_only` keeps `CachePolicy::Cached` (matching the physmap) with `read: false`,
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space, and
+        // per `ArchVmAspace::map`'s documented contract, non-empty calls with `!mmu_flags.read`
+        // return `Err(Status::INVALID_ARGS)` without mapping any pages.
+        let phys_map_range_err = unsafe {
+            aspace.alloc_physical(
+                &const { NameArray::from_bytes(b"test-phys-wo") },
+                PAGE_SIZE_USIZE,
+                None,
+                0,
+                pa,
+                Commit::Yes,
+                write_only,
+            )
+        };
+        expect_err!(phys_map_range_err, Status::INVALID_ARGS);
+
+        // Confirm no mapping remains in `root_vmar` by reclaiming the entire address space.
+        let refill = root_vmar.create_sub_vmar(
+            0,
+            root_vmar.size(),
+            0,
+            vmar::flag::SPECIFIC,
+            &const { NameArray::from_bytes(b"refill") },
+        );
+        expect_ok!(refill.map(|_| ()));
+
+        let aspace = DropGuard::dismiss(aspace);
+        let destroy_status = aspace.destroy();
+        if destroy_status.is_err() {
+            may_free_page.set(false);
+        }
+        assert_ok!(destroy_status);
+        assert_true!(aspace.root_vmar().is_none());
+
+        // Mapping into a destroyed address space (no root VMAR) must return `BAD_STATE` and unpin
+        // the VMO instead of panicking.
+        let vmo3 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, VMO_SIZE));
+        let base_vmo3 = VmObjectPaged::into_vm_object(vmo3.clone());
+        // SAFETY: `base_vmo3` is a fresh, test-owned paged VMO of size `VMO_SIZE`,
+        // `[MAP_OFFSET, MAP_OFFSET + MAP_SIZE)` is an in-bounds page-aligned range, `ARCH_RW_FLAGS`
+        // selects cached kernel read-write permissions matching the VMO's RAM cache policy, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space that
+        // was already destroyed above (so `map_object_internal` returns `Err(Status::BAD_STATE)`
+        // without creating a mapping).
+        let destroyed_err = unsafe {
+            aspace.map_object_internal(
+                base_vmo3,
+                &const { NameArray::from_bytes(b"test-destroyed") },
+                MAP_OFFSET,
+                MAP_SIZE,
+                0,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(destroyed_err, Status::BAD_STATE);
+        expect_eq!(vmo3.vmo().num_mappings(), 0);
+        expect_false!(vmo3.debug_is_range_pinned(MAP_OFFSET, PAGE_SIZE));
+        expect_false!(vmo3.debug_is_range_pinned(MAP_OFFSET + PAGE_SIZE, PAGE_SIZE));
+        // SAFETY: No future mappings of `vmo3` are created before it is dropped; per
+        // `set_mapping_cache_policy`'s contract, any unexpectedly remaining mapping or pin returns
+        // `Err(Status::BAD_STATE)` without changing the policy.
+        expect_ok!(unsafe { vmo3.set_mapping_cache_policy(CachePolicy::Uncached) });
     }
 
     /// Allocates a vm address space object directly, allows it to go out of scope.

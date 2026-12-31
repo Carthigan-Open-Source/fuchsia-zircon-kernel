@@ -525,6 +525,10 @@ impl ArchVmAspace {
     ///    changing an existing mapping's paddr may perform
     ///    break-before-make and transiently unmap the page.
     ///
+    /// When `phys` is non-empty and `!mmu_flags.read`, this returns `Err(Status::INVALID_ARGS)`
+    /// without mapping any pages (assuming the initialization and virtual-range preconditions below
+    /// hold); callers, including unsafe code, may rely on this.
+    ///
     /// On error none of the provided pages will be mapped. In the case of `Upgrade` the state of
     /// any previous mappings is undefined, and could either still be present or be unmapped.
     ///
@@ -538,8 +542,9 @@ impl ArchVmAspace {
     /// - `phys.len() * page::SIZE` must not overflow `usize`,
     ///   `[vaddr, vaddr + phys.len() * page::SIZE)` must lie within `self`'s own non-aliased
     ///   canonical bounds, and every physical address in `phys` must be a valid physical page
-    ///   suitable for mapping with `mmu_flags` in this address space without invalidating or
-    ///   aliasing active kernel mappings.
+    ///   suitable for mapping with `mmu_flags` in this address space (aside from `!mmu_flags.read`,
+    ///   which is rejected as documented above) without invalidating or aliasing active kernel
+    ///   mappings.
     pub unsafe fn map(
         &self,
         vaddr: usize,
