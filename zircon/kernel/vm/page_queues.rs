@@ -2653,8 +2653,8 @@ impl PageQueues {
     pub fn peek_isolate(&self, mut lowest_queue: usize) -> Option<VmoBacklink> {
         // Ignore any requests to evict from the active queues as this is never allowed.
         lowest_queue = lowest_queue.max(NUM_ACTIVE_QUEUES);
-        // Whether we're allowed to peek from all but the active queues. Typically true only under
-        // OOM.
+        // Whether we're allowed to peek from all but the active queues (for example, under OOM or
+        // routine all-inactive reclamation).
         let peek_all_inactive = lowest_queue == NUM_ACTIVE_QUEUES;
 
         // TODO(adanis): Restructure this loop such that there is no question about its
