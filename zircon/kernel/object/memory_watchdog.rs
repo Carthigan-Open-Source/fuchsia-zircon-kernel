@@ -92,6 +92,60 @@ enum EvictionStrategy {
     Continuous = 1,
 }
 
+fn is_imminent_oom_enabled_for(watermarks: &[u64; NUM_WATERMARKS]) -> bool {
+    watermarks[PressureLevel::ImminentOutOfMemory as usize]
+        != watermarks[PressureLevel::OutOfMemory as usize]
+}
+
+/// Returns the inclusive `(lower, upper)` byte bounds for remaining at `level`, widening its
+/// enclosing `watermarks` by `debounce` and using `0` or `u64::MAX` on open ends.
+fn bounds_for_level(
+    level: PressureLevel,
+    watermarks: &[u64; NUM_WATERMARKS],
+    debounce: u64,
+) -> (u64, u64) {
+    // If ImminentOOM is disabled, we will never enter that level, and so we should never be
+    // asked to compute its bounds.
+    debug_assert!(
+        is_imminent_oom_enabled_for(watermarks) || level != PressureLevel::ImminentOutOfMemory
+    );
+    let mut lower = 0;
+    let mut upper = u64::MAX;
+    if (level as usize) > (PressureLevel::OutOfMemory as usize) {
+        lower = watermarks[level as usize - 1].saturating_sub(debounce);
+    }
+    if (level as usize) < NUM_WATERMARKS {
+        upper = watermarks[level as usize].saturating_add(debounce);
+    }
+    (lower, upper)
+}
+
+/// Returns `current` if `mem_bytes` remains within its debounced bounds; otherwise returns the
+/// highest-pressure level with `mem_bytes <= watermarks[level]`, or `PressureLevel::Normal`.
+fn compute_pressure_level(
+    current: PressureLevel,
+    mem_bytes: u64,
+    watermarks: &[u64; NUM_WATERMARKS],
+    debounce: u64,
+) -> PressureLevel {
+    let (lower, upper) = bounds_for_level(current, watermarks, debounce);
+    if mem_bytes >= lower && mem_bytes <= upper {
+        return current;
+    }
+
+    // Determine the new level using a simple O(N).
+    let mut new_level = PressureLevel::OutOfMemory as usize;
+    while new_level < NUM_WATERMARKS && mem_bytes > watermarks[new_level] {
+        new_level += 1;
+    }
+    let new_level = PressureLevel::try_from(new_level as u8).unwrap();
+    debug_assert_ne!(new_level, current);
+    debug_assert!(
+        is_imminent_oom_enabled_for(watermarks) || new_level != PressureLevel::ImminentOutOfMemory
+    );
+    new_level
+}
+
 #[repr(transparent)]
 struct RelaxedAtomicPressureLevel(RelaxedAtomicU8);
 
@@ -329,66 +383,63 @@ impl MemoryWatchdog {
         })
     }
 
-    fn is_imminent_oom_enabled(&self) -> bool {
-        // SAFETY: `mem_watermarks` is not modified after `init`.
-        unsafe {
-            (*self.mem_watermarks.get())[PressureLevel::ImminentOutOfMemory as usize]
-                != (*self.mem_watermarks.get())[PressureLevel::OutOfMemory as usize]
-        }
+    /// Returns the PMM free-page floor below which waitable allocations are delayed.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), after which `mem_watermarks` and
+    /// `watermark_debounce` are immutable.
+    unsafe fn delay_allocations_pages(&self) -> u64 {
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes happened-before this call, after
+        // which `mem_watermarks` and `watermark_debounce` are never modified or `&mut`-borrowed.
+        let (watermarks, debounce) =
+            unsafe { (&*self.mem_watermarks.get(), *self.watermark_debounce.get()) };
+        watermarks[PressureLevel::OutOfMemory as usize].saturating_sub(debounce) / PAGE_SIZE
     }
 
-    fn free_mem_bounds_for_level(&self, level: PressureLevel) -> (u64, u64) {
-        // If ImminentOOM is disabled, we will never enter that level, and so we should never be
-        // asked to compute its bounds.
-        debug_assert!(
-            self.is_imminent_oom_enabled() || level != PressureLevel::ImminentOutOfMemory
-        );
-        // Calculate the range, including debounce, for the current memory level.
-        let mut lower = 0;
-        let mut upper = u64::MAX;
-        // SAFETY: `mem_watermarks` and `watermark_debounce` are not modified after `init`.
-        unsafe {
-            if (level as usize) > (PressureLevel::OutOfMemory as usize) {
-                lower = (*self.mem_watermarks.get())[level as usize - 1]
-                    .saturating_sub(*self.watermark_debounce.get());
-            }
-            if (level as usize) < NUM_WATERMARKS {
-                upper = (*self.mem_watermarks.get())[level as usize]
-                    .saturating_add(*self.watermark_debounce.get());
-            }
-        }
-        (lower, upper)
+    /// Returns the debounced byte bounds for `level`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), after which `mem_watermarks` and
+    /// `watermark_debounce` are immutable.
+    unsafe fn free_mem_bounds_for_level(&self, level: PressureLevel) -> (u64, u64) {
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes happened-before this call, after
+        // which `mem_watermarks` and `watermark_debounce` are never modified or `&mut`-borrowed.
+        let (watermarks, debounce) =
+            unsafe { (&*self.mem_watermarks.get(), *self.watermark_debounce.get()) };
+        bounds_for_level(level, watermarks, debounce)
     }
 
-    fn calculate_pressure_level(&self) -> PressureLevel {
-        // Get the bounds for the current level, this is inclusive of the debounce.
+    /// Computes the next pressure level for `mem_bytes` relative to the current level.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), after which `mem_watermarks` and
+    /// `watermark_debounce` are immutable.
+    unsafe fn pressure_level_for_bytes(&self, mem_bytes: u64) -> PressureLevel {
         let current = self.mem_event_idx.load();
-        let (lower, upper) = self.free_mem_bounds_for_level(current);
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes happened-before this call, after
+        // which `mem_watermarks` and `watermark_debounce` are never modified or `&mut`-borrowed.
+        let (watermarks, debounce) =
+            unsafe { (&*self.mem_watermarks.get(), *self.watermark_debounce.get()) };
+        compute_pressure_level(current, mem_bytes, watermarks, debounce)
+    }
 
-        // Retrieve current free memory.
-        // SAFETY: Queries PMM free page count and reads `mem_watermarks` (not modified after
-        // `init`).
-        let (free_mem, watermarks) =
-            unsafe { (pmm::node().count_free_pages() * PAGE_SIZE, &*self.mem_watermarks.get()) };
-
-        // Check if still inside the bounds.
-        if free_mem >= lower && free_mem <= upper {
-            // No change.
-            return current;
-        }
-
-        // Determine the new level using a simple O(N).
-        let mut new_level = PressureLevel::OutOfMemory as usize;
-        while new_level < NUM_WATERMARKS && free_mem > watermarks[new_level] {
-            new_level += 1;
-        }
-        let new_level = PressureLevel::try_from(new_level as u8).unwrap();
-        debug_assert_ne!(new_level, current);
-        // If ImminentOOM is disabled, we should never compute it as the current level.
-        debug_assert!(
-            self.is_imminent_oom_enabled() || new_level != PressureLevel::ImminentOutOfMemory
-        );
-        new_level
+    /// Computes the next pressure level from current PMM free memory.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), after which `mem_watermarks` and
+    /// `watermark_debounce` are immutable.
+    unsafe fn calculate_pressure_level(&self) -> PressureLevel {
+        let free_mem = pmm::node().count_free_pages() * PAGE_SIZE;
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes happened-before this call.
+        unsafe { self.pressure_level_for_bytes(free_mem) }
     }
 
     /// Called by the `worker_thread` to determine if a kernel event needs to be signaled
@@ -477,7 +528,18 @@ impl MemoryWatchdog {
         }
     }
 
-    fn wait_for_mem_change(&self, deadline: &Deadline) {
+    /// Waits for a PMM free-memory state change or `deadline` in legacy mode.
+    ///
+    /// Called only on the single `worker_thread` in a blockable thread context so `mem_event_idx`,
+    /// `set_free_memory_signal`, and `continuous_eviction_active` stay serialized, and with
+    /// `mem_event_idx != PressureLevel::OutOfMemory`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), after which `mem_watermarks`,
+    /// `watermark_debounce`, and `free_mem_target` are immutable.
+    unsafe fn wait_for_mem_change(&'static self, deadline: &Deadline) {
         let prev = self.mem_event_idx.load();
         // Coming into this method we must not be in the `OutOfMemory` state, as if this were
         // possible allocations would be stalled and we would be waiting for a memory state
@@ -490,8 +552,12 @@ impl MemoryWatchdog {
         let mut set_free_memory_failed_iterations: u32 = 0;
         // This loop can iterate many times as it is woken up by both pmm state changes and, if
         // continuous eviction is enabled, page queues state changes.
-        // SAFETY: `mem_watermarks`, `watermark_debounce`, and `free_mem_target` are not modified
-        // after `init`, and `mem_state_signal` is valid for the lifetime of `self`.
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes and `initialized` publication
+        // happened-before this call, discharging `free_mem_bounds_for_level`,
+        // `delay_allocations_pages`, `calculate_pressure_level`, and reading
+        // `*self.free_mem_target.get()` (never modified or `&mut`-borrowed after `init` publishes
+        // `initialized`). `&'static self` keeps `mem_state_signal` alive and pinned for the
+        // lifetime of the kernel, discharging `set_free_memory_signal`'s liveness requirement.
         unsafe {
             loop {
                 let cur_level = self.mem_event_idx.load();
@@ -500,14 +566,11 @@ impl MemoryWatchdog {
                 // the free memory signal in this state.
                 debug_assert_ne!(cur_level, PressureLevel::OutOfMemory);
                 let (lower, upper) = self.free_mem_bounds_for_level(cur_level);
-                let delay_alloc_level = ((*self.mem_watermarks.get())
-                    [PressureLevel::OutOfMemory as usize]
-                    .saturating_sub(*self.watermark_debounce.get()))
-                    / PAGE_SIZE;
+                let delay_allocations_pages = self.delay_allocations_pages();
                 if pmm::node().set_free_memory_signal(
                     lower / PAGE_SIZE,
                     upper / PAGE_SIZE,
-                    delay_alloc_level,
+                    delay_allocations_pages,
                     core::ptr::from_ref(self.mem_state_signal.as_event()).cast_mut(),
                 ) {
                     // After having successfully set the event check again for any allocation
@@ -562,7 +625,88 @@ impl MemoryWatchdog {
         }
     }
 
-    fn worker_thread(&self) -> ! {
+    /// Escalates `mem_event_idx` to `PressureLevel::OutOfMemory` when
+    /// `oom_trigger_on_alloc_failure` is enabled and the PMM has recorded an allocation failure.
+    ///
+    /// Called only on the single `worker_thread` to preserve the single-writer invariant on
+    /// `mem_event_idx`.
+    fn check_alloc_failure_and_escalate(&self) {
+        if BootOptions::get().oom_trigger_on_alloc_failure && pmm::node().has_alloc_failed_no_mem()
+        {
+            let first_failure = pmm::node().get_first_alloc_failure();
+            // This log message is load-bearing server-side as it's used to identify the
+            // culprit of the OOM.
+            // Please notify //src/developer/forensics/OWNERS upon changing.
+            kprintln!(
+                "memory-pressure: failed one or more allocations (first reported type: \
+                 {:s}, size: {}, free memory: {}MB), escalating to oom...",
+                first_failure.type_str(),
+                first_failure.size,
+                (first_failure.free_count * PAGE_SIZE) / MB
+            );
+            self.mem_event_idx.store(PressureLevel::OutOfMemory);
+        }
+    }
+
+    /// Unsignals `prev` and signals `next` on `mem_pressure_events`.
+    ///
+    /// Called only on the single `worker_thread` so pressure-event transitions stay serialized.
+    ///
+    /// # Panics
+    ///
+    /// Panics if either event slot is `None` or if `user_signal_self` returns an error.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), after which `mem_pressure_events` is immutable.
+    unsafe fn switch_pressure_events(&self, prev: PressureLevel, next: PressureLevel) {
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes happened-before this call, after
+        // which `mem_pressure_events` is never modified or `&mut`-borrowed.
+        let events = unsafe { &*self.mem_pressure_events.get() };
+        if let Err(status) =
+            events[prev as usize].as_ref().unwrap().user_signal_self(zx_types::ZX_EVENT_SIGNALED, 0)
+        {
+            panic!(
+                "memory-pressure: unsignal memory event {} failed: {}\n",
+                pressure_level_to_string(prev),
+                status.into_raw()
+            );
+        }
+        if let Err(status) =
+            events[next as usize].as_ref().unwrap().user_signal_self(0, zx_types::ZX_EVENT_SIGNALED)
+        {
+            panic!(
+                "memory-pressure: signal memory event {} failed: {}\n",
+                pressure_level_to_string(next),
+                status.into_raw()
+            );
+        }
+    }
+
+    /// Runs the watchdog worker loop.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), and that this is called at most once on the
+    /// single `worker_thread` in normal (non-interrupt, blockable) thread context, never
+    /// re-entrantly or from `eviction_trigger_callback`.
+    unsafe fn worker_thread(&'static self) -> ! {
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes happened-before this call and
+        // at-most-once, non-interrupt, blockable execution on the single `worker_thread`.
+        unsafe { self.worker_thread_legacy() }
+    }
+
+    /// Runs the legacy free-memory watchdog worker loop.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `init` has finished all `UnsafeCell` writes and published
+    /// `initialized` (happens-before this call), and that this is called at most once on the
+    /// single `worker_thread` in normal (non-interrupt, blockable) thread context, never
+    /// re-entrantly or from `eviction_trigger_callback`.
+    unsafe fn worker_thread_legacy(&'static self) -> ! {
         // Tracks whether we have logged entering the OOM state. Used to rate limit logs when
         // bouncing in and out of OOM rapidly. Hysteresis delays confirming the transition
         // to a lower pressure state, so we can re-enter OOM multiple times before that
@@ -573,9 +717,22 @@ impl MemoryWatchdog {
         let mut total_oom_evicted_pages: u64 = 0;
         let mut total_oom_eviction_duration = DurationMono::ZERO;
 
-        // SAFETY: `worker_thread` is the single thread that mutates `prev_mem_event_idx`,
-        // `prev_mem_state_eval_time`, `min_free_target`, and `eviction_trigger` (after `init`),
-        // and reads configuration fields that are immutable after `init`.
+        // SAFETY: Caller guarantees `init`'s `UnsafeCell` writes and `initialized` publication
+        // happened-before this call and at-most-once, non-interrupt, blockable execution on the
+        // single `worker_thread` (outside `eviction_trigger_callback`). Thus:
+        // - `prev_mem_event_idx` and `prev_mem_state_eval_time` are solely accessed (read and
+        //   written) here;
+        // - `eviction_trigger` is only borrowed as shared `&Timer` (never moved or
+        //   `&mut`-borrowed; `self` is pinned in `'static` storage), with external `cancel` and
+        //   `set_oneshot` calls serialized here (see also the `Pin::new_unchecked` / `set_oneshot`
+        //   comment below);
+        // - `min_free_target` is written only after `Timer::cancel()` returns from outside the
+        //   callback (whose `# Safety-usable invariant` ensures no callback is active or starts
+        //   until re-armed and prior callback effects happen-before return) and before
+        //   `set_oneshot` re-arms `eviction_trigger_callback`;
+        // - post-`init` configuration fields are never modified or `&mut`-borrowed after `init`
+        //   publishes `initialized`, and the preconditions of `calculate_pressure_level`,
+        //   `switch_pressure_events`, and `wait_for_mem_change` are satisfied.
         unsafe {
             loop {
                 // If we've hit OOM level perform some immediate synchronous eviction to attempt to
@@ -626,22 +783,7 @@ impl MemoryWatchdog {
                 // pressure level to trigger an OOM response immediately.  The idea
                 // here is that usermode processes may not be able to handle allocation
                 // failure and therefore could have become wedged in some way.
-                if BootOptions::get().oom_trigger_on_alloc_failure
-                    && pmm::node().has_alloc_failed_no_mem()
-                {
-                    let first_failure = pmm::node().get_first_alloc_failure();
-                    // This log message is load-bearing server-side as it's used to identify the
-                    // culprit of the OOM.
-                    // Please notify //src/developer/forensics/OWNERS upon changing.
-                    kprintln!(
-                        "memory-pressure: failed one or more allocations (first reported type: \
-                         {:s}, size: {}, free memory: {}MB), escalating to oom...",
-                        first_failure.type_str(),
-                        first_failure.size,
-                        (first_failure.free_count * PAGE_SIZE) / MB
-                    );
-                    self.mem_event_idx.store(PressureLevel::OutOfMemory);
-                }
+                self.check_alloc_failure_and_escalate();
 
                 let time_now = current_mono_time();
 
@@ -736,33 +878,10 @@ impl MemoryWatchdog {
                         self.continuous_eviction_active.store(false, Ordering::SeqCst);
                     }
 
-                    // Unsignal the last event that was signaled.
-                    if let Err(status) = (*self.mem_pressure_events.get())
-                        [*self.prev_mem_event_idx.get() as usize]
-                        .as_ref()
-                        .unwrap()
-                        .user_signal_self(zx_types::ZX_EVENT_SIGNALED, 0)
-                    {
-                        panic!(
-                            "memory-pressure: unsignal memory event {} failed: {}\n",
-                            pressure_level_to_string(*self.prev_mem_event_idx.get()),
-                            status.into_raw()
-                        );
-                    }
-
-                    // Signal event corresponding to the new memory state.
-                    if let Err(status) = (*self.mem_pressure_events.get())
-                        [self.mem_event_idx.load() as usize]
-                        .as_ref()
-                        .unwrap()
-                        .user_signal_self(0, zx_types::ZX_EVENT_SIGNALED)
-                    {
-                        panic!(
-                            "memory-pressure: signal memory event {} failed: {}\n",
-                            pressure_level_to_string(self.mem_event_idx.load()),
-                            status.into_raw()
-                        );
-                    }
+                    self.switch_pressure_events(
+                        *self.prev_mem_event_idx.get(),
+                        self.mem_event_idx.load(),
+                    );
                     *self.prev_mem_event_idx.get() = self.mem_event_idx.load();
                     *self.prev_mem_state_eval_time.get() = time_now;
 
@@ -915,7 +1034,7 @@ impl MemoryWatchdog {
                     (*self.eviction_delay_ms.get()).into_millis()
                 );
 
-                if self.is_imminent_oom_enabled() {
+                if is_imminent_oom_enabled_for(watermarks) {
                     kprintln!(
                         "memory-pressure: ImminentOutOfMemory watermark - {}MB",
                         watermarks[PressureLevel::ImminentOutOfMemory as usize] / MB
@@ -923,10 +1042,22 @@ impl MemoryWatchdog {
                 }
 
                 extern "C" fn memory_worker_thread(arg: *mut c_void) -> i32 {
-                    // SAFETY: `arg` is a valid pointer to `MemoryWatchdog` passed to
-                    // `create_with_priority`.
-                    let watchdog = unsafe { &*arg.cast::<MemoryWatchdog>() };
-                    watchdog.worker_thread()
+                    // SAFETY: `arg` was created via `core::ptr::from_ref(self)` from
+                    // `init(&'static self, ...)` and `MemoryWatchdog: Sync`, so it points to a
+                    // valid, aligned, `'static` `MemoryWatchdog`.
+                    let watchdog: &'static MemoryWatchdog =
+                        unsafe { &*arg.cast::<MemoryWatchdog>() };
+                    // Synchronize with `init`'s `Release` store to `initialized`, which follows
+                    // all `UnsafeCell` writes and precedes `worker_thread.resume()`.
+                    assert!(watchdog.initialized.load(Ordering::Acquire));
+                    // SAFETY: The `Acquire` load above observed `true` from `init`'s `Release`
+                    // store, so all `init` `UnsafeCell` writes (including `executor`,
+                    // `mem_pressure_events`, `worker_thread`, and configuration fields)
+                    // happened-before this call with no remaining `&mut` borrows. `init`'s
+                    // `# Safety` guarantees it runs at most once, so no second `init` mutates
+                    // those fields or spawns another worker; this entry runs once in normal,
+                    // non-interrupt, blockable thread context on the sole `worker_thread`.
+                    unsafe { watchdog.worker_thread() }
                 }
 
                 *self.worker_thread.get() = Some(
@@ -1011,45 +1142,42 @@ impl MemoryWatchdog {
         }
         // SAFETY: `self.initialized` (`Acquire`) synchronizes-with `init`'s `Release` store, and
         // `mem_watermarks` and `watermark_debounce` are not modified thereafter.
-        unsafe {
-            let mut buf1 = [0u8; pretty::MAX_FORMAT_SIZE_LEN];
-            let mut buf2 = [0u8; pretty::MAX_FORMAT_SIZE_LEN];
-            kprint!("watermarks: [");
-            for i in 0..NUM_WATERMARKS {
-                let level = PressureLevel::try_from(i as u8).unwrap();
-                kprint!(
-                    "{:s}: {:s}{:s}",
-                    pressure_level_to_string(level),
-                    pretty::format_size_rs(&mut buf1, (*self.mem_watermarks.get())[i] as usize),
-                    if i + 1 == NUM_WATERMARKS { "]\n" } else { ", " }
-                );
-            }
-            let current = self.mem_event_idx.load();
-            let (lower, upper) = self.free_mem_bounds_for_level(current);
-            kprintln!(
-                "debounce: {:s}",
-                pretty::format_size_rs(&mut buf1, *self.watermark_debounce.get() as usize)
-            );
-            kprintln!("current state: {} [{:s}]", current as u8, pressure_level_to_string(current));
-            kprintln!(
-                "current bounds: [{:s}, {:s}]",
-                pretty::format_size_rs(&mut buf1, lower as usize),
-                pretty::format_size_rs(&mut buf2, upper as usize)
-            );
-            kprintln!(
-                "free memory: {:s}",
-                pretty::format_size_rs(
-                    &mut buf1,
-                    (pmm::node().count_free_pages() * PAGE_SIZE) as usize
-                )
-            );
-            let stats = StallAggregator::get().read_stats();
-            kprintln!(
-                "memory stall time: some {}, full {}",
-                stats.stalled_time_some.into_nanos(),
-                stats.stalled_time_full.into_nanos()
+        let (watermarks, debounce) =
+            unsafe { (*self.mem_watermarks.get(), *self.watermark_debounce.get()) };
+        let mut buf1 = [0u8; pretty::MAX_FORMAT_SIZE_LEN];
+        let mut buf2 = [0u8; pretty::MAX_FORMAT_SIZE_LEN];
+        kprint!("watermarks: [");
+        for (i, &watermark) in watermarks.iter().enumerate() {
+            let level = PressureLevel::try_from(i as u8).unwrap();
+            kprint!(
+                "{:s}: {:s}{:s}",
+                pressure_level_to_string(level),
+                pretty::format_size_rs(&mut buf1, watermark as usize),
+                if i + 1 == NUM_WATERMARKS { "]\n" } else { ", " }
             );
         }
+        let current = self.mem_event_idx.load();
+        let (lower, upper) = bounds_for_level(current, &watermarks, debounce);
+        kprintln!("debounce: {:s}", pretty::format_size_rs(&mut buf1, debounce as usize));
+        kprintln!("current state: {} [{:s}]", current as u8, pressure_level_to_string(current));
+        kprintln!(
+            "current bounds: [{:s}, {:s}]",
+            pretty::format_size_rs(&mut buf1, lower as usize),
+            pretty::format_size_rs(&mut buf2, upper as usize)
+        );
+        kprintln!(
+            "free memory: {:s}",
+            pretty::format_size_rs(
+                &mut buf1,
+                (pmm::node().count_free_pages() * PAGE_SIZE) as usize
+            )
+        );
+        let stats = StallAggregator::get().read_stats();
+        kprintln!(
+            "memory stall time: some {}, full {}",
+            stats.stalled_time_some.into_nanos(),
+            stats.stalled_time_full.into_nanos()
+        );
     }
 
     /// Debug method to retrieve any current worker thread. Only to be used for testing / debugging
@@ -1061,5 +1189,77 @@ impl MemoryWatchdog {
         // SAFETY: `self.initialized` (`Acquire`) synchronizes-with `init`'s `Release` store, and
         // `worker_thread` is not modified thereafter.
         unsafe { *self.worker_thread.get() }
+    }
+}
+
+#[cfg(ktest)]
+#[unittest::suite(name = "memory_watchdog")]
+/// MemoryWatchdog unit tests.
+mod tests {
+    use super::{MB, NUM_WATERMARKS, PressureLevel, compute_pressure_level};
+    use unittest::expect_eq;
+
+    /// Tests pressure-level debouncing and disabled ImminentOutOfMemory handling.
+    #[test]
+    fn pressure_level_debounce_and_imminent_oom() {
+        let watermarks: [u64; NUM_WATERMARKS] = [50 * MB, 60 * MB, 150 * MB, 300 * MB];
+        let debounce = MB;
+        expect_eq!(
+            PressureLevel::Normal,
+            compute_pressure_level(PressureLevel::Normal, 299 * MB, &watermarks, debounce)
+        );
+        expect_eq!(
+            PressureLevel::Warning,
+            compute_pressure_level(PressureLevel::Normal, 299 * MB - 1, &watermarks, debounce)
+        );
+        expect_eq!(
+            PressureLevel::Warning,
+            compute_pressure_level(PressureLevel::Warning, 301 * MB, &watermarks, debounce)
+        );
+        expect_eq!(
+            PressureLevel::Normal,
+            compute_pressure_level(PressureLevel::Warning, 301 * MB + 1, &watermarks, debounce)
+        );
+        expect_eq!(
+            PressureLevel::ImminentOutOfMemory,
+            compute_pressure_level(PressureLevel::Critical, 55 * MB, &watermarks, debounce)
+        );
+        expect_eq!(
+            PressureLevel::OutOfMemory,
+            compute_pressure_level(
+                PressureLevel::ImminentOutOfMemory,
+                49 * MB - 1,
+                &watermarks,
+                debounce
+            )
+        );
+
+        // Disabled ImminentOutOfMemory is skipped, including at exact-watermark and inclusive
+        // debounce boundaries.
+        let no_imminent: [u64; NUM_WATERMARKS] = [50 * MB, 50 * MB, 150 * MB, 300 * MB];
+        expect_eq!(
+            PressureLevel::OutOfMemory,
+            compute_pressure_level(PressureLevel::Normal, 50 * MB, &no_imminent, debounce)
+        );
+        expect_eq!(
+            PressureLevel::Critical,
+            compute_pressure_level(PressureLevel::Normal, 50 * MB + 1, &no_imminent, debounce)
+        );
+        expect_eq!(
+            PressureLevel::Critical,
+            compute_pressure_level(PressureLevel::Critical, 49 * MB, &no_imminent, debounce)
+        );
+        expect_eq!(
+            PressureLevel::OutOfMemory,
+            compute_pressure_level(PressureLevel::Critical, 49 * MB - 1, &no_imminent, debounce)
+        );
+        expect_eq!(
+            PressureLevel::OutOfMemory,
+            compute_pressure_level(PressureLevel::OutOfMemory, 51 * MB, &no_imminent, debounce)
+        );
+        expect_eq!(
+            PressureLevel::Critical,
+            compute_pressure_level(PressureLevel::OutOfMemory, 51 * MB + 1, &no_imminent, debounce)
+        );
     }
 }
