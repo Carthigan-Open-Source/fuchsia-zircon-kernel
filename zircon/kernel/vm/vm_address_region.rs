@@ -1210,6 +1210,8 @@ impl VmAddressRegion {
                 return Err(Status::INVALID_ARGS);
             }
 
+            // Whether existing mappings are in the way and have to be unmapped first.
+            let mut overwrite = false;
             let new_base = if is_specific {
                 // This would not overflow because offset <= size() - 1,
                 // base() + offset <= base() + size() - 1.
@@ -1222,34 +1224,13 @@ impl VmAddressRegion {
                     }
                 }
                 if !self.is_range_available(region_token, new_base, size) {
-                    if is_specific_overwrite {
-                        ksync::lock!(let mut guard = self.lock().lock());
-                        let vmo = vmo.expect("vmo must be set");
-                        // SAFETY: `self` was verified `Alive` and `size != 0` was checked above,
-                        // `size` is page aligned by caller precondition, and `new_base`
-                        // (`self.base() + offset`) is page aligned because `self` is `Alive` and
-                        // `offset` is page aligned and in bounds. As `vmo` is `Some`, the caller
-                        // guarantees `vmo_offset` is page aligned and `vmo_offset + size as u64`
-                        // does not overflow. With `flag::SPECIFIC_OVERWRITE` set, the caller
-                        // guarantees nothing relies on `[new_base, new_base + size)`, or on the
-                        // rest of any large page it partly covers, staying mapped, and no Rust
-                        // reference into that memory is live.
-                        let vmar = unsafe {
-                            self.overwrite_vm_mapping_locked(
-                                region_token,
-                                guard.as_mut().token_mut(),
-                                new_base,
-                                size,
-                                vmar_flags,
-                                vmo,
-                                vmo_offset,
-                                arch_mmu_flags,
-                            )
-                        }?;
-                        return Ok((vmar, new_base));
-                    }
                     hint::cold_path();
-                    return Err(Status::ALREADY_EXISTS);
+                    if !is_specific_overwrite {
+                        return Err(Status::ALREADY_EXISTS);
+                    }
+                    self.canary.assert();
+                    assert!(vmo.is_some(), "vmo must be set");
+                    overwrite = true;
                 }
                 new_base
             } else {
@@ -1333,11 +1314,25 @@ impl VmAddressRegion {
                     hint::cold_path();
                     return Err(Status::ACCESS_DENIED);
                 }
-                let VmAddressRegionOrMapping::Mapping(mapping) = vmar.as_ref() else {
-                    panic!("vDSO code mapping is a mapping");
-                };
-                let mapping = RefPtr::from_ref(mapping);
-                self.aspace().set_vdso_code_mapping_locked(aspace_token, mapping);
+            }
+
+            if overwrite {
+                hint::cold_path();
+                // SAFETY: `size != 0` was checked above, `size` is page aligned by caller
+                // precondition, and `new_base` (`self.base() + offset`) is page aligned because
+                // `self` is `Alive` and `offset` is page aligned and in bounds. With
+                // `flag::SPECIFIC_OVERWRITE` set, the caller guarantees nothing relies on
+                // `[new_base, new_base + size)`, or on the rest of any large page it partly covers,
+                // staying mapped, and no Rust reference into that memory is live.
+                unsafe {
+                    self.unmap_internal_locked(
+                        region_token,
+                        aspace_token,
+                        new_base,
+                        size,
+                        false, /* can_destroy_regions */
+                    )
+                }?;
             }
 
             debug_assert!(vmar.lock_is_held());
@@ -1345,9 +1340,30 @@ impl VmAddressRegion {
             // SAFETY: `vmar` was just constructed in `LifeCycleState::NotReady` with live parent
             // `self` (and, if a mapping, has not yet been inserted into its backing VMO's mapping
             // list), and a local `RefPtr` holds an owning reference to it across the call.
-            // `is_range_available` or `alloc_spot_locked_region` verified that no child of `self`
-            // has base `new_base`, and `region_guard` has been held continuously since.
-            unsafe { vmar.as_ref().activate(region_token, aspace_token) }?;
+            // No child of `self` has base `new_base`: `is_range_available` or
+            // `alloc_spot_locked_region` verified it, or `unmap_internal_locked` cleared the range,
+            // and `region_guard` has been held continuously since.
+            if let Err(status) = unsafe { vmar.as_ref().activate(region_token, aspace_token) } {
+                hint::cold_path();
+                // Activation can fail if an allocation needed to happen. After an overwrite nothing
+                // can be done to rollback here so the only option is to propagate the
+                // `Status::NO_MEMORY` up. If this is happening in response to a user request then
+                // they will most likely panic, as users have no ability to resolve
+                // `Status::NO_MEMORY`.
+                assert!(!overwrite || status == Status::NO_MEMORY);
+                return Err(status);
+            }
+            // Publish the vDSO code mapping only once activation can no longer fail, so a failed
+            // activation does not leave the aspace with a mapping that never became alive.
+            if is_vdso_code {
+                hint::cold_path();
+                let mapping = vmar
+                    .clone()
+                    .into_region_or_mapping()
+                    .err()
+                    .expect("vDSO code mapping is a mapping");
+                self.aspace().set_vdso_code_mapping_locked(aspace_token, mapping);
+            }
             // Propagate any memory priority settings. This should only fail if not alive, but we
             // hold the lock and just made it alive, so that cannot happen.
             let priority = self.memory_priority_locked(aspace_token);
@@ -1565,87 +1581,6 @@ impl VmAddressRegion {
         }?;
         let mapping = res.into_region_or_mapping().err().expect("res is a mapping");
         Ok(MapResult { mapping, base: base.0 })
-    }
-
-    /// Create a new `VmMapping` within this region, overwriting any existing
-    /// mappings that are in the way.  If the range crosses a subregion, the call
-    /// fails.
-    ///
-    /// # Safety
-    ///
-    /// `self` is in `LifeCycleState::Alive`, `size` is not zero, and `base` and `size` are page
-    /// aligned. `vmo_offset` is page aligned and `vmo_offset + size as u64` does not overflow.
-    /// Nothing may access `[base, base + size)`, or the rest of any large page it partly covers, in
-    /// a way that relies on it staying mapped, and no Rust reference into that memory may be live.
-    #[cold]
-    #[inline(never)]
-    #[expect(clippy::too_many_arguments)]
-    unsafe fn overwrite_vm_mapping_locked(
-        &self,
-        region_token: &mut LockToken<'_, VmAspaceRegionLockClass>,
-        aspace_token: &mut LockToken<'_, VmAspaceLockClass>,
-        base: VAddr,
-        size: usize,
-        vmar_flags: u32,
-        vmo: RefPtr<VmObject>,
-        vmo_offset: u64,
-        arch_mmu_flags: ArchMmuFlags,
-    ) -> Result<OwnedVmAddressRegionOrMapping, Status> {
-        self.canary.assert();
-
-        let Some(vmar) = VmMapping::create(
-            self,
-            false,
-            base.0,
-            size,
-            vmar_flags,
-            vmo,
-            vmo_offset,
-            arch_mmu_flags,
-            Mergeable::No,
-        ) else {
-            hint::cold_path();
-            return Err(Status::NO_MEMORY);
-        };
-
-        // SAFETY: `size` is not zero, `base` and `size` are page aligned, nothing relies on
-        // `[base, base + size)`, or on the rest of any large page it partly covers, staying mapped,
-        // and no Rust reference into that memory is live.
-        unsafe {
-            self.unmap_internal_locked(
-                region_token,
-                aspace_token,
-                base,
-                size,
-                false, /* can_destroy_regions */
-            )
-        }?;
-
-        debug_assert!(vmar.lock_is_held());
-        debug_assert!(vmar.region_lock_is_held());
-        // SAFETY: `vmar` was just constructed in `LifeCycleState::NotReady` with live parent
-        // `self` and has not yet been inserted into its backing VMO's mapping list, and a local
-        // `RefPtr` holds an owning reference to it across the call. `unmap_internal_locked` just
-        // cleared `[base, base + size)` under the held locks, and `size != 0`, so no child of
-        // `self` has base `base`.
-        if let Err(status) = unsafe { vmar.activate(region_token, aspace_token) } {
-            hint::cold_path();
-            // Activation can fail if an allocation needed to happen. Nothing can be done to
-            // rollback here so the only option is to propagate the `Status::NO_MEMORY` up. If this
-            // is happening in response to a user request then they will most likely panic, as
-            // users have no ability to resolve `Status::NO_MEMORY`.
-            assert!(status == Status::NO_MEMORY);
-            return Err(status);
-        }
-
-        // Propagate any memory priority settings. This should only fail if not alive, but we hold
-        // the lock and just made it alive, so that cannot happen. The new mapping starts Default.
-        let priority = self.memory_priority_locked(aspace_token);
-        if priority != MemoryPriority::Default {
-            vmar.set_memory_priority_locked(aspace_token, priority);
-        }
-
-        Ok(vmar.into())
     }
 
     /// Applies the given memory priority to this VMAR, which may or may not result in a change. Up
@@ -2267,7 +2202,7 @@ impl VmAddressRegion {
         }
     }
 
-    /// Implementation for `unmap()` and `overwrite_vm_mapping_locked()` that does not acquire
+    /// Implementation for `unmap()` and `create_sub_vmar_inner()` that does not acquire
     /// the region and aspace locks. If `can_destroy_regions` is true, then this may destroy
     /// VMARs that it completely covers.
     ///

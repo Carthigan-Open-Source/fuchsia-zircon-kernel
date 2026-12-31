@@ -31,6 +31,7 @@
 #include <vector>
 
 #include <fbl/algorithm.h>
+#include <mini-process/mini-process.h>
 #include <zxtest/zxtest.h>
 
 #include "../vmo/helpers.h"
@@ -3680,6 +3681,89 @@ TEST(Vmar, RangeOpStreamSizeWraparound) {
             zx::vmar::root_self()->op_range(ZX_VMAR_OP_DONT_NEED, map_addr, page_size, nullptr, 0));
 
   EXPECT_OK(zx::vmar::root_self()->unmap(map_addr, page_size));
+}
+
+// Tests that SPECIFIC_OVERWRITE applies the rules for the vDSO code mapping: a process can have
+// only one, only of the vDSO's code range, and it cannot be changed. This runs in a new process,
+// which has no vDSO code mapping yet.
+TEST(Vmar, SpecificOverwriteChecksVdsoCodeMapping) {
+  // The vDSO VMO handle carries the execute right, so no VMEX resource is needed.
+  zx::unowned_vmo vdso_vmo{mini_process_get_vdso_vmo()};
+  ASSERT_TRUE(vdso_vmo->is_valid());
+  zx_info_handle_basic_t vdso_info;
+  ASSERT_OK(
+      vdso_vmo->get_info(ZX_INFO_HANDLE_BASIC, &vdso_info, sizeof(vdso_info), nullptr, nullptr));
+
+  // Find the code range from the vDSO code mapping of this process. Allow for some more mappings,
+  // as allocating `maps` can add one.
+  size_t actual, avail;
+  ASSERT_OK(zx::process::self()->get_info(ZX_INFO_PROCESS_MAPS, nullptr, 0, nullptr, &avail));
+  std::vector<zx_info_maps_t> maps(avail + 16);
+  ASSERT_OK(zx::process::self()->get_info(ZX_INFO_PROCESS_MAPS, maps.data(),
+                                          maps.size() * sizeof(zx_info_maps_t), &actual, &avail));
+  uint64_t code_offset = 0;
+  size_t code_size = 0;
+  for (const zx_info_maps_t& map : std::span(maps).first(actual)) {
+    if (map.type == ZX_INFO_MAPS_TYPE_MAPPING && map.u.mapping.vmo_koid == vdso_info.koid &&
+        (map.u.mapping.mmu_flags & ZX_VM_PERM_EXECUTE)) {
+      code_offset = map.u.mapping.vmo_offset;
+      code_size = map.size;
+    }
+  }
+  ASSERT_NE(code_size, 0);
+  // So that a mapping at offset 0 is not of the code range.
+  ASSERT_NE(code_offset, 0);
+
+  zx::process process;
+  zx::vmar root_vmar;
+  ASSERT_OK(zx::process::create(*zx::job::default_job(), kProcessName, sizeof(kProcessName) - 1, 0,
+                                &process, &root_vmar));
+  zx::vmar child;
+  zx_vaddr_t child_addr;
+  ASSERT_OK(root_vmar.allocate(kRwxAllocPerm | ZX_VM_CAN_MAP_SPECIFIC, 0, 2 * code_size, &child,
+                               &child_addr));
+
+  // Map a VMO with a tag byte that differs from the first byte of each vDSO range mapped below.
+  uint8_t vdso_header, vdso_code;
+  ASSERT_OK(vdso_vmo->read(&vdso_header, 0, 1));
+  ASSERT_OK(vdso_vmo->read(&vdso_code, code_offset, 1));
+  uint8_t tag = 1;
+  while (tag == vdso_header || tag == vdso_code) {
+    ++tag;
+  }
+  zx::vmo vmo;
+  ASSERT_OK(zx::vmo::create(2 * code_size, 0, &vmo));
+  ASSERT_OK(vmo.write(&tag, 0, 1));
+  ASSERT_OK(vmo.write(&tag, code_size, 1));
+  zx_vaddr_t addr;
+  ASSERT_OK(child.map(ZX_VM_PERM_READ | ZX_VM_SPECIFIC, 0, vmo, 0, 2 * code_size, &addr));
+
+  // A range that is not the code range is refused, and the existing mapping stays.
+  const zx_vm_option_t kOverwriteCode =
+      ZX_VM_PERM_READ | ZX_VM_PERM_EXECUTE | ZX_VM_SPECIFIC_OVERWRITE;
+  uint8_t byte;
+  size_t len;
+  EXPECT_STATUS(child.map(kOverwriteCode, 0, *vdso_vmo, 0, code_size, &addr), ZX_ERR_ACCESS_DENIED);
+  ASSERT_OK(process.read_memory(child_addr, &byte, 1, &len));
+  EXPECT_EQ(byte, tag);
+
+  // The code range is accepted once.
+  ASSERT_OK(child.map(kOverwriteCode, 0, *vdso_vmo, code_offset, code_size, &addr));
+  ASSERT_OK(process.read_memory(child_addr, &byte, 1, &len));
+  EXPECT_EQ(byte, vdso_code);
+
+  // A second mapping of the code range is refused, and the existing mapping stays.
+  EXPECT_STATUS(child.map(kOverwriteCode, code_size, *vdso_vmo, code_offset, code_size, &addr),
+                ZX_ERR_ACCESS_DENIED);
+  ASSERT_OK(process.read_memory(child_addr + code_size, &byte, 1, &len));
+  EXPECT_EQ(byte, tag);
+
+  // The vDSO code mapping cannot be unmapped or replaced.
+  EXPECT_STATUS(child.unmap(child_addr, code_size), ZX_ERR_ACCESS_DENIED);
+  EXPECT_STATUS(child.map(ZX_VM_PERM_READ | ZX_VM_SPECIFIC_OVERWRITE, 0, vmo, 0, code_size, &addr),
+                ZX_ERR_ACCESS_DENIED);
+  ASSERT_OK(process.read_memory(child_addr, &byte, 1, &len));
+  EXPECT_EQ(byte, vdso_code);
 }
 
 }  // namespace

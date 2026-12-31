@@ -10,6 +10,7 @@ use super::dispatcher::Dispatcher;
 use super::process_dispatcher::ProcessDispatcher;
 use crate::counters::define_kcounter;
 use crate::gparena::GPArena;
+use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::ptr::NonNull;
 use fbl::{DoublyLinkedListNode, RefPtr};
@@ -672,80 +673,64 @@ unsafe impl Send for HandleOwner {}
 /// A minimal wrapper around a `Dispatcher` which is owned by the kernel.
 ///
 /// Intended usage when creating a new Dispatcher object is:
-///   1. Create a KernelHandle on the stack (cannot fail)
-///   2. Move the RefPtr<Dispatcher> into the KernelHandle (cannot fail)
-///   3. When ready to give the handle to a process, upgrade the KernelHandle
-///      to a full HandleOwner via Handle::make() / Handle::make_from_kernel_handle() (can fail)
+///
+/// 1. Move the `RefPtr<T>` into a `KernelHandle` via `KernelHandle::new` (cannot fail).
+/// 2. When ready to give the handle to a process, upgrade the `KernelHandle` to a full
+///    `HandleOwner` via `HandleOwner::make()` / `Handle::make_from_kernel_handle()` (can fail).
 ///
 /// This sequence ensures that the Dispatcher's on_zero_handles() method is
 /// called even if errors occur during or before HandleOwner creation, which
 /// is necessary to break circular references for some Dispatcher types.
-///
-/// This class is thread-unsafe and must be externally synchronized if used
-/// across multiple threads.
+#[repr(transparent)]
 pub struct KernelHandle<T: DispatcherOps> {
-    dispatcher: Option<RefPtr<T>>,
+    dispatcher: RefPtr<T>,
 }
 
-impl<T: DispatcherOps> Default for KernelHandle<T> {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
+zr::static_assert!(core::mem::size_of::<KernelHandle<Dispatcher>>() == 8);
+zr::static_assert!(core::mem::align_of::<KernelHandle<Dispatcher>>() == 8);
+zr::static_assert!(core::mem::size_of::<Option<KernelHandle<Dispatcher>>>() == 8);
+zr::static_assert!(core::mem::align_of::<Option<KernelHandle<Dispatcher>>>() == 8);
 
 impl<T: DispatcherOps> core::fmt::Debug for KernelHandle<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("KernelHandle").field("is_valid", &self.is_valid()).finish()
+        f.debug_struct("KernelHandle").finish_non_exhaustive()
     }
 }
 
 impl<T: DispatcherOps> KernelHandle<T> {
     /// Creates a new `KernelHandle` owning `dispatcher`.
+    #[inline]
     pub fn new(dispatcher: RefPtr<T>) -> Self {
         debug_assert!(dispatcher.current_handle_count() == 0);
-        Self { dispatcher: Some(dispatcher) }
-    }
-
-    /// Constructs an empty `KernelHandle`.
-    pub const fn empty() -> Self {
-        Self { dispatcher: None }
+        Self { dispatcher }
     }
 
     /// Casts this handle to a generic Dispatcher handle.
-    pub fn cast(mut self) -> KernelHandle<Dispatcher> {
-        let disp = self.dispatcher.take().expect("KernelHandle was empty");
+    #[inline]
+    pub fn cast(self) -> KernelHandle<Dispatcher> {
+        let disp = self.release();
         // SAFETY: `T` implements `DispatcherOps` (embeds `Dispatcher` at offset 0 and shares the
         // same `HasRefCount` and `Recyclable` implementation).
         let cast_disp = unsafe { disp.cast::<Dispatcher>() };
-        KernelHandle { dispatcher: Some(cast_disp) }
+        KernelHandle { dispatcher: cast_disp }
     }
 
     /// Releases the underlying `RefPtr<T>` without invoking `on_zero_handles`.
-    pub fn release(mut self) -> RefPtr<T> {
-        self.dispatcher.take().expect("KernelHandle was empty")
+    #[inline]
+    pub fn release(self) -> RefPtr<T> {
+        let this = ManuallyDrop::new(self);
+        // SAFETY: `&this.dispatcher` is a live reference to an owned `RefPtr<T>`, so it is valid
+        // for reads, properly aligned, and points to an initialized `RefPtr<T>`. Wrapping `self`
+        // in `ManuallyDrop` suppresses `KernelHandle::drop` and field drop glue before the read;
+        // `core::ptr::read` transfers ownership to the returned `RefPtr<T>`, and `this` is never
+        // used or dropped again.
+        unsafe { core::ptr::read(&this.dispatcher) }
     }
 
     /// Returns a reference to the underlying `RefPtr<T>`.
+    #[inline]
     pub fn dispatcher(&self) -> &RefPtr<T> {
-        self.dispatcher.as_ref().expect("KernelHandle was empty")
-    }
-
-    /// Returns true if this `KernelHandle` holds a dispatcher.
-    pub fn is_valid(&self) -> bool {
-        self.dispatcher.is_some()
-    }
-
-    /// Resets the `KernelHandle` to empty, triggering `on_zero_handles` on the previous dispatcher.
-    pub fn reset(&mut self) {
-        self.reset_to(None);
-    }
-
-    /// Resets the `KernelHandle` with a new dispatcher.
-    pub fn reset_to(&mut self, new_disp: Option<RefPtr<T>>) {
-        let prev = core::mem::replace(&mut self.dispatcher, new_disp);
-        if let Some(disp) = prev {
-            disp.on_zero_handles();
-        }
+        &self.dispatcher
     }
 
     /// Adds this kernel handle to the current process's handle table.
@@ -756,9 +741,7 @@ impl<T: DispatcherOps> KernelHandle<T> {
 
 impl<T: DispatcherOps> Drop for KernelHandle<T> {
     fn drop(&mut self) {
-        if let Some(disp) = self.dispatcher.take() {
-            disp.on_zero_handles();
-        }
+        self.dispatcher.on_zero_handles();
     }
 }
 
@@ -888,7 +871,6 @@ mod tests {
         {
             let disp = ep0.release();
             let handle = KernelHandle::new(disp);
-            expect_true!(handle.is_valid());
             expect_eq!(handle.dispatcher().get_koid(), ep1.dispatcher().get_related_koid());
             expect_ok!(ep1.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
         }
@@ -905,81 +887,12 @@ mod tests {
             EventPairDispatcher::create().expect("failed to create eventpair");
         {
             let handle: KernelHandle<Dispatcher> = ep0.cast();
-            expect_true!(handle.is_valid());
             expect_eq!(handle.dispatcher().get_koid(), ep1.dispatcher().get_related_koid());
             expect_ok!(ep1.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
             drop(handle);
         }
         expect_err!(
             ep1.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
-            Status::PEER_CLOSED
-        );
-    }
-
-    /// Tests resetting a KernelHandle to another dispatcher.
-    #[test]
-    fn test_kernel_handle_reset() {
-        let (ep0, ep0_peer, _rights) =
-            EventPairDispatcher::create().expect("failed to create eventpair");
-        let (ep1, ep1_peer, _rights) =
-            EventPairDispatcher::create().expect("failed to create eventpair");
-        {
-            let mut handle = ep0;
-            handle.reset_to(Some(ep1.release()));
-            expect_true!(handle.is_valid());
-            expect_eq!(handle.dispatcher().get_koid(), ep1_peer.dispatcher().get_related_koid());
-            // ep0 peer should now be closed.
-            expect_err!(
-                ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
-                Status::PEER_CLOSED
-            );
-            // ep1 peer should still be open.
-            expect_ok!(ep1_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
-        }
-        // ep1 peer should now be closed when handle drops.
-        expect_err!(
-            ep1_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
-            Status::PEER_CLOSED
-        );
-    }
-
-    /// Tests resetting a base KernelHandle<Dispatcher> to another derived dispatcher via upcast.
-    #[test]
-    fn test_kernel_handle_reset_upcast() {
-        let (ep0, ep0_peer, _rights) =
-            EventPairDispatcher::create().expect("failed to create eventpair");
-        let (ep1, ep1_peer, _rights) =
-            EventPairDispatcher::create().expect("failed to create eventpair");
-        {
-            let mut handle: KernelHandle<Dispatcher> = ep0.cast();
-            handle.reset_to(Some(ep1.cast().release()));
-            expect_true!(handle.is_valid());
-            expect_eq!(handle.dispatcher().get_koid(), ep1_peer.dispatcher().get_related_koid());
-            // ep0 peer should now be closed.
-            expect_err!(
-                ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
-                Status::PEER_CLOSED
-            );
-            // ep1 peer should still be open.
-            expect_ok!(ep1_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
-        }
-        // ep1 peer should now be closed when handle drops.
-        expect_err!(
-            ep1_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
-            Status::PEER_CLOSED
-        );
-    }
-
-    /// Tests resetting a KernelHandle to null.
-    #[test]
-    fn test_kernel_handle_reset_to_null() {
-        let (ep0, ep0_peer, _rights) =
-            EventPairDispatcher::create().expect("failed to create eventpair");
-        let mut handle = ep0;
-        handle.reset();
-        expect_true!(!handle.is_valid());
-        expect_err!(
-            ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
             Status::PEER_CLOSED
         );
     }
@@ -991,7 +904,7 @@ mod tests {
             EventPairDispatcher::create().expect("failed to create eventpair");
         let koid = ep0.dispatcher().get_koid();
         let disp = ep0.release();
-        // ep0 is consumed and dropped without its dispatcher; peer should still be open.
+        // ep0 is consumed without running Drop; peer should still be open.
         expect_ok!(ep1.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
         expect_eq!(disp.get_koid(), koid);
         expect_eq!(disp.get_koid(), ep1.dispatcher().get_related_koid());
@@ -1012,7 +925,6 @@ mod tests {
         let handle = ep0;
         {
             let new_handle = handle;
-            expect_true!(new_handle.is_valid());
             expect_ok!(ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
             drop(new_handle);
         }
@@ -1031,11 +943,11 @@ mod tests {
             EventPairDispatcher::create().expect("failed to create eventpair");
         {
             let mut handle = ep0;
-            expect_true!(handle.is_valid());
+            expect_eq!(handle.dispatcher().get_koid(), ep0_peer.dispatcher().get_related_koid());
             expect_ok!(ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
             // Move assigning ep1 over handle drops ep0, immediately closing ep0_peer.
             handle = ep1;
-            expect_true!(handle.is_valid());
+            expect_eq!(handle.dispatcher().get_koid(), ep1_peer.dispatcher().get_related_koid());
             expect_err!(
                 ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
                 Status::PEER_CLOSED
@@ -1059,11 +971,11 @@ mod tests {
             EventPairDispatcher::create().expect("failed to create eventpair");
         {
             let mut handle: KernelHandle<Dispatcher> = ep0.cast();
-            expect_true!(handle.is_valid());
+            expect_eq!(handle.dispatcher().get_koid(), ep0_peer.dispatcher().get_related_koid());
             expect_ok!(ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0));
             // Move assigning ep1.cast() over handle drops ep0, immediately closing ep0_peer.
             handle = ep1.cast();
-            expect_true!(handle.is_valid());
+            expect_eq!(handle.dispatcher().get_koid(), ep1_peer.dispatcher().get_related_koid());
             expect_err!(
                 ep0_peer.dispatcher().user_signal_peer(0, zx_types::ZX_USER_SIGNAL_0),
                 Status::PEER_CLOSED

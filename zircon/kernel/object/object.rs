@@ -95,7 +95,7 @@ pub use iommu_dispatcher::IommuDispatcher;
 pub use job_dispatcher::{JobDispatcher, JobEnumerator, ZX_JOB_NO_CHILDREN};
 pub use job_policy::{JobPolicy, JobPolicyCollection, Policy};
 pub use log_dispatcher::LogDispatcher;
-pub use memory_watchdog::*;
+pub use memory_watchdog::{MemoryWatchdog, NUM_LEVELS, PressureLevel};
 pub use message_packet::{MessagePacket, MessagePacketPtr};
 pub use msi_allocation::MsiAllocation;
 pub use msi_dispatcher::MsiDispatcher;

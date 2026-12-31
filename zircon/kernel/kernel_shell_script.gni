@@ -8,6 +8,15 @@ import("//build/testing/boot_tests/kernel_zbi_test.gni")
 import("//build/testing/boot_tests/zbi_test.gni")
 import("//build/zbi/kernel_cmdline.gni")
 
+# The default list of kernel images for kernel_shell_script_test(). Only images
+# known to enable the kernel shell and built-in unit tests are included.
+default_kernel_shell_test_images = [ default_kernel_test_image ]
+foreach(_entry, common_extra_kernel_test_images) {
+  if (_entry.unit_tests_enabled) {
+    default_kernel_shell_test_images += [ _entry.name ]
+  }
+}
+
 # Define a ZBI input to set the kernel.shell.script option.
 #
 # This is a shorthand to define a kernel_cmdline() target whose contents
@@ -62,10 +71,12 @@ template("kernel_shell_script") {
 #         - Type: list(string)
 #
 #   * kernel_images
-#     - Optional: See kernel_zbi_test().  This just has a different default,
-#     since $extra_kernel_test_images shouldn't all be assumed to enable tests.
+#     - Optional: See kernel_zbi_test().  Only images known to enable the
+#       kernel shell and unit tests are included by default.
 #     - Type: list(string)
-#     - Default: `[default_kernel_test_image]`
+#     - Default: `default_kernel_shell_test_images`
+#       (`[ default_kernel_test_image ]` plus `unit_tests_enabled` entries from
+#       `common_extra_kernel_test_images`)
 #
 # Other parameters are as for kernel_zbi_test().
 #
@@ -116,7 +127,9 @@ template("kernel_shell_script_test") {
   }
 
   kernel_zbi_test(main_target) {
-    kernel_images = [ default_kernel_test_image ]
+    if (!defined(invoker.kernel_images)) {
+      kernel_images = default_kernel_shell_test_images
+    }
     cuckoo_deps = []
     non_cuckoo_deps = []
     forward_variables_from(invoker, "*", [ "script" ])

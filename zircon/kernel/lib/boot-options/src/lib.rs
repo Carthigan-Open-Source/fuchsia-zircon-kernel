@@ -676,15 +676,6 @@ pub struct BootOptions {
     // LINT.ThenChange(//src/starnix/kernel/meta/starnix_kernel.cml)
     pub oom_warning_threshold_mb: u64,
 
-    /// Sets the time, in milliseconds, between harvesting page access information. Lower values
-    /// provide greater age fidelity and will improve accuracy of page reclamation choices at the
-    /// expense of increased CPU time spent harvesting.
-    ///
-    /// There is no benefit to setting this to be lower than the
-    /// `kernel.page-scanner.min-aging-interval-ms`.
-    #[option("kernel.page-scanner.accessed-scan-interval-ms", default = 3000)]
-    pub page_scanner_accessed_scan_interval_ms: u32,
-
     /// Controls the allowable ratio of active pages, compared to inactive pages, before aging is
     /// triggered. The ratio is represented as a multiplier to simplify the kernel algorithm which
     /// is `should_age = active_page_count * active_ratio_multiplier > inactive_page_count`. Higher

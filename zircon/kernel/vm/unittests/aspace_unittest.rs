@@ -61,13 +61,14 @@ mod aspace_rs {
         make_private_attribution_counts, reserve_kernel_aspace_top,
         verify_continuous_attribution_bytes, verify_mapped_page_range,
     };
+    use core::cell::Cell;
     use core::ffi::c_void;
     use core::fmt::Write;
     use core::mem::{DropGuard, MaybeUninit, size_of, size_of_val};
-    use core::ptr::from_ref;
+    use core::ptr::{NonNull, from_ref};
     use core::sync::atomic::{AtomicBool, Ordering};
     use debug::dprintf::KernelConsoleWriter;
-    use fbl::{NameArray, RefPtr};
+    use fbl::{HasRefCount, NameArray, Recyclable, RefCounted, RefPtr};
     use kprint::kprintln;
     use ksync::lock;
     use page::SIZE as PAGE_SIZE_USIZE;
@@ -281,6 +282,235 @@ mod aspace_rs {
             )
         };
         assert_err!(err, Status::INVALID_ARGS);
+    }
+
+    /// Checks that `VmAspace::map_object_internal` cleans up mappings and pins on failure.
+    #[test]
+    fn vmm_map_object_internal_failure_unpins() {
+        const VMO_SIZE: u64 = 3 * PAGE_SIZE;
+        const MAP_OFFSET: u64 = PAGE_SIZE;
+        const MAP_SIZE: usize = 2 * PAGE_SIZE_USIZE;
+
+        let (vm_page, pa) = unwrap_ok!(pmm::alloc_page(0));
+        // Cleared if `aspace.destroy()` fails so `vm_page` is leaked rather than freed while a
+        // mapping of `pa` could still exist.
+        let may_free_page = Cell::new(true);
+        // Declared before `aspace` so `aspace` is destroyed before `vm_page` returns to the PMM.
+        let _free_page = DropGuard::new(vm_page, |page| {
+            if !may_free_page.get() {
+                return;
+            }
+            // SAFETY: `page` is a valid, allocated, non-loaned page from `pmm::alloc_page(0)` that
+            // is exclusively owned by this test, has not been freed, and is not in any page queue.
+            // Only `pa` is passed to `alloc_physical` (which does not take ownership of or enqueue
+            // `page`), and `aspace` was either never created or successfully destroyed before this
+            // guard runs (otherwise `may_free_page` is `false`). Ownership transfers to the PMM,
+            // and neither `page` nor `pa` is used afterward.
+            unsafe { pmm::free_page(page) };
+        });
+
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::LowKernel,
+            &const { NameArray::from_bytes(b"map-fail-test") },
+        ));
+        let aspace = DropGuard::new(aspace, |a| {
+            if a.destroy().is_err() {
+                may_free_page.set(false);
+            }
+        });
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+
+        // Fill the entire root VMAR so `create_vm_mapping_no_overwrite` fails after pinning.
+        let filler = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            root_vmar.size(),
+            0,
+            vmar::flag::SPECIFIC,
+            &const { NameArray::from_bytes(b"filler") },
+        ));
+
+        // Use a non-zero offset and multi-page size so unpinning the wrong offset or only a single
+        // page is caught.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, VMO_SIZE));
+        let base_vmo = VmObjectPaged::into_vm_object(vmo.clone());
+        // SAFETY: `base_vmo` is a fresh, test-owned paged VMO of size `VMO_SIZE`,
+        // `[MAP_OFFSET, MAP_OFFSET + MAP_SIZE)` is an in-bounds page-aligned range, `ARCH_RW_FLAGS`
+        // selects cached kernel read-write permissions matching the VMO's RAM cache policy, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space.
+        let err = unsafe {
+            aspace.map_object_internal(
+                base_vmo,
+                &const { NameArray::from_bytes(b"test") },
+                MAP_OFFSET,
+                MAP_SIZE,
+                0,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(err, Status::NO_RESOURCES);
+        expect_eq!(vmo.vmo().num_mappings(), 0);
+        expect_false!(vmo.debug_is_range_pinned(MAP_OFFSET, PAGE_SIZE));
+        expect_false!(vmo.debug_is_range_pinned(MAP_OFFSET + PAGE_SIZE, PAGE_SIZE));
+        // SAFETY: No future mappings of `vmo` are created before it is dropped; per
+        // `set_mapping_cache_policy`'s contract, any unexpectedly remaining mapping or pin returns
+        // `Err(Status::BAD_STATE)` without changing the policy.
+        expect_ok!(unsafe { vmo.set_mapping_cache_policy(CachePolicy::Uncached) });
+
+        // `alloc_contiguous` and `alloc_physical` share `map_object_internal_impl`; on a `SPECIFIC`
+        // collision they must unpin their newly created VMO before dropping it.
+        // SAFETY: `alloc_contiguous` backs the single-page `PAGE_SIZE_USIZE` mapping with a fresh
+        // contiguous paged VMO, `ARCH_RW_FLAGS` selects cached kernel read-write permissions, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space whose
+        // `filler` sub-VMAR contains no live mappings (so `aspace.base()` is never loaded or
+        // dereferenced).
+        let contig_err = unsafe {
+            aspace.alloc_contiguous(
+                &const { NameArray::from_bytes(b"test-contig") },
+                PAGE_SIZE_USIZE,
+                Some(aspace.base()),
+                0,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(contig_err, Status::ALREADY_EXISTS);
+
+        // SAFETY: `[pa, pa + PAGE_SIZE_USIZE)` is a single, page-aligned, exclusively owned PMM RAM
+        // page kept allocated until after `aspace` is successfully destroyed, `ARCH_RW_FLAGS` uses
+        // `CachePolicy::Cached` (matching the physmap) with kernel read-write permissions, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space.
+        let phys_err = unsafe {
+            aspace.alloc_physical(
+                &const { NameArray::from_bytes(b"test-phys") },
+                PAGE_SIZE_USIZE,
+                Some(aspace.base()),
+                0,
+                pa,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(phys_err, Status::ALREADY_EXISTS);
+
+        // Release `filler` and trigger a `map_range` failure after `create_vm_mapping_no_overwrite`
+        // succeeds: write-only flags (without `read`) pass VMAR flag validation and are rejected by
+        // `ArchVmAspace::map` on all architectures.
+        assert_ok!(filler.destroy());
+        let vmo2 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, VMO_SIZE));
+        let base_vmo2 = VmObjectPaged::into_vm_object(vmo2.clone());
+        let write_only = ArchMmuFlags { write: true, ..ArchMmuFlags::new() };
+        // SAFETY: `base_vmo2` is a fresh, test-owned paged VMO of size `VMO_SIZE`,
+        // `[MAP_OFFSET, MAP_OFFSET + MAP_SIZE)` is a non-empty, in-bounds, page-aligned range,
+        // `write_only` keeps `CachePolicy::Cached` with `read: false`, `aspace` is a test-owned,
+        // non-user, never-activated `Type::LowKernel` address space, and per `ArchVmAspace::map`'s
+        // documented contract, non-empty calls with `!mmu_flags.read` return
+        // `Err(Status::INVALID_ARGS)` without mapping any pages.
+        let map_range_err = unsafe {
+            aspace.map_object_internal(
+                base_vmo2,
+                &const { NameArray::from_bytes(b"test-wo") },
+                MAP_OFFSET,
+                MAP_SIZE,
+                0,
+                Commit::Yes,
+                write_only,
+            )
+        };
+        expect_err!(map_range_err, Status::INVALID_ARGS);
+        expect_eq!(vmo2.vmo().num_mappings(), 0);
+        expect_false!(vmo2.debug_is_range_pinned(MAP_OFFSET, PAGE_SIZE));
+        expect_false!(vmo2.debug_is_range_pinned(MAP_OFFSET + PAGE_SIZE, PAGE_SIZE));
+        // SAFETY: No future mappings of `vmo2` are created before it is dropped; per
+        // `set_mapping_cache_policy`'s contract, any unexpectedly remaining mapping or pin returns
+        // `Err(Status::BAD_STATE)` without changing the policy.
+        expect_ok!(unsafe { vmo2.set_mapping_cache_policy(CachePolicy::Uncached) });
+
+        // Also verify `map_range` failure teardown for `alloc_contiguous` and `alloc_physical`
+        // (including the physical-VMO branch of `VmMapping::map_range`).
+        // SAFETY: `alloc_contiguous` backs the non-empty, single-page `PAGE_SIZE_USIZE` mapping
+        // with a fresh contiguous paged VMO, `write_only` keeps `CachePolicy::Cached` with
+        // `read: false`, `aspace` is a test-owned, non-user, never-activated `Type::LowKernel`
+        // address space, and per `ArchVmAspace::map`'s documented contract, non-empty calls with
+        // `!mmu_flags.read` return `Err(Status::INVALID_ARGS)` without mapping any pages.
+        let contig_map_range_err = unsafe {
+            aspace.alloc_contiguous(
+                &const { NameArray::from_bytes(b"test-contig-wo") },
+                PAGE_SIZE_USIZE,
+                None,
+                0,
+                Commit::Yes,
+                write_only,
+            )
+        };
+        expect_err!(contig_map_range_err, Status::INVALID_ARGS);
+
+        // SAFETY: `[pa, pa + PAGE_SIZE_USIZE)` is a non-empty, single, page-aligned, exclusively
+        // owned PMM RAM page kept allocated until after `aspace` is successfully destroyed,
+        // `write_only` keeps `CachePolicy::Cached` (matching the physmap) with `read: false`,
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space, and
+        // per `ArchVmAspace::map`'s documented contract, non-empty calls with `!mmu_flags.read`
+        // return `Err(Status::INVALID_ARGS)` without mapping any pages.
+        let phys_map_range_err = unsafe {
+            aspace.alloc_physical(
+                &const { NameArray::from_bytes(b"test-phys-wo") },
+                PAGE_SIZE_USIZE,
+                None,
+                0,
+                pa,
+                Commit::Yes,
+                write_only,
+            )
+        };
+        expect_err!(phys_map_range_err, Status::INVALID_ARGS);
+
+        // Confirm no mapping remains in `root_vmar` by reclaiming the entire address space.
+        let refill = root_vmar.create_sub_vmar(
+            0,
+            root_vmar.size(),
+            0,
+            vmar::flag::SPECIFIC,
+            &const { NameArray::from_bytes(b"refill") },
+        );
+        expect_ok!(refill.map(|_| ()));
+
+        let aspace = DropGuard::dismiss(aspace);
+        let destroy_status = aspace.destroy();
+        if destroy_status.is_err() {
+            may_free_page.set(false);
+        }
+        assert_ok!(destroy_status);
+        assert_true!(aspace.root_vmar().is_none());
+
+        // Mapping into a destroyed address space (no root VMAR) must return `BAD_STATE` and unpin
+        // the VMO instead of panicking.
+        let vmo3 = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, VMO_SIZE));
+        let base_vmo3 = VmObjectPaged::into_vm_object(vmo3.clone());
+        // SAFETY: `base_vmo3` is a fresh, test-owned paged VMO of size `VMO_SIZE`,
+        // `[MAP_OFFSET, MAP_OFFSET + MAP_SIZE)` is an in-bounds page-aligned range, `ARCH_RW_FLAGS`
+        // selects cached kernel read-write permissions matching the VMO's RAM cache policy, and
+        // `aspace` is a test-owned, non-user, never-activated `Type::LowKernel` address space that
+        // was already destroyed above (so `map_object_internal` returns `Err(Status::BAD_STATE)`
+        // without creating a mapping).
+        let destroyed_err = unsafe {
+            aspace.map_object_internal(
+                base_vmo3,
+                &const { NameArray::from_bytes(b"test-destroyed") },
+                MAP_OFFSET,
+                MAP_SIZE,
+                0,
+                Commit::Yes,
+                ARCH_RW_FLAGS,
+            )
+        };
+        expect_err!(destroyed_err, Status::BAD_STATE);
+        expect_eq!(vmo3.vmo().num_mappings(), 0);
+        expect_false!(vmo3.debug_is_range_pinned(MAP_OFFSET, PAGE_SIZE));
+        expect_false!(vmo3.debug_is_range_pinned(MAP_OFFSET + PAGE_SIZE, PAGE_SIZE));
+        // SAFETY: No future mappings of `vmo3` are created before it is dropped; per
+        // `set_mapping_cache_policy`'s contract, any unexpectedly remaining mapping or pin returns
+        // `Err(Status::BAD_STATE)` without changing the policy.
+        expect_ok!(unsafe { vmo3.set_mapping_cache_policy(CachePolicy::Uncached) });
     }
 
     /// Allocates a vm address space object directly, allows it to go out of scope.
@@ -2051,6 +2281,109 @@ mod aspace_rs {
         expect_eq!(mapping.size(), size);
 
         expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
+    }
+
+    /// Tests that `SPECIFIC_OVERWRITE` maps pages in a high memory priority VMAR.
+    #[test]
+    fn vmar_specific_overwrite_maps_high_priority_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
+        // Destroy the aspace, also if an assert below fails.
+        let aspace = DropGuard::new(aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            PAGE_SIZE_USIZE * 64,
+            0,
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+            &const { NameArray::from_bytes(b"test vmar") },
+        ));
+        expect_ok!(vmar.set_memory_priority(MemoryPriority::High));
+
+        // A high priority mapping maps the pages its VMO already has, without a fault.
+        let specific_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let overwrite_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        expect_ok!(specific_vmo.commit_range(0, PAGE_SIZE));
+        expect_ok!(overwrite_vmo.commit_range(0, PAGE_SIZE));
+        let specific = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            vmar::flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(specific_vmo),
+            0,
+            ARCH_RW_USER_FLAGS,
+        ))
+        .mapping;
+        let (specific_paddr, _) = unwrap_ok!(aspace.arch_aspace().query(specific.base().0));
+        // Overwrite the range of `specific`: only a range in use takes the overwrite path.
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let overwrite = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(overwrite_vmo),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        })
+        .mapping;
+
+        expect_eq!(overwrite.base().0, specific.base().0);
+        let (overwrite_paddr, _) = unwrap_ok!(aspace.arch_aspace().query(overwrite.base().0));
+        expect_ne!(specific_paddr.0, overwrite_paddr.0);
+
+        expect_ok!(DropGuard::dismiss(aspace).destroy());
+    }
+
+    /// Tests that a high priority mapping at a nonzero VMO offset maps its pages without a fault.
+    #[test]
+    fn vmar_high_priority_maps_vmo_offset_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
+        // Destroy the aspace, also if an assert below fails.
+        let aspace = DropGuard::new(aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            PAGE_SIZE_USIZE * 64,
+            0,
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+            &const { NameArray::from_bytes(b"test vmar") },
+        ));
+        expect_ok!(vmar.set_memory_priority(MemoryPriority::High));
+
+        // Map only the second page of the VMO, which has both of its pages.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+        expect_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+        let mapping = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            vmar::flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            PAGE_SIZE,
+            ARCH_RW_USER_FLAGS,
+        ))
+        .mapping;
+        let (mapped_paddr, _) = unwrap_ok!(aspace.arch_aspace().query(mapping.base().0));
+        let (_, vmo_paddr) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
+        expect_eq!(mapped_paddr.0, vmo_paddr.0);
+
+        expect_ok!(DropGuard::dismiss(aspace).destroy());
     }
 
     /// Returns the read, write and execute permissions of the page at `va` in `mapping`.
@@ -4325,6 +4658,263 @@ mod aspace_rs {
                 expect_true!(flags.read);
             }
         }
+    }
+
+    /// Harvest across multiple user aspaces including destroyed, dying, and skipped entries.
+    #[test]
+    fn vmaspace_harvest_all_user_multiple_aspaces_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+
+        let make_mapped = |name: &[u8]| -> Result<_, Status> {
+            let aspace = VmAspace::create(Type::User, &NameArray::from_bytes(name))
+                .ok_or(Status::NO_MEMORY)?;
+            let aspace_guard = DropGuard::new(aspace, |a| {
+                let _ = a.destroy();
+            });
+            let (vmo, _pages) = make_committed_pager_vmo::<1>(
+                /*trap_dirty=*/ false, /*resizable=*/ false,
+            )?;
+            let vmar = aspace_guard.root_vmar().ok_or(Status::BAD_STATE)?;
+            let res = vmar.create_vm_mapping_no_overwrite(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                0,
+                VmObjectPaged::into_vm_object(vmo),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )?;
+            let mapping_guard = DropGuard::new(res.mapping, |m| {
+                let _ = m.destroy();
+            });
+            mapping_guard.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false)?;
+            aspace_guard.arch_aspace().query(res.base)?;
+            Ok((aspace_guard, mapping_guard, res.base))
+        };
+
+        // `harvest_all_user_accessed_bits` walks back-to-front, so list order here is
+        // `a_old`, `a_mid`, `a_dying`, `a_high`, `a_new` and the scan visits them in reverse.
+        let (a_old, m_old, base_old) = unwrap_ok!(make_mapped(b"harvest_multi_old"));
+        let a_mid = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"harvest_multi_mid") }
+        ));
+        // Destroy `a_mid` while retaining its `RefPtr` so it stays linked in the global aspace list
+        // with no remaining mappings.
+        assert_ok!(a_mid.destroy());
+
+        // Drop `a_dying`'s sole reference count to 0 without calling `recycle` yet, keeping it
+        // linked in the global aspace list to deterministically exercise a failed
+        // `RefPtr::make_ref_ptr_upgrade_from_raw` between `a_new` and `a_old`.
+        let a_dying = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"harvest_multi_dying") }
+        ));
+        assert_ok!(a_dying.destroy());
+        let dying_raw = RefPtr::into_raw(a_dying);
+        // SAFETY: `dying_raw` came from `RefPtr::into_raw` on a live, initialized `VmAspace` to
+        // which this test owns one reference, so it is non-null, aligned, and unaliased by `&mut`.
+        // The temporary shared borrow ends before `release_raw` runs below.
+        let dying_ref_count = from_ref(unsafe { (*dying_raw).ref_count() });
+        // SAFETY: `dying_ref_count` is non-null, aligned, and points to `a_dying`'s live,
+        // initialized `RefCounted`. This test transfers its single owned reference into
+        // `release_raw` and accesses `dying_raw` afterwards only if it returns `true`.
+        let released_last = unsafe { RefCounted::release_raw(dying_ref_count) };
+        assert_true!(released_last);
+        let dying_guard = DropGuard::new(dying_raw, |raw| {
+            // SAFETY: `raw` came from `RefPtr::into_raw` on a heap-allocated user `VmAspace`
+            // (non-null, aligned, initialized, full-allocation provenance, `Send`), and
+            // `release_raw` returned `true` above so no `RefPtr` remains (and upgrades reject
+            // refcount 0). `raw` is not used after `recycle`.
+            unsafe { <VmAspace as Recyclable>::recycle(NonNull::new_unchecked(raw.cast_mut())) };
+        });
+
+        let (a_high, _m_high, base_high) = unwrap_ok!(make_mapped(b"harvest_multi_high"));
+        let high_vmar = unwrap_some!(a_high.root_vmar());
+        assert_ok!(high_vmar.set_memory_priority(MemoryPriority::High));
+        let (a_new, _m_new, base_new) = unwrap_ok!(make_mapped(b"harvest_multi_new"));
+
+        // Two `FreeUnaccessed` passes walk across `a_new`, skip `a_high`, fail to upgrade
+        // `a_dying`, harvest empty `a_mid`, and reach `a_old`. (On x86_64 `map_range` leaves the
+        // accessed bit clear so unmapping can occur on pass 1; two passes cover both x86_64 and
+        // aarch64.)
+        harvest_access_bits(NonTerminalAction::FreeUnaccessed, TerminalAction::UpdateAgeAndHarvest);
+        harvest_access_bits(NonTerminalAction::FreeUnaccessed, TerminalAction::UpdateAgeAndHarvest);
+
+        // SAFETY: `dying_raw` stays live, aligned, initialized, and unaliased by `&mut` until
+        // `dying_guard` recycles it immediately below.
+        let dying_ref_count_after = unsafe { (*dying_raw).ref_count().ref_count_debug() };
+        expect_eq!(0, dying_ref_count_after);
+        drop(dying_guard);
+
+        // High-priority `a_high` must remain mapped on all architectures.
+        expect_ok!(a_high.arch_aspace().query(base_high).map(|_| ()));
+
+        // With `a_old`, `a_mid`, and `a_new` all idle, a `Retain` pass must skip all three.
+        let skipped_before = VmAspace::accessed_harvests_skipped_for_test();
+        harvest_access_bits(NonTerminalAction::Retain, TerminalAction::UpdateAgeAndHarvest);
+        let skipped_after = VmAspace::accessed_harvests_skipped_for_test();
+        expect_true!(skipped_after - skipped_before >= 3);
+
+        // RISC-V does not currently track accessed bits in intermediate page tables, so it cannot
+        // reclaim page tables for `NonTerminalAction::FreeUnaccessed`; the traversal above still
+        // runs there.
+        if !cfg!(target_arch = "riscv64") {
+            expect_err!(a_old.arch_aspace().query(base_old), Status::NOT_FOUND);
+            expect_err!(a_new.arch_aspace().query(base_new), Status::NOT_FOUND);
+
+            // Re-map only `a_old` and verify two more `FreeUnaccessed` passes skip the already-idle
+            // `a_new` and `a_mid` entries (`pt_harvest_since_active == 2`) and still reclaim
+            // `a_old`.
+            assert_ok!(m_old.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false));
+            expect_ok!(a_old.arch_aspace().query(base_old).map(|_| ()));
+            let skipped_before = VmAspace::accessed_harvests_skipped_for_test();
+            harvest_access_bits(
+                NonTerminalAction::FreeUnaccessed,
+                TerminalAction::UpdateAgeAndHarvest,
+            );
+            harvest_access_bits(
+                NonTerminalAction::FreeUnaccessed,
+                TerminalAction::UpdateAgeAndHarvest,
+            );
+            let skipped_after = VmAspace::accessed_harvests_skipped_for_test();
+            expect_true!(skipped_after - skipped_before >= 4);
+            expect_err!(a_old.arch_aspace().query(base_old), Status::NOT_FOUND);
+            expect_ok!(a_high.arch_aspace().query(base_high).map(|_| ()));
+        }
+
+        drop(a_mid);
+    }
+
+    /// Harvest concurrently with user aspace create/destroy churn and a second harvester.
+    #[test]
+    fn vmaspace_harvest_all_user_concurrent_churn_test() {
+        const HARVEST_ITERATIONS: usize = 16;
+
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let (vmo, _pages) = unwrap_ok!(make_committed_pager_vmo::<1>(
+            /*trap_dirty=*/ false, /*resizable=*/ false,
+        ));
+
+        struct ChurnState<'a> {
+            running: AtomicBool,
+            failed: AtomicBool,
+            started: &'a AutounsignalEvent,
+            vmo: RefPtr<VmObject>,
+        }
+
+        fn churn_once(vmo: &RefPtr<VmObject>) -> Result<(), Status> {
+            let aspace =
+                VmAspace::create(Type::User, &const { NameArray::from_bytes(b"harvest_churn") })
+                    .ok_or(Status::NO_MEMORY)?;
+            let map_result = (|| -> Result<(), Status> {
+                let vmar = aspace.root_vmar().ok_or(Status::BAD_STATE)?;
+                let res = vmar.create_vm_mapping_no_overwrite(
+                    0,
+                    PAGE_SIZE_USIZE,
+                    0,
+                    0,
+                    vmo.clone(),
+                    0,
+                    ARCH_RW_USER_FLAGS,
+                )?;
+                res.mapping.map_range(0, PAGE_SIZE_USIZE, /*commit=*/ false, false)
+            })();
+            let destroy_result = aspace.destroy();
+            map_result.and(destroy_result)
+        }
+
+        extern "C" fn churn_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to a live, aligned, `Sync` `ChurnState` that outlives this
+            // thread because the spawning test joins it via `DropGuard` before `state` drops.
+            let state = unsafe { arg.cast::<ChurnState<'_>>().as_ref_unchecked() };
+            let mut signaled = false;
+            while state.running.load(Ordering::Acquire) {
+                let result = churn_once(&state.vmo);
+                if !signaled {
+                    signaled = true;
+                    state.started.signal();
+                }
+                if result.is_err() {
+                    state.failed.store(true, Ordering::Release);
+                    return -1;
+                }
+            }
+            if !signaled {
+                state.started.signal();
+            }
+            0
+        }
+
+        extern "C" fn harvest_worker(arg: *mut c_void) -> i32 {
+            // SAFETY: `arg` points to a live, aligned, `Sync` `ChurnState` that outlives this
+            // thread because the spawning test joins it via `DropGuard` before `state` drops.
+            let state = unsafe { arg.cast::<ChurnState<'_>>().as_ref_unchecked() };
+            let mut iteration = 0usize;
+            while state.running.load(Ordering::Acquire) {
+                let action = if iteration.is_multiple_of(2) {
+                    NonTerminalAction::FreeUnaccessed
+                } else {
+                    NonTerminalAction::Retain
+                };
+                VmAspace::harvest_all_user_accessed_bits(
+                    action,
+                    TerminalAction::UpdateAgeAndHarvest,
+                );
+                iteration += 1;
+            }
+            0
+        }
+
+        stack_pin_init!(let started = AutounsignalEvent::init_unsignaled());
+        let state = ChurnState {
+            running: AtomicBool::new(true),
+            failed: AtomicBool::new(false),
+            started: &started,
+            vmo: VmObjectPaged::into_vm_object(vmo),
+        };
+        fn assert_sync<T: Sync>(_: &T) {}
+        assert_sync(&state);
+        let arg = from_ref(&state).cast_mut().cast::<c_void>();
+
+        // SAFETY: The name is a NUL-terminated C string literal, `churn_worker` and `arg` are safe
+        // to run on a new thread while `state` (verified `Sync` above) stays alive until
+        // `churn_guard` joins it below, and this test runs in a blockable context with no spinlocks
+        // or active `ChainLockTransaction` held.
+        let churn_thread =
+            unwrap_ok!(unsafe { thread::spawn(c"harvest-churn".as_ptr(), churn_worker, arg) });
+        let churn_guard = DropGuard::new(churn_thread, |t| {
+            state.running.store(false, Ordering::Release);
+            // SAFETY: `t` is a distinct, undetached, unjoined thread owned solely by this guard,
+            // no `&Thread` to it is live, and this test is in a blockable context holding neither
+            // thread locks nor an active `ChainLockTransaction`.
+            let _ = unsafe { t.join(InstantMono::INFINITE) };
+        });
+
+        // SAFETY: Same preconditions as `churn_thread` above, for `harvest_worker`, joined by
+        // `harvest_guard` below before `state` drops.
+        let harvest_thread =
+            unwrap_ok!(unsafe { thread::spawn(c"harvest-peer".as_ptr(), harvest_worker, arg) });
+        let harvest_guard = DropGuard::new(harvest_thread, |t| {
+            state.running.store(false, Ordering::Release);
+            // SAFETY: Same preconditions as joining `churn_thread` above.
+            let _ = unsafe { t.join(InstantMono::INFINITE) };
+        });
+
+        let _ = started.wait(&Deadline::infinite());
+        for iteration in 0..HARVEST_ITERATIONS {
+            let action = if iteration.is_multiple_of(2) {
+                NonTerminalAction::FreeUnaccessed
+            } else {
+                NonTerminalAction::Retain
+            };
+            VmAspace::harvest_all_user_accessed_bits(action, TerminalAction::UpdateAgeAndHarvest);
+        }
+
+        state.running.store(false, Ordering::Release);
+        drop(harvest_guard);
+        drop(churn_guard);
+        expect_false!(state.failed.load(Ordering::Acquire));
     }
 
     /// Doesn't do anything, just prints all aspaces.

@@ -60,6 +60,261 @@ fx_bootfs_test(
 
 # @bazel2gn:skip
 fx_cc_test_binary(
+    name = "core-bad-segsel",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/bad-segsel",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-bad-segsel-bootfs-test",
+    binary = ":core-bad-segsel",
+    test_name = "core-bad-segsel",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-c11-condvar",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/c11-condvar",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-c11-condvar-bootfs-test",
+    binary = ":core-c11-condvar",
+    test_name = "core-c11-condvar",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-c11-mutex",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/c11-mutex",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-c11-mutex-bootfs-test",
+    binary = ":core-c11-mutex",
+    test_name = "core-c11-mutex",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-c11-thread",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/c11-thread",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-c11-thread-bootfs-test",
+    binary = ":core-c11-thread",
+    test_name = "core-c11-thread",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-channel-call-etc",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/channel-call-etc",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-channel-call-etc-bootfs-test",
+    binary = ":core-channel-call-etc",
+    test_name = "core-channel-call-etc",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-channel-iovec",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/channel-iovec",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-channel-iovec-bootfs-test",
+    binary = ":core-channel-iovec",
+    test_name = "core-channel-iovec",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-counter",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/counter",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-counter-bootfs-test",
+    binary = ":core-counter",
+    test_name = "core-counter",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-cpu-features",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/cpu-features",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-cpu-features-bootfs-test",
+    binary = ":core-cpu-features",
+    test_name = "core-cpu-features",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-elf-tls",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/elf-tls",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-elf-tls-bootfs-test",
+    binary = ":core-elf-tls",
+    test_name = "core-elf-tls",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-event-pair",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/event-pair",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-event-pair-bootfs-test",
+    binary = ":core-event-pair",
+    test_name = "core-event-pair",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-fifo",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/fifo",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-fifo-bootfs-test",
+    binary = ":core-fifo",
+    test_name = "core-fifo",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-handle-close",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/handle-close",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-handle-close-bootfs-test",
+    binary = ":core-handle-close",
+    test_name = "core-handle-close",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-handle-dup",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/handle-dup",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-handle-dup-bootfs-test",
+    binary = ":core-handle-dup",
+    test_name = "core-handle-dup",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-handle-info",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/handle-info",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-handle-info-bootfs-test",
+    binary = ":core-handle-info",
+    test_name = "core-handle-info",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-handle-transfer",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/handle-transfer",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-handle-transfer-bootfs-test",
+    binary = ":core-handle-transfer",
+    test_name = "core-handle-transfer",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
     name = "core-handle-wait",
     target_compatible_with = ["@platforms//os:fuchsia"],
     deps = [
@@ -72,6 +327,261 @@ fx_bootfs_test(
     name = "core-handle-wait-bootfs-test",
     binary = ":core-handle-wait",
     test_name = "core-handle-wait",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-membarrier",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/membarrier",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-membarrier-bootfs-test",
+    binary = ":core-membarrier",
+    test_name = "core-membarrier",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-object-child",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/object-child",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-object-child-bootfs-test",
+    binary = ":core-object-child",
+    test_name = "core-object-child",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-object-wait",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/object-wait",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-object-wait-bootfs-test",
+    binary = ":core-object-wait",
+    test_name = "core-object-wait",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-page-size",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/page-size",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-page-size-bootfs-test",
+    binary = ":core-page-size",
+    test_name = "core-page-size",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-property",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/property",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-property-bootfs-test",
+    binary = ":core-property",
+    test_name = "core-property",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-pthread",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/pthread",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-pthread-bootfs-test",
+    binary = ":core-pthread",
+    test_name = "core-pthread",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-pthread-barrier",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/pthread-barrier",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-pthread-barrier-bootfs-test",
+    binary = ":core-pthread-barrier",
+    test_name = "core-pthread-barrier",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-pthread-tls",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/pthread-tls",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-pthread-tls-bootfs-test",
+    binary = ":core-pthread-tls",
+    test_name = "core-pthread-tls",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-socket",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/socket",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-socket-bootfs-test",
+    binary = ":core-socket",
+    test_name = "core-socket",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-stack",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/stack",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-stack-bootfs-test",
+    binary = ":core-stack",
+    test_name = "core-stack",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-sync-completion",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/sync-completion",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-sync-completion-bootfs-test",
+    binary = ":core-sync-completion",
+    test_name = "core-sync-completion",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-sync-condition",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/sync-condition",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-sync-condition-bootfs-test",
+    binary = ":core-sync-condition",
+    test_name = "core-sync-condition",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-sync-mutex",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/sync-mutex",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-sync-mutex-bootfs-test",
+    binary = ":core-sync-mutex",
+    test_name = "core-sync-mutex",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-syscall-generation",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/syscall-generation",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-syscall-generation-bootfs-test",
+    binary = ":core-syscall-generation",
+    test_name = "core-syscall-generation",
+    visibility = ["//src/bringup/tests:__pkg__"],
+)
+
+# @bazel2gn:skip
+fx_cc_test_binary(
+    name = "core-thread-initial-state",
+    target_compatible_with = ["@platforms//os:fuchsia"],
+    deps = [
+        ":standalone-hosted",
+        "//zircon/system/utest/core/thread-initial-state",
+    ],
+)
+
+fx_bootfs_test(
+    name = "core-thread-initial-state-bootfs-test",
+    binary = ":core-thread-initial-state",
+    test_name = "core-thread-initial-state",
     visibility = ["//src/bringup/tests:__pkg__"],
 )
 

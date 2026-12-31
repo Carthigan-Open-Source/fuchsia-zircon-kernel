@@ -1,0 +1,16 @@
+# Copyright 2026 The Fuchsia Authors
+#
+# Use of this source code is governed by a MIT-style
+# license that can be found in the LICENSE file or at
+# https://opensource.org/licenses/MIT
+
+import("//zircon/kernel/kernel_switchset.gni")
+
+kernel_switchset("experimental") {
+  lk_debug_level = 2
+  unit_tests_enabled = true
+  toolchain_args = {
+    experimental_continuous_per_vmo_attribution_enabled = true
+    experimental_force_enable_new_wakeup_accounting = true
+  }
+}

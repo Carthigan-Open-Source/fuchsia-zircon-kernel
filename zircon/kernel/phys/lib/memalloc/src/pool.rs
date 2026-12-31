@@ -40,25 +40,6 @@ unsafe extern "C" {
     fn cpp_pool_iter_next(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_pool_iter_next_back(state: *mut bindings::memalloc_PoolIteratorState) -> *const Range;
     fn cpp_set_access_callback(pool: *mut bindings::memalloc_Pool, cb: extern "C" fn(u64, u64));
-    fn cpp_pool_resize(
-        pool: *mut bindings::memalloc_Pool,
-        original: *const Range,
-        new_size: u64,
-        min_alignment: u64,
-        out_addr: *mut u64,
-    ) -> bool;
-    fn cpp_pool_update_ram_subranges(
-        pool: *mut bindings::memalloc_Pool,
-        ty: Type,
-        addr: u64,
-        size: u64,
-    ) -> bool;
-    fn cpp_pool_truncate_total_ram(
-        pool: *mut bindings::memalloc_Pool,
-        new_capacity_bytes: u64,
-    ) -> bool;
-    fn cpp_pool_mark_as_peripheral(pool: *mut bindings::memalloc_Pool, range: *const Range)
-    -> bool;
     fn cpp_pool_coalesce_peripherals(
         pool: *mut bindings::memalloc_Pool,
         alignments: *const usize,
@@ -92,6 +73,49 @@ impl PoolNode {
     }
 }
 
+/// List of unused bookkeeping nodes owned by a [`Pool`].
+#[repr(transparent)]
+#[pin_data]
+struct UnusedList {
+    #[pin]
+    list: List<NonNull<PoolNode>>,
+}
+
+impl UnusedList {
+    /// Returns true if there are at least two unused nodes available.
+    fn has_two_nodes(self: Pin<&mut Self>) -> bool {
+        let mut cursor = self.project().list.cursor_front_mut();
+        if cursor.get().is_none() {
+            return false;
+        }
+        cursor.move_next();
+        cursor.get().is_some()
+    }
+
+    /// Pop an unused node and initialize its range.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There are no unused nodes left.
+    fn pop(self: Pin<&mut Self>, range: Range) -> Result<NonNull<PoolNode>, PoolError> {
+        let mut node = self.project().list.pop_back().ok_or(PoolError)?;
+        // SAFETY: `node` was popped from `list` and is unlinked, pinned, and exclusively owned.
+        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        Ok(node)
+    }
+
+    /// Return an unlinked node to the back of the unused list.
+    ///
+    /// # Safety
+    ///
+    /// `node` must point to a valid, unlinked, pinned `PoolNode` that outlives the pool and is
+    /// not accessed elsewhere while in the list.
+    unsafe fn push_raw(self: Pin<&mut Self>, node: NonNull<PoolNode>) {
+        // SAFETY: Callers guarantee `node` satisfies `List::push_back_raw`'s preconditions.
+        unsafe { self.project().list.push_back_raw(node) };
+    }
+}
+
 /// The pool cursor.
 ///
 /// This is the only object through which the contents of a [`Pool`] can be edited after init() has
@@ -102,7 +126,7 @@ impl PoolNode {
 struct PoolCursor<'a> {
     cursor: CursorMut<'a, NonNull<PoolNode>>,
     index: usize,
-    unused: Pin<&'a mut List<NonNull<PoolNode>>>,
+    unused: Pin<&'a mut UnusedList>,
     num_ranges: &'a mut usize,
 }
 
@@ -118,11 +142,27 @@ impl PoolCursor<'_> {
         self.cursor.get_mut().unwrap().set_range(range);
     }
 
+    /// Set the type of the range pointed at by the cursor.
+    fn set_type(&mut self, ty: Type) {
+        let range = self.range();
+        self.set_range(Range::new(range.addr(), range.size(), ty));
+    }
+
     /// Advance to the next range.
     fn into_next(mut self) -> Option<Self> {
         self.cursor.move_next();
         self.index += 1;
         self.cursor.get().is_some().then_some(self)
+    }
+
+    /// Move back to the previous range.
+    fn into_prev(mut self) -> Option<Self> {
+        if self.index == 0 {
+            return None;
+        }
+        self.cursor.move_prev();
+        self.index -= 1;
+        Some(self)
     }
 
     /// Get the previous range, or None if at the front.
@@ -144,6 +184,25 @@ impl PoolCursor<'_> {
         next
     }
 
+    /// Set the previous range, or do nothing if at the front.
+    fn set_prev(&mut self, range: Range) {
+        if self.index == 0 {
+            return;
+        }
+        self.cursor.move_prev();
+        self.set_range(range);
+        self.cursor.move_next();
+    }
+
+    /// Set the next range, or do nothing if at the back.
+    fn set_next(&mut self, range: Range) {
+        self.cursor.move_next();
+        if self.cursor.get().is_some() {
+            self.set_range(range);
+        }
+        self.cursor.move_prev();
+    }
+
     /// Remove the previous range, or do nothing if at the front.
     fn remove_prev(&mut self) {
         if self.index == 0 {
@@ -154,7 +213,7 @@ impl PoolCursor<'_> {
         let node = self.cursor.erase().unwrap();
         *self.num_ranges -= 1;
         // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
-        unsafe { self.unused.as_mut().push_back_raw(node) };
+        unsafe { self.unused.as_mut().push_raw(node) };
     }
 
     /// Remove the next range, or do nothing if at the back.
@@ -163,7 +222,7 @@ impl PoolCursor<'_> {
         if let Some(node) = self.cursor.erase() {
             *self.num_ranges -= 1;
             // SAFETY: `node` was unlinked from `ranges` and is pinned for the lifetime of the pool.
-            unsafe { self.unused.as_mut().push_back_raw(node) };
+            unsafe { self.unused.as_mut().push_raw(node) };
         }
         self.cursor.move_prev();
     }
@@ -174,9 +233,7 @@ impl PoolCursor<'_> {
     ///
     /// [`PoolError`] - There are no unused nodes left to use.
     fn insert_before(&mut self, range: Range) -> Result<(), PoolError> {
-        let mut node = self.unused.as_mut().pop_back().ok_or(PoolError)?;
-        // SAFETY: `node` was popped from `unused`.
-        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        let node = self.unused.as_mut().pop(range)?;
         *self.num_ranges += 1;
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_before_raw(node) };
@@ -190,9 +247,7 @@ impl PoolCursor<'_> {
     ///
     /// [`PoolError`] - There are no unused nodes left to use.
     fn insert_after(&mut self, range: Range) -> Result<(), PoolError> {
-        let mut node = self.unused.as_mut().pop_back().ok_or(PoolError)?;
-        // SAFETY: `node` was popped from `unused`.
-        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        let node = self.unused.as_mut().pop(range)?;
         *self.num_ranges += 1;
         // SAFETY: `node` is pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { self.cursor.insert_after_raw(node) };
@@ -220,6 +275,79 @@ impl PoolCursor<'_> {
             self.remove_next();
         }
     }
+
+    /// Fallibly insert a subrange contained in the range pointed at by the cursor.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range` is not contained by the cursor's range.
+    ///
+    /// # Errors
+    ///
+    /// [`PoolError`] - There are no bookkeeping nodes left to track the new ranges created by this
+    /// insertion.
+    fn insert_subrange(&mut self, range: Range) -> Result<(), PoolError> {
+        let containing = self.range();
+        debug_assert!(range.size() > 0);
+        assert!(containing.addr() <= range.addr() && range.end() <= containing.end());
+
+        // Case 1: identity.
+        //
+        // Input:      <------------->
+        // Containing: [             ]
+        // Output:     [             ]
+        if containing.addr() == range.addr() && containing.size() == range.size() {
+            self.set_range(range);
+        }
+        // Case 2: aligned left.
+        //
+        // Input:      <--->
+        // Containing: [             ]
+        // Output:     [   ][        ]
+        else if containing.addr() == range.addr() {
+            debug_assert!(range.size() < containing.size());
+            let after = Range::new(
+                containing.addr() + range.size(),
+                containing.size() - range.size(),
+                containing.ty(),
+            );
+            self.insert_after(after)?;
+            self.set_range(range);
+        }
+        // Case 3: aligned right.
+        //
+        // Input:                <--->
+        // Containing: [             ]
+        // Output:     [        ][   ]
+        else if range.end() == containing.end() {
+            debug_assert!(containing.addr() < range.addr());
+            let before =
+                Range::new(containing.addr(), containing.size() - range.size(), containing.ty());
+            self.insert_before(before)?;
+            self.set_range(range);
+        }
+        // Case 4: strictly contained.
+        //
+        // Input:           <--->
+        // Containing: [             ]
+        // Output:     [   ][   ][   ]
+        else {
+            debug_assert!(containing.addr() < range.addr());
+            debug_assert!(range.end() < containing.end());
+            if !self.unused.as_mut().has_two_nodes() {
+                return Err(PoolError);
+            }
+
+            let before =
+                Range::new(containing.addr(), range.addr() - containing.addr(), containing.ty());
+            let after = Range::new(range.end(), containing.end() - range.end(), containing.ty());
+            self.insert_before(before)?;
+            self.insert_after(after)?;
+            self.set_range(range);
+        }
+
+        Ok(())
+    }
 }
 
 /// The memory pool.
@@ -238,7 +366,7 @@ pub struct Pool {
     #[pin]
     access_callback: Opaque<bindings::memalloc_Pool_AccessCallback>,
     #[pin]
-    unused: List<NonNull<PoolNode>>,
+    unused: UnusedList,
     #[pin]
     ranges: List<NonNull<PoolNode>>,
     default_min_addr: u64,
@@ -301,6 +429,30 @@ impl Pool {
         })
     }
 
+    /// Construct a [`PoolCursor`] pointing to the last Pool range.
+    fn back_cursor(self: Pin<&mut Self>) -> Option<PoolCursor<'_>> {
+        let mut cursor = self.front_cursor()?;
+        while cursor.get_next().is_some() {
+            cursor = cursor.into_next().unwrap();
+        }
+        Some(cursor)
+    }
+
+    /// Construct a [`PoolCursor`] pointing to the first Pool range matching `pred`.
+    fn find_cursor(
+        self: Pin<&mut Self>,
+        mut pred: impl FnMut(&Range) -> bool,
+    ) -> Option<PoolCursor<'_>> {
+        let mut cursor = self.front_cursor();
+        while let Some(c) = cursor {
+            if pred(&c.range()) {
+                return Some(c);
+            }
+            cursor = c.into_next();
+        }
+        None
+    }
+
     /// Construct a [`PoolCursor`] pointing to the range in the pool containing the range specified
     /// by `addr` and `size`.
     ///
@@ -312,28 +464,7 @@ impl Pool {
     /// Panics if `addr + size > u64::MAX`.
     fn get_cursor_at_range(self: Pin<&mut Self>, addr: u64, size: u64) -> Option<PoolCursor<'_>> {
         let range_end = addr.checked_add(size).expect("range end overflow");
-        let mut cursor = self.front_cursor()?;
-
-        loop {
-            let range = cursor.range();
-            if range.addr() > addr {
-                return None;
-            }
-            if addr < range.end() {
-                return (range_end <= range.end()).then_some(cursor);
-            }
-            cursor = cursor.into_next()?;
-        }
-    }
-
-    /// Returns true if there are two unused bookkeeping nodes available.
-    fn has_two_bookkeeping_nodes(self: Pin<&mut Self>) -> bool {
-        let mut cursor = self.project().unused.cursor_front_mut();
-        if cursor.get().is_none() {
-            return false;
-        }
-        cursor.move_next();
-        cursor.get().is_some()
+        self.find_cursor(|r| r.addr() <= addr && addr < r.end() && range_end <= r.end())
     }
 
     /// Push a range onto the pool's `ranges` list.
@@ -347,9 +478,7 @@ impl Pool {
     /// [`PoolError`] - No unused nodes left.
     fn push_back(self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
         let this = self.project();
-        let mut node = this.unused.pop_back().ok_or(PoolError)?;
-        // SAFETY: `node` was popped from `unused`.
-        unsafe { Pin::new_unchecked(node.as_mut()) }.set_range(range);
+        let node = this.unused.pop(range)?;
         *this.num_ranges += 1;
         // SAFETY: `node` pinned in bookkeeping memory for the lifetime of the pool.
         unsafe { this.ranges.push_back_raw(node) };
@@ -393,9 +522,7 @@ impl Pool {
         while remaining >= node_size {
             // SAFETY: `current` will be pinned in bookkeeping memory for the lifetime of the pool.
             unsafe {
-                this.unused
-                    .as_mut()
-                    .push_back_raw(NonNull::new_unchecked(current.cast::<PoolNode>()));
+                this.unused.as_mut().push_raw(NonNull::new_unchecked(current.cast::<PoolNode>()));
             }
             // SAFETY: `remaining >= node_size`.
             current = unsafe { current.add(node_size) };
@@ -416,68 +543,11 @@ impl Pool {
     ///
     /// [`PoolError`] - There are no bookkeeping nodes left to track the new ranges created by this
     /// insertion.
-    fn insert_subrange(mut self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
-        let has_two_nodes = self.as_mut().has_two_bookkeeping_nodes();
+    fn insert_subrange(self: Pin<&mut Self>, range: Range) -> Result<(), PoolError> {
         let mut cursor = self
             .get_cursor_at_range(range.addr(), range.size())
             .expect("subrange is not contained in any tracked range");
-        let containing = cursor.range();
-
-        // Case 1: identity.
-        //
-        // Input:      <------------->
-        // Containing: [             ]
-        // Output:     [             ]
-        if containing.addr() == range.addr() && containing.size() == range.size() {
-            cursor.set_range(range);
-        }
-        // Case 2: aligned left.
-        //
-        // Input:      <--->
-        // Containing: [             ]
-        // Output:     [   ][        ]
-        else if containing.addr() == range.addr() {
-            debug_assert!(range.size() < containing.size());
-            let after = Range::new(
-                containing.addr() + range.size(),
-                containing.size() - range.size(),
-                containing.ty(),
-            );
-            cursor.insert_after(after)?;
-            cursor.set_range(range);
-        }
-        // Case 3: aligned right.
-        //
-        // Input:                <--->
-        // Containing: [             ]
-        // Output:     [        ][   ]
-        else if range.end() == containing.end() {
-            debug_assert!(containing.addr() < range.addr());
-            let before =
-                Range::new(containing.addr(), containing.size() - range.size(), containing.ty());
-            cursor.insert_before(before)?;
-            cursor.set_range(range);
-        }
-        // Case 4: strictly contained.
-        //
-        // Input:           <--->
-        // Containing: [             ]
-        // Output:     [   ][   ][   ]
-        else {
-            debug_assert!(containing.addr() < range.addr());
-            debug_assert!(range.end() < containing.end());
-            if !has_two_nodes {
-                return Err(PoolError);
-            }
-
-            let before =
-                Range::new(containing.addr(), range.addr() - containing.addr(), containing.ty());
-            let after = Range::new(range.end(), containing.end() - range.end(), containing.ty());
-            cursor.insert_before(before)?;
-            cursor.insert_after(after)?;
-            cursor.set_range(range);
-        }
-
+        cursor.insert_subrange(range)?;
         cursor.coalesce();
         Ok(())
     }
@@ -547,7 +617,7 @@ impl Pool {
     /// bookkeeping chunk, this function makes it so that space is tracked as bookkeeping.
     /// Otherwise, nothing happens.
     fn try_to_ensure_two_bookkeeping_nodes(mut self: Pin<&mut Self>) {
-        if self.as_mut().has_two_bookkeeping_nodes() {
+        if self.as_mut().project().unused.has_two_nodes() {
             return;
         }
         let Some(addr) = self.as_ref().find_allocatable(
@@ -811,24 +881,35 @@ impl Pool {
     /// frees the range's tail.
     ///
     /// The original range - as opposed to just its root address - is required to be passed as
-    /// testimony; since the after original allocation or initialization, the pool may have
-    /// coalesced neighbouring regions into it or freed subregions of it, this method asserts that
-    /// the associated tracked range does at least still have `original` as a subrange with the
+    /// testimony; since after original allocation or initialization, the pool may have coalesced
+    /// neighbouring regions into it or freed subregions of it.  This method asserts that the
+    /// associated tracked range does at least still have `original` as a subrange with the
     /// appropriate type.
     ///
     /// No failure mode will leave the original range free'd.
     ///
     /// # Errors
     ///
-    /// [`PoolError`] - There is insufficient memory to track the new (subdivided) ranges of memory
-    /// that would result from resizing, or `original` is not tracked in the pool.
+    /// [`PoolError`] - There is not enough memory for the new size.
+    ///
+    /// [`PoolError`] - There is not enough bookkeeping memory to track the new ranges that would
+    /// result from resizing.
     ///
     /// # Panics
     ///
-    /// Panics if `new_size == 0`, `original.ty()` is not an allocated type, `min_alignment` is not
-    /// a power of two, or if `original.addr()` is not a multiple of `min_alignment`.
+    /// Panics if
+    ///
+    /// * `new_size == 0`
+    ///
+    /// * `original.ty()` is not an allocated type
+    ///
+    /// * `min_alignment` is not a power of two
+    ///
+    /// * `original.addr()` is not a multiple of `min_alignment`
+    ///
+    /// * `original` is not a subrange of a tracked range of the same type.
     pub fn resize(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         original: &Range,
         new_size: u64,
         min_alignment: u64,
@@ -837,11 +918,139 @@ impl Pool {
         assert!(original.ty().is_allocated());
         assert!(min_alignment.is_power_of_two());
         assert!(original.addr().is_multiple_of(min_alignment));
-        let mut addr = 0;
-        let ok = unsafe {
-            cpp_pool_resize(self.as_cpp_mut_ptr(), original, new_size, min_alignment, &mut addr)
+
+        let mut cursor = self
+            .as_mut()
+            .get_cursor_at_range(original.addr(), original.size())
+            .expect("`original` is not a subset of a tracked range");
+        let containing = cursor.range();
+        assert_eq!(containing.ty(), original.ty());
+
+        // New size is the same as old size.
+        if new_size == original.size() {
+            return Ok(original.addr());
+        }
+
+        // New size is maller.
+        if new_size < original.size() {
+            self.free(original.addr() + new_size, original.size() - new_size)?;
+            return Ok(original.addr());
+        }
+
+        // New size is larger.
+        //
+        // We prefer to make it so the resized range overlaps with the original range if possible.
+        // This is because if we were to naively call allocate(), it wouldn't be able to reuse the
+        // original's bytes.  If we called free() and then allocate(), it would work nicely, but we
+        // promise not to free the original range in the error path, so free() must always be at
+        // the end.
+        //
+        // There are three cases in which we can make an overlapping resized range:
+        //
+        // 1) aligned right.
+        //
+        // Original:           [   ]
+        //             [           | FreeRam ]
+        //
+        // The original range is at the tail of its containing range, and it can extend into an
+        // adjacent RAM to the right.
+        //
+        // 2) aligned left.
+        //
+        // Original:               [   ]
+        //             [ FreeRam   |          ]
+        //
+        // The original range is at the start of its containing range, and it can extend into an
+        // adjacent RAM to the left.
+        //
+        // 3) identity.
+        //
+        // Original:             [          ]
+        //           [  FreeRam  |          |  FreeRam  ]
+        //
+        // The original range is its containing range, and it has suffucient combined free RAM to
+        // spill into on its left and right.
+
+        let prev_free = cursor
+            .get_prev()
+            .filter(|prev| prev.ty() == Type::FreeRam && prev.end() == original.addr());
+        let next_free = cursor
+            .get_next()
+            .filter(|next| next.ty() == Type::FreeRam && next.addr() == original.end());
+
+        let avail_start = prev_free.map_or_else(|| original.addr(), |r| r.addr());
+        let avail_end = next_free.map_or_else(|| original.end(), |r| r.end());
+
+        // This subroutine is responsible for finding the start address of the newly resized range
+        // if we are able to overlap the original range (i.e., if we fall into one of the three
+        // cases in the comment above).  If it is impossible to overlap with the original range, it
+        // simply returns None.
+        let find_overlapping_addr = || {
+            if avail_end - avail_start < new_size {
+                // There is not enough adjacent free RAM to make an overlapping resize.
+                return None;
+            }
+            if avail_end - original.addr() >= new_size {
+                // We are in case 1.
+                return Some(original.addr());
+            }
+            // We need the address to be aligned.  The act of aligning and rounding down may do
+            // the following:
+            //
+            // * push us out of the available RAM range
+            //
+            // * push us far enough that we no longer overlap the original.
+            //
+            // In either case we return None.
+            let addr = (avail_end - new_size) & min_alignment.wrapping_neg();
+            (addr >= avail_start && addr + new_size > original.addr()).then_some(addr)
         };
-        if ok { Ok(addr) } else { Err(PoolError) }
+
+        // See if we can make an overlapping allocation.
+        let Some(new_addr) = find_overlapping_addr() else {
+            // We can't make an overlapping allocation, so just call allocate() and call it a day.
+            let new_addr = self.as_mut().allocate(original.ty(), new_size, min_alignment)?;
+            self.as_mut().free(original.addr(), original.size())?;
+            return Ok(new_addr);
+        };
+
+        // From here on out, we can proceed with overlapping allocation.
+
+        let new_end = new_addr + new_size;
+
+        // Eat into the left-adjacent free RAM if necessary.
+        if let Some(prev) = prev_free
+            && new_addr < prev.end()
+        {
+            if new_addr == prev.addr() {
+                cursor.remove_prev();
+            } else {
+                cursor.set_prev(Range::new(prev.addr(), new_addr - prev.addr(), Type::FreeRam));
+            }
+        }
+
+        // Eat into the right-adjacent free RAM if necessary.
+        if let Some(next) = next_free
+            && new_end > next.addr()
+        {
+            if new_end == next.end() {
+                cursor.remove_next();
+            } else {
+                cursor.set_next(Range::new(new_end, next.end() - new_end, Type::FreeRam));
+            }
+        }
+
+        // We ate into adjacent RAM, so we need to update the containing range too.
+        let start = containing.addr().min(new_addr);
+        let end = containing.end().max(new_end);
+        cursor.set_range(Range::new(start, end - start, containing.ty()));
+        cursor.coalesce();
+
+        // Free the part of the original range we didn't use.
+        if new_end < original.end() {
+            self.as_mut().free(new_end, original.end() - new_end)?;
+        }
+        Ok(new_addr)
     }
 
     /// Yield the range in the pool containing `addr`, or None if there is no such range.
@@ -864,15 +1073,41 @@ impl Pool {
     ///
     /// Panics if `addr + size > u64::MAX` or if `ty` is not an allocated type.
     pub fn update_ram_subranges(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         ty: Type,
         addr: u64,
         size: u64,
     ) -> Result<(), PoolError> {
         assert!(ty.is_allocated());
-        assert!(addr.checked_add(size).is_some());
-        let ok = unsafe { cpp_pool_update_ram_subranges(self.as_cpp_mut_ptr(), ty, addr, size) };
-        if ok { Ok(()) } else { Err(PoolError) }
+        let end = addr.checked_add(size).expect("range end overflow");
+
+        if size == 0 {
+            return Ok(());
+        }
+
+        self.as_mut().try_to_ensure_two_bookkeeping_nodes();
+
+        let mut next = self.front_cursor();
+        while let Some(mut cursor) = next {
+            let range = cursor.range();
+            if range.addr() >= end {
+                break;
+            }
+            if range.end() > addr && range.ty().is_ram() && range.ty() != ty {
+                if addr <= range.addr() && range.end() <= end {
+                    // The range is entirely contained by input.
+                    cursor.set_type(ty);
+                } else {
+                    // The range overlaps the start or end of the input.
+                    let first = range.addr().max(addr);
+                    let last = range.end().min(end);
+                    cursor.insert_subrange(Range::new(first, last - first, ty))?;
+                }
+                cursor.coalesce();
+            }
+            next = cursor.into_next();
+        }
+        Ok(())
     }
 
     /// Truncate all of RAM (free or allocated).
@@ -891,20 +1126,99 @@ impl Pool {
     /// would result from truncating a range.
     pub fn truncate_total_ram(
         self: Pin<&mut Self>,
-        new_capacity_bytes: u64,
+        mut new_capacity_bytes: u64,
     ) -> Result<(), PoolError> {
-        let ok = unsafe { cpp_pool_truncate_total_ram(self.as_cpp_mut_ptr(), new_capacity_bytes) };
-        if ok { Ok(()) } else { Err(PoolError) }
+        let mut next = self.front_cursor();
+        while let Some(mut cursor) = next {
+            let range = cursor.range();
+            if !range.ty().is_ram() || range.ty() == Type::Nvram {
+                // Skip range.
+                next = cursor.into_next();
+                continue;
+            }
+            if range.size() <= new_capacity_bytes {
+                // Decrement capacity.
+                new_capacity_bytes -= range.size();
+            } else if new_capacity_bytes == 0 {
+                // Truncate the range.
+                cursor.set_type(Type::TruncatedRam);
+                cursor.coalesce();
+            } else {
+                // Truncate the part of this range which exceeds the capacity.
+                let start = range.addr() + new_capacity_bytes;
+                let tail = Range::new(start, range.end() - start, Type::TruncatedRam);
+                cursor.insert_subrange(tail)?;
+                cursor.coalesce();
+                new_capacity_bytes = 0;
+            }
+            next = cursor.into_next();
+        }
+        Ok(())
     }
 
-    /// Mark the provided range as peripheral, if it exists within the pool.
+    /// Mark the provided range as peripheral, merging peripheral subranges.
     ///
     /// # Errors
     ///
-    /// [`PoolError`] - There are ranges in the pool overlapping with `range`.
-    pub fn mark_as_peripheral(self: Pin<&mut Self>, range: &Range) -> Result<(), PoolError> {
-        let ok = unsafe { cpp_pool_mark_as_peripheral(self.as_cpp_mut_ptr(), range) };
-        if ok { Ok(()) } else { Err(PoolError) }
+    /// [`PoolError`] - There are non-peripheral ranges in the pool overlapping with `range`.
+    ///
+    /// [`PoolError`] - There is insufficient bookkeeping to track a new range.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `range.ty()` is not [`Type::Peripheral`].
+    pub fn mark_as_peripheral(mut self: Pin<&mut Self>, range: &Range) -> Result<(), PoolError> {
+        assert_eq!(range.ty(), Type::Peripheral);
+        if range.size() == 0 {
+            return Ok(());
+        }
+
+        // Check for non-peripheral intersecting ranges before doing any writes.
+        if self
+            .as_ref()
+            .iter()
+            .take_while(|r| r.addr() < range.end())
+            .any(|r| r.intersects(range) && r.ty() != Type::Peripheral)
+        {
+            return Err(PoolError);
+        }
+
+        if let Some(mut cursor) = self.as_mut().find_cursor(|r| r.intersects(range)) {
+            // In this case there is at least one peripheral which intersects with range.
+            let current = cursor.range();
+            let merged_addr = current.addr().min(range.addr());
+            let mut merged_end = current.end().max(range.end());
+
+            // Loop through all subsequent intersecting peripheral ranges and remove them, also
+            // update the tracked end address of the final merged range.
+            while let Some(next) = cursor.get_next()
+                && next.intersects(range)
+            {
+                merged_end = merged_end.max(next.end());
+                cursor.remove_next();
+            }
+            cursor.set_range(Range::new(merged_addr, merged_end - merged_addr, Type::Peripheral));
+            cursor.coalesce();
+            return Ok(());
+        }
+
+        // In this case there are no intersecting peripheral ranges with the input range, so we
+        // need only get a cursor to a range on the left or right of it, and then insert the new
+        // range.
+        if let Some(mut cursor) = self.as_mut().find_cursor(|r| r.addr() >= range.end()) {
+            // Right of the range.
+            cursor.insert_before(*range)?;
+            cursor = cursor.into_prev().unwrap();
+            cursor.coalesce();
+        } else {
+            // Left of the range.
+            let mut cursor = self.as_mut().back_cursor().ok_or(PoolError)?;
+            cursor.insert_after(*range)?;
+            cursor = cursor.into_next().unwrap();
+            cursor.coalesce();
+        }
+        self.as_mut().try_to_ensure_two_bookkeeping_nodes();
+        Ok(())
     }
 
     /// Make one peripheral range for every run of peripheral ranges in the pool.

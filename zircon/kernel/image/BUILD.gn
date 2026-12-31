@@ -47,3 +47,14 @@ kernel_cmdline("common-test-boot-options") {
     "kernel.stack.canary-percent-free=10",
   ]
 }
+
+# The current set of kernel boot options common to all images with
+# lk_debug_level_2 kernels when under test.
+kernel_cmdline("common-test-boot-options.lk_debug_level_2") {
+  visibility = [ "./*" ]
+  testonly = true
+  args = [
+    "kernel.pmm.alloc-random-should-wait=true",
+    "kernel.compression.random-debug-compress=true",
+  ]
+}

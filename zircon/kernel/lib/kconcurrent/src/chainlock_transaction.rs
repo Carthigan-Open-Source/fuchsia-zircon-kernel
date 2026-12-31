@@ -62,20 +62,13 @@ fn update_contention_counters(contention_ticks: DurationMonoTicks) {
 
 /// Contention state of a kernel [`ChainLock`]: the mask of CPUs that backed off on the lock and
 /// must be notified when it is released.
-///
-/// Layout-compatible with C++ `ChainLockTransaction::ContentionState` (`ktl::atomic<cpu_mask_t>`),
-/// which C++ embeds in `Thread` and `WaitQueueBase` for layout compatibility.
 // Safety invariant: every set bit index `b` in `self.0` satisfies
 // `(b as usize) < PerCpu::processor_count()`; bits are set only by
 // `KernelContentionState::add_contender` (`cpu_num_to_mask(curr_cpu_num())`), and cleared to `0`
 // by `take_contenders`. The field is private, which is what enforces this: code outside this
 // module can only create an empty state (`INIT` or `Default`) and cannot set bits itself.
-#[repr(transparent)]
 #[derive(Debug, Default)]
 pub struct KernelContentionState(AtomicU32);
-
-zr::static_assert!(size_of::<KernelContentionState>() == size_of::<AtomicU32>());
-zr::static_assert!(align_of::<KernelContentionState>() == align_of::<AtomicU32>());
 
 impl ContentionState for KernelContentionState {
     const INIT: Self = Self(AtomicU32::new(0));

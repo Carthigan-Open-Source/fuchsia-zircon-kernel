@@ -16,7 +16,7 @@ use crate::vm::arch_vm_aspace::{NonTerminalAction, TerminalAction};
 use crate::vm::compression::VmCompression;
 use crate::vm::discardable_vmo_tracker::DiscardableVmoTracker;
 use crate::vm::evictor::{EvictionLevel, EvictionTarget};
-use crate::vm::page_queues::{self, LruAction, PageQueues};
+use crate::vm::page_queues::{LruAction, PageQueues};
 use crate::vm::pmm;
 use crate::vm::vm_aspace::VmAspace;
 use crate::vm::vm_cow_pages::VmCowPages;
@@ -42,7 +42,6 @@ const SCANNER_OP_DISABLE: u32 = 1 << 1;
 const SCANNER_OP_ENABLE: u32 = 1 << 2;
 const SCANNER_OP_DUMP: u32 = 1 << 3;
 const SCANNER_OP_RECLAIM_ALL: u32 = 1 << 4;
-const SCANNER_OP_UPDATE_HARVEST_TIME: u32 = 1 << 6;
 const SCANNER_OP_ENABLE_PT_RECLAIM: u32 = 1 << 8;
 const SCANNER_OP_DISABLE_PT_RECLAIM: u32 = 1 << 9;
 
@@ -110,10 +109,6 @@ impl AccessedScannerLock {
 }
 static LAST_ACCESSED_SCAN_COMPLETE: AtomicI64 = AtomicI64::new(InstantMono::INFINITE_PAST.0);
 
-/// The accessed scan rate starts matched to the minimum aging period, since scanning more
-/// frequently than that does not produce any fidelity of information.
-static ACCESSED_SCAN_PERIOD: AtomicI64 = AtomicI64::new(page_queues::DEFAULT_MIN_MRU_ROTATE_TIME.0);
-
 static RECLAIM_PT_NEXT_ACCESSED_SCAN: AtomicBool = AtomicBool::new(false);
 
 define_kcounter!(ZERO_SCAN_REQUESTS, "vm.scanner.zero_scan.requests", Sum);
@@ -160,8 +155,6 @@ extern "C" fn scanner_request_thread(_arg: *mut c_void) -> i32 {
     let mut pt_eviction_enabled = false;
     let mut last_pt_evict = InstantMono::INFINITE_PAST;
     let mut next_zero_scan_deadline = calc_next_zero_scan_deadline(current_mono_time());
-    let mut next_harvest_deadline =
-        current_mono_time() + DurationMono(ACCESSED_SCAN_PERIOD.load(Ordering::SeqCst));
     loop {
         if disabled {
             let _ = SCANNER_REQUEST_EVENT.wait(&Deadline::infinite());
@@ -169,10 +162,7 @@ extern "C" fn scanner_request_thread(_arg: *mut c_void) -> i32 {
             let next_pt_evict_deadline =
                 calc_next_pt_evict_deadline(last_pt_evict, pt_eviction_enabled);
             let _ = SCANNER_REQUEST_EVENT.wait(&Deadline::no_slack(InstantUnknown::from(
-                core::cmp::min(
-                    next_pt_evict_deadline,
-                    core::cmp::min(next_zero_scan_deadline, next_harvest_deadline),
-                ),
+                core::cmp::min(next_pt_evict_deadline, next_zero_scan_deadline),
             )));
         }
         let mut op = SCANNER_OPERATION.swap(0, Ordering::SeqCst);
@@ -221,30 +211,7 @@ extern "C" fn scanner_request_thread(_arg: *mut c_void) -> i32 {
         if current >= calc_next_pt_evict_deadline(last_pt_evict, pt_eviction_enabled)
             || (op & SCANNER_OP_RECLAIM_ALL) != 0
         {
-            // Make sure a scan has happened since we last expected page table reclamation to
-            // happen. This in effect will cause scanning to happen at least once every pt
-            // reclamation period, and therefore for reclamation to happen, on average, once every
-            // target period. This is fine, and the goal of this is to ensure that we avoid
-            // triggering additional accessed scans if we can avoid it, and that we additionally do
-            // not reclaim page tables too often.
-            wait_for_accessed_scan(last_pt_evict);
-            // Trigger pt eviction to happen next time, which in the worst case will be once we
-            // timeout and call `wait_for_accessed_scan` above. In essence this is introducing some
-            // slack to the reclamation timeout to maximize the chance that the reclamation gets
-            // paired with a separate accessed harvest.
-            RECLAIM_PT_NEXT_ACCESSED_SCAN.store(true, Ordering::SeqCst);
-            // Set now to our last pt evict so we retry again next period.
-            last_pt_evict = current;
-        }
-
-        // Recalculate `next_harvest_deadline`, as scanning may have happened via a different means
-        // while we were sleeping and we do not want to re-scan unless *no* scan happens for the
-        // period.
-        next_harvest_deadline = InstantMono(LAST_ACCESSED_SCAN_COMPLETE.load(Ordering::SeqCst))
-            + DurationMono(ACCESSED_SCAN_PERIOD.load(Ordering::SeqCst));
-        if current >= next_harvest_deadline {
-            wait_for_accessed_scan(next_harvest_deadline);
-            op |= SCANNER_OP_UPDATE_HARVEST_TIME;
+            last_pt_evict = step_pt_evict();
         }
 
         let mut print = false;
@@ -279,11 +246,6 @@ extern "C" fn scanner_request_thread(_arg: *mut c_void) -> i32 {
         if (op & SCANNER_OP_DISABLE_PT_RECLAIM) != 0 {
             pt_eviction_enabled = false;
             op &= !SCANNER_OP_DISABLE_PT_RECLAIM;
-        }
-        if (op & SCANNER_OP_UPDATE_HARVEST_TIME) != 0 {
-            op &= !SCANNER_OP_UPDATE_HARVEST_TIME;
-            next_harvest_deadline = InstantMono(LAST_ACCESSED_SCAN_COMPLETE.load(Ordering::SeqCst))
-                + DurationMono(ACCESSED_SCAN_PERIOD.load(Ordering::SeqCst));
         }
         if current >= next_zero_scan_deadline || reclaim_all {
             let scan_limit = if reclaim_all { u64::MAX } else { *ZERO_PAGE_SCANS_PER_SECOND };
@@ -333,13 +295,19 @@ pub(super) fn needs_accessed_scan(update_time: InstantMono) -> bool {
 /// necessarily perform a scan itself, but sync up with the scanner thread that might be slowly
 /// scanning in the background.
 pub(super) fn wait_for_accessed_scan(update_time: InstantMono) {
-    if !needs_accessed_scan(update_time) {
-        // scanning is sufficiently up to date.
+    run_accessed_scan_if(|| needs_accessed_scan(update_time));
+}
+
+/// Runs an accessed scan if `should_scan` holds both before and after acquiring
+/// `AccessedScannerLock`.
+fn run_accessed_scan_if(should_scan: impl Fn() -> bool) {
+    if !should_scan() {
+        // Scanning is sufficiently up to date.
         return;
     }
     lock!(let _guard = AccessedScannerLock::get().lock_lock());
     // Re-check now that we hold the lock in case a scan just finished and we were blocked on it.
-    if !needs_accessed_scan(update_time) {
+    if !should_scan() {
         return;
     }
     let reclaim_pt = RECLAIM_PT_NEXT_ACCESSED_SCAN.swap(false, Ordering::SeqCst);
@@ -352,6 +320,24 @@ pub(super) fn wait_for_accessed_scan(update_time: InstantMono) {
         VmAspace::harvest_all_user_accessed_bits(action, TerminalAction::UpdateAgeAndHarvest);
     }
     LAST_ACCESSED_SCAN_COMPLETE.store(current_mono_time().0, Ordering::SeqCst);
+}
+
+/// Flushes any still-pending page table reclamation pass, then arms the next one and returns the
+/// timestamp anchoring the next page table eviction deadline.
+fn step_pt_evict() -> InstantMono {
+    // Check `RECLAIM_PT_NEXT_ACCESSED_SCAN` directly (double-checked under `AccessedScannerLock`)
+    // rather than comparing against `LAST_ACCESSED_SCAN_COMPLETE`. The flag is cleared when a scan
+    // starts while the timestamp is stored when it finishes, so a timestamp check can skip a period
+    // across an overlapping `Retain` scan or trigger a redundant `Retain` scan if another thread
+    // consumes the flag right after arming. This still runs reclamation on average once per target
+    // period without triggering extra scans or reclaiming page tables too often.
+    run_accessed_scan_if(|| RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst));
+    // Trigger pt eviction to happen next time, which in the worst case will be once we timeout and
+    // call `step_pt_evict` again. In essence this is introducing some slack to the reclamation
+    // timeout to maximize the chance that the reclamation gets paired with a separate accessed
+    // harvest.
+    RECLAIM_PT_NEXT_ACCESSED_SCAN.store(true, Ordering::SeqCst);
+    current_mono_time()
 }
 
 /// Attempts to scan for, and dedupe, zero pages. Page candidates are pulled from the
@@ -577,14 +563,6 @@ fn scanner_init_func(_level: init::LkInitLevel) {
             DurationMono::from_millis(BootOptions::get().page_scanner_max_aging_interval_ms as i64),
         );
     }
-    // Set the access scan to at least 1 second over the min page scanning interval. This both
-    // ensures that the access scan period is never 0 and that redundant scanning before the page
-    // queues can age does not occur.
-    let accessed_scan_period = DurationMono::from_millis(core::cmp::max(
-        BootOptions::get().page_scanner_min_aging_interval_ms + 1000,
-        BootOptions::get().page_scanner_accessed_scan_interval_ms,
-    ) as i64);
-    ACCESSED_SCAN_PERIOD.store(accessed_scan_period.0, Ordering::SeqCst);
 
     if let Some(compression) = VmCompression::create_default() {
         let status = pmm::node().set_page_compression(compression);
@@ -750,3 +728,75 @@ static_command!(
     cmd_scanner,
     CMD_AVAIL_ALWAYS
 );
+
+/// Unit tests for the VM page scanner.
+#[cfg(ktest)]
+#[unittest::suite(name = "scanner")]
+mod tests {
+    use super::{
+        AutoVmScannerDisable, InstantMono, LAST_ACCESSED_SCAN_COMPLETE,
+        RECLAIM_PT_NEXT_ACCESSED_SCAN, needs_accessed_scan, run_accessed_scan_if, step_pt_evict,
+    };
+    use core::mem::DropGuard;
+    use core::sync::atomic::Ordering;
+    use unittest::{expect_eq, expect_false, expect_true};
+
+    /// Verifies page table eviction steps flush and re-arm using the pending flag.
+    #[test]
+    fn pt_evict_step_flushes_pending_flag() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let previous_reclaim_pt = RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst);
+        let previous_last_complete = LAST_ACCESSED_SCAN_COMPLETE.load(Ordering::SeqCst);
+        let _restore = DropGuard::new((), |()| {
+            RECLAIM_PT_NEXT_ACCESSED_SCAN.store(previous_reclaim_pt, Ordering::SeqCst);
+            LAST_ACCESSED_SCAN_COMPLETE.store(previous_last_complete, Ordering::SeqCst);
+        });
+
+        // Initial step with no pending flag only arms the next pass without scanning.
+        RECLAIM_PT_NEXT_ACCESSED_SCAN.store(false, Ordering::SeqCst);
+        LAST_ACCESSED_SCAN_COMPLETE
+            .store(InstantMono::INFINITE_PAST.into_nanos(), Ordering::SeqCst);
+        let first_anchor = step_pt_evict();
+        expect_true!(first_anchor > InstantMono::INFINITE_PAST);
+        expect_eq!(
+            LAST_ACCESSED_SCAN_COMPLETE.load(Ordering::SeqCst),
+            InstantMono::INFINITE_PAST.into_nanos()
+        );
+        expect_true!(RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst));
+
+        // With no intervening harvest, the next step flushes the pending pass and re-arms.
+        let second_anchor = step_pt_evict();
+        let second_complete =
+            InstantMono::from_nanos(LAST_ACCESSED_SCAN_COMPLETE.load(Ordering::SeqCst));
+        expect_true!(second_complete >= first_anchor);
+        expect_true!(second_anchor >= second_complete);
+        expect_true!(RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst));
+
+        // Simulate an in-flight `Retain` scan that started before arming and finished after
+        // `second_anchor` without clearing the flag (also covering zero-tick consecutive periods
+        // and `InstantMono::INFINITE` saturation). The next step must still flush and re-arm.
+        LAST_ACCESSED_SCAN_COMPLETE.store(InstantMono::INFINITE.into_nanos(), Ordering::SeqCst);
+        expect_false!(needs_accessed_scan(second_anchor));
+        let third_anchor = step_pt_evict();
+        let third_complete =
+            InstantMono::from_nanos(LAST_ACCESSED_SCAN_COMPLETE.load(Ordering::SeqCst));
+        expect_true!(third_complete < InstantMono::INFINITE);
+        expect_true!(third_complete >= second_anchor);
+        expect_true!(third_anchor >= third_complete);
+        expect_true!(RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst));
+
+        // Once a scan consumes the flag, a subsequent step must not run a redundant scan even if
+        // `LAST_ACCESSED_SCAN_COMPLETE` precedes the recorded anchor (reverse race).
+        run_accessed_scan_if(|| RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst));
+        expect_false!(RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst));
+        LAST_ACCESSED_SCAN_COMPLETE
+            .store(InstantMono::INFINITE_PAST.into_nanos(), Ordering::SeqCst);
+        expect_true!(needs_accessed_scan(third_anchor));
+        let _fourth_anchor = step_pt_evict();
+        expect_eq!(
+            LAST_ACCESSED_SCAN_COMPLETE.load(Ordering::SeqCst),
+            InstantMono::INFINITE_PAST.into_nanos()
+        );
+        expect_true!(RECLAIM_PT_NEXT_ACCESSED_SCAN.load(Ordering::SeqCst));
+    }
+}

@@ -53,8 +53,34 @@ fn checked_increment(a: &mut u64, b: u64) {
 
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EvictionLevel {
+    /// Reclaim only from the oldest queues (`age >= NUM_RECLAIM - NUM_OLDEST_QUEUES`), respecting
+    /// `ZX_VMO_OP_ALWAYS_NEED` / `ZX_VMAR_OP_ALWAYS_NEED` hints.
     OnlyOldest = 0,
-    IncludeNewest = 1,
+    /// Reclaim across all inactive queues (`age >= NUM_ACTIVE_QUEUES`), respecting
+    /// `ZX_VMO_OP_ALWAYS_NEED` / `ZX_VMAR_OP_ALWAYS_NEED` hints.
+    AllInactive = 1,
+    /// Reclaim across all inactive queues (`age >= NUM_ACTIVE_QUEUES`) and ignore
+    /// `ALWAYS_NEED` hints.
+    IncludeNewest = 2,
+}
+
+impl EvictionLevel {
+    /// Returns the lowest eligible reclaim queue index and `ALWAYS_NEED` hint action.
+    const fn policy(self) -> (usize, EvictionAction) {
+        // Avoid evicting from the newest (active) queues to prevent thrashing.
+        let lowest_evict_queue = match self {
+            Self::OnlyOldest => page_queues::NUM_RECLAIM - page_queues::NUM_OLDEST_QUEUES,
+            Self::AllInactive | Self::IncludeNewest => page_queues::NUM_ACTIVE_QUEUES,
+        };
+        // Only ignore `always_need` hints at `IncludeNewest` (e.g. OOM or explicit scanner/debug
+        // reclamation); routine async reclamation still respects `always_need` and bounces hinted
+        // pages back to MRU.
+        let hint_action = match self {
+            Self::OnlyOldest | Self::AllInactive => EvictionAction::FollowHint,
+            Self::IncludeNewest => EvictionAction::IgnoreHint,
+        };
+        (lowest_evict_queue, hint_action)
+    }
 }
 
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
@@ -254,19 +280,7 @@ fn reclaim_from_global_page_queues(
     use_compression: bool,
     eviction_level: EvictionLevel,
 ) -> Option<(Result<VmCowReclaimSuccess, VmCowReclaimFailure>, VmPagePtr)> {
-    // Avoid evicting from the newest queue to prevent thrashing.
-    let lowest_evict_queue = if eviction_level == EvictionLevel::IncludeNewest {
-        page_queues::NUM_ACTIVE_QUEUES
-    } else {
-        page_queues::NUM_RECLAIM - page_queues::NUM_OLDEST_QUEUES
-    };
-    // If we're going to include newest pages, ignore eviction hints as well, i.e. also consider
-    // evicting pages with always_need set if we encounter them in LRU order.
-    let hint_action = if eviction_level == EvictionLevel::IncludeNewest {
-        EvictionAction::IgnoreHint
-    } else {
-        EvictionAction::FollowHint
-    };
+    let (lowest_evict_queue, hint_action) = eviction_level.policy();
 
     if let Some(backlink) = pmm::page_queues().peek_isolate(lowest_evict_queue) {
         // A valid backlink always has a valid cow
@@ -618,7 +632,8 @@ impl Evictor {
     /// bytes) and at least `min_mem_to_free` (in bytes) has been reclaimed. The return value is an
     /// `EvictionResult` detailing exactly what was evicted and whether the `free_mem_target` was
     /// achieved. The `eviction_level` is a rough control that maps to how old a page needs to be
-    /// for being considered for eviction. This may acquire arbitrary vmo and aspace locks.
+    /// for being considered for eviction and whether `ALWAYS_NEED` hints are ignored. This may
+    /// acquire arbitrary vmo and aspace locks.
     pub fn evict_synchronous(
         &self,
         min_mem_to_free: u64,
@@ -904,8 +919,8 @@ impl Evictor {
 
     // Evict the requested number of `target_pages` from vmos by querying the page queues. The
     // returned struct has the number of pages evicted. The `eviction_level` is a rough control
-    // that maps to how old a page needs to be for being considered for eviction. This may acquire
-    // arbitrary vmo and aspace locks.
+    // that maps to how old a page needs to be for being considered for eviction and whether
+    // `ALWAYS_NEED` hints are ignored. This may acquire arbitrary vmo and aspace locks.
     fn evict_page_queues(
         &self,
         target_pages: u64,
@@ -1061,8 +1076,11 @@ mod tests {
         EvictedPageCounts, EvictionLevel, EvictionTarget, Evictor, FreePagesFunction, Output,
         ReclaimFunction, TriggerReason,
     };
+    use crate::vm::page_queues;
     use crate::vm::scanner::AutoVmScannerDisable;
-    use crate::vm::vm_cow_pages::{VmCowReclaimFailure, VmCowReclaimSuccess, VmCowReclaimType};
+    use crate::vm::vm_cow_pages::{
+        EvictionAction, VmCowReclaimFailure, VmCowReclaimSuccess, VmCowReclaimType,
+    };
     use core::ffi::c_void;
     use core::mem::DropGuard;
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -1807,5 +1825,50 @@ mod tests {
         expect_eq!(res.counts.pager_backed, 1);
         expect_eq!(res.counts.non_loaned_total(), 1);
         expect_eq!(after_one.reclaim_calls(), 3);
+    }
+
+    /// Test `AllInactive` policy and target-combination ordering.
+    #[test]
+    fn evictor_all_inactive_policy_and_combine_test() {
+        let (queue, action) = EvictionLevel::OnlyOldest.policy();
+        expect_eq!(queue, page_queues::NUM_RECLAIM - page_queues::NUM_OLDEST_QUEUES);
+        expect_true!(action == EvictionAction::FollowHint);
+
+        let (queue, action) = EvictionLevel::AllInactive.policy();
+        expect_eq!(queue, page_queues::NUM_ACTIVE_QUEUES);
+        expect_true!(action == EvictionAction::FollowHint);
+
+        let (queue, action) = EvictionLevel::IncludeNewest.policy();
+        expect_eq!(queue, page_queues::NUM_ACTIVE_QUEUES);
+        expect_true!(action == EvictionAction::IgnoreHint);
+
+        stack_pin_init!(let evictor = Evictor::init());
+        let evictor = evictor.into_ref();
+        let combine = |level| {
+            evictor.combine_eviction_target(EvictionTarget {
+                pending: true,
+                level,
+                ..EvictionTarget::default()
+            });
+        };
+
+        combine(EvictionLevel::OnlyOldest);
+        assert_eq!(evictor.debug_get_eviction_target().level, EvictionLevel::OnlyOldest);
+
+        combine(EvictionLevel::AllInactive);
+        assert_eq!(evictor.debug_get_eviction_target().level, EvictionLevel::AllInactive);
+
+        // Combining a weaker level must not downgrade the pending target.
+        combine(EvictionLevel::OnlyOldest);
+        assert_eq!(evictor.debug_get_eviction_target().level, EvictionLevel::AllInactive);
+
+        combine(EvictionLevel::IncludeNewest);
+        assert_eq!(evictor.debug_get_eviction_target().level, EvictionLevel::IncludeNewest);
+
+        combine(EvictionLevel::AllInactive);
+        assert_eq!(evictor.debug_get_eviction_target().level, EvictionLevel::IncludeNewest);
+
+        combine(EvictionLevel::OnlyOldest);
+        assert_eq!(evictor.debug_get_eviction_target().level, EvictionLevel::IncludeNewest);
     }
 }

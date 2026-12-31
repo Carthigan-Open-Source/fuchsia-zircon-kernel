@@ -7,7 +7,7 @@
 use crate::counters::define_kcounter;
 use crate::kernel::deadline::{Deadline, TimerSlack};
 use crate::kernel::event::{AutounsignalEvent, Event};
-use crate::kernel::relaxed_atomic::{RelaxedAtomicBool, RelaxedAtomicU32, RelaxedAtomicU64};
+use crate::kernel::relaxed_atomic::{RelaxedAtomicBool, RelaxedAtomicU32};
 use crate::kernel::thread::{self, Thread, ThreadPtr};
 use crate::ksync_kernel::TrackedCriticalMutex;
 use crate::platform_rs::timer::{DurationMono, InstantMono, current_mono_time};
@@ -25,7 +25,9 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU64, AtomicUsize, Ordering, fence,
+};
 use debug::kernel_oops;
 use fbl::{BoundedVec, DoublyLinkedListContainable, RefPtr};
 #[cfg(debug_assertions)]
@@ -107,6 +109,15 @@ pub struct ReclaimCounts {
     pub high_priority: usize,
 }
 
+/// One-shot signal configuration for tracking when the inactive reclaimable page count exits
+/// `[lower, upper]`.
+#[derive(Copy, Clone)]
+struct InactiveMemorySignal {
+    lower: usize,
+    upper: usize,
+    event: NonNull<Event>,
+}
+
 /// Helper struct to group active and inactive page counts returned by
 /// [`PageQueues::get_active_inactive_counts`].
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
@@ -178,13 +189,18 @@ pub const NUM_RECLAIM: usize = 8;
 /// a race between aging once and needing to collect/harvest age information.
 pub const NUM_ACTIVE_QUEUES: usize = 2;
 
-/// The amount of pages that will have to move around the queues before the active/inactive
-/// ratio is re-checked. This therefore represents how much error the active ratio aging process
-/// might have, or how delayed the MRU generation might be. In the worst case once the active
-/// ratio is triggered this value is how much page data needs to then change queues before the
-/// aging process happens.
 const MB: usize = 1024 * 1024;
+
+/// The amount of pages that will have to move around the queues before the active/inactive
+/// ratio and any armed `inactive_memory_signal` are re-checked. This therefore represents how much
+/// error the active ratio aging process or lazy inactive-count signal might have, or how delayed
+/// the MRU generation might be. In the worst case once the active ratio is triggered or an
+/// inactive-count bound is crossed, this value is how much page data needs to then change queues
+/// before the check happens.
 pub const ACTIVE_INACTIVE_ERROR_MARGIN: usize = (2 * MB) / page::SIZE;
+// Must be a power of two so `record_active_ratio_skips` divides the `u64` counter space into
+// equal-sized buckets across wraparound.
+zr::static_assert!(ACTIVE_INACTIVE_ERROR_MARGIN.is_power_of_two());
 
 // Needs to be at least one non-active queue
 zr::static_assert!(NUM_RECLAIM > NUM_ACTIVE_QUEUES);
@@ -211,13 +227,13 @@ zr::static_assert!(ISOLATE_QUEUE_DONT_NEED < NUM_ISOLATE_QUEUES);
 zr::static_assert!(ISOLATE_QUEUE_STANDARD < NUM_ISOLATE_QUEUES);
 zr::static_assert!(ISOLATE_QUEUE_DONT_NEED < ISOLATE_QUEUE_STANDARD);
 
-pub const DEFAULT_MIN_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
-pub const DEFAULT_MAX_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
+const DEFAULT_MIN_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
+const DEFAULT_MAX_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
 
 /// This is presently an arbitrary constant, since the min and max mru rotate time are currently
 /// fixed at the same value, meaning that the active ratio can not presently trigger, or
 /// prevent, aging.
-pub const DEFAULT_ACTIVE_RATIO_MULTIPLIER: u64 = 0;
+const DEFAULT_ACTIVE_RATIO_MULTIPLIER: u64 = 0;
 
 /// When holding the PageQueue lock, and performing an operation on an arbitrary number of pages,
 /// the "operation batch size" controls the number of pages for which the lock will be held before
@@ -612,6 +628,19 @@ pub struct PageQueues {
     #[guarded_by(lock)]
     aging_event: Option<NonNull<Event>>,
 
+    /// Externally supplied one-shot event signaled when the inactive reclaimable page count falls
+    /// outside `[lower, upper]`. Checked lazily via `ACTIVE_INACTIVE_ERROR_MARGIN` as well as on
+    /// aging and `enable_anonymous_reclaim`.
+    // Safety invariant: If `Some(sig)`, `sig.event` is properly aligned, dereferenceable for
+    // `size_of::<Event>()` bytes within a single live allocation, and points to an initialized,
+    // pinned `Event` that stays pinned, live, and valid for shared `&Event` access from any thread
+    // (no `&mut Event` created and no mutation outside `UnsafeCell`) until a call to
+    // `clear_inactive_memory_signal` or `set_inactive_memory_signal` that happens after the
+    // registering call returns completes, or `PageQueues`'s destructor completes. Firing the
+    // one-shot signal alone does not end this obligation.
+    #[guarded_by(lock)]
+    inactive_memory_signal: Option<InactiveMemorySignal>,
+
     /// Records whether or not the active aging via the mru thread should be disabled or not.
     #[guarded_by(lock)]
     aging_disabled: bool,
@@ -745,10 +774,14 @@ pub struct PageQueues {
     /// when updating counts.
     page_queue_counts: [AtomicUsize; PageQueue::NUM_QUEUES.0 as usize],
 
-    /// Count for how many pages have moved queue without us recalculating the active ratio. This
-    /// is a [`RelaxedAtomic`] to allow for completely skipping lock acquisition in
-    /// [`PageQueues::mark_accessed`], except when the ratio actually needs to be recalculated.
-    lazy_active_ratio_aging_skips: RelaxedAtomicU64,
+    /// Monotonic wrapping count of pages that have moved queue, used to lazily trigger active-ratio
+    /// recalculation and `inactive_memory_signal` checks once per [`ACTIVE_INACTIVE_ERROR_MARGIN`]
+    /// pages. Updated solely via `fetch_add(..., Ordering::Release)` RMWs (never reset) so a
+    /// preempted crossing thread cannot stall subsequent crossings, and paired with an
+    /// `Ordering::Acquire` fence on each crossing so the crossing thread observes all preceding
+    /// `page_queue_counts` updates via the release sequence while skipping lock acquisition on
+    /// [`PageQueues::mark_accessed`] and other queue mutations between checks.
+    lazy_active_ratio_aging_skips: AtomicU64,
 
     /// Tracks the number of consecutive LRU queue processing iterations that skipped sweeping due
     /// to active unloans.
@@ -804,11 +837,23 @@ pub struct PageQueues {
     phantom: PhantomData<PhantomPinned>,
 }
 
-// SAFETY: `PageQueues` is internally synchronized via its own `lock` and `list_lock`, and the
-// pointers it holds only reference objects that outlive it.
+const _: () = {
+    const fn assert_sync<T: Sync>() {}
+    assert_sync::<Event>();
+};
+
+// SAFETY: `PageQueues` is internally synchronized via `lock`, `list_lock`, and atomics. The
+// registered `NonNull<Event>` pointers (`aging_event` and `inactive_memory_signal`) are accessed
+// only under `lock`, dereferenced solely as shared `&Event` (sound across threads because
+// `Event: Sync`, asserted above), and guaranteed by their field invariants to remain valid until
+// unregistered (via a call acquiring `lock`) or `PageQueues`'s destructor completes. Other held
+// pointers (`mru_thread`, `lru_thread`, and queued `VmPage`s) remain valid until joined/removed
+// under their respective invariants.
 unsafe impl Send for PageQueues {}
 // SAFETY: `PageQueues` methods operate on shared references `&self` concurrently across threads,
-// with all mutable state protected by its internal locks or held in atomics.
+// with all mutable state protected by its internal locks or held in atomics. In particular,
+// `aging_event` and `inactive_memory_signal` are guarded by `lock` and only dereferenced as
+// `&Event` while registered, which is safe across threads because `Event: Sync`.
 unsafe impl Sync for PageQueues {}
 
 #[pin_init::pinned_drop]
@@ -862,9 +907,6 @@ impl PageQueues {
     pub const ISOLATE_QUEUE_DONT_NEED: usize = ISOLATE_QUEUE_DONT_NEED;
     pub const ISOLATE_QUEUE_STANDARD: usize = ISOLATE_QUEUE_STANDARD;
     pub const NUM_ISOLATE_QUEUES: usize = NUM_ISOLATE_QUEUES;
-    pub const DEFAULT_MIN_MRU_ROTATE_TIME: DurationMono = DEFAULT_MIN_MRU_ROTATE_TIME;
-    pub const DEFAULT_MAX_MRU_ROTATE_TIME: DurationMono = DEFAULT_MAX_MRU_ROTATE_TIME;
-    pub const DEFAULT_ACTIVE_RATIO_MULTIPLIER: u64 = DEFAULT_ACTIVE_RATIO_MULTIPLIER;
     pub const OP_BATCH_SIZE: usize = OP_BATCH_SIZE;
 
     pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
@@ -872,6 +914,7 @@ impl PageQueues {
             list_lock <- KMutex::init(),
             lock <- KMutex::init(),
             aging_event: None.into(),
+            inactive_memory_signal: None.into(),
             aging_disabled: false.into(),
             last_age_time: AtomicI64::new(ZX_TIME_INFINITE_PAST),
             last_age_reason: AgeReason::Timeout.into(),
@@ -884,7 +927,7 @@ impl PageQueues {
             lru_gen: AtomicU64::new(0),
             mru_gen: AtomicU64::new(NUM_RECLAIM as u64 - 1),
             page_queue_counts: core::array::from_fn(|_| AtomicUsize::new(0)),
-            lazy_active_ratio_aging_skips: RelaxedAtomicU64::new(0),
+            lazy_active_ratio_aging_skips: AtomicU64::new(0),
             consecutive_skipped_sweeps: RelaxedAtomicU32::new(0),
             shutdown_threads: AtomicBool::new(false),
             mru_thread: AtomicPtr::new(core::ptr::null_mut()),
@@ -1017,28 +1060,33 @@ impl PageQueues {
             > NUM_ACTIVE_QUEUES as u64
     }
 
-    // Records that |pages| have potentially changed queue impacting the active/inactive ratio, and
-    // returns |true| if checking the active ratio can be skipped.
+    /// Records that `pages` have potentially changed queue impacting the active/inactive ratio or
+    /// `inactive_memory_signal`, and returns `true` if checking them can be skipped.
     #[inline]
     fn record_active_ratio_skips(&self, pages: usize) -> bool {
-        // Add the pages to the skip count and check if our specific addition caused the count to
-        // cross the threshold. This prevents a thundering herd of threads all noticing once
-        // the count passes the threshold.
-        let old_count = self.lazy_active_ratio_aging_skips.fetch_add(pages as u64);
-        if old_count < ACTIVE_INACTIVE_ERROR_MARGIN as u64
-            && old_count + (pages as u64) >= ACTIVE_INACTIVE_ERROR_MARGIN as u64
-        {
-            // Reset the skips counter to zero. This possibly loses some counts, but as the active
-            // ratio has not yet been checked, this is fine.
-            self.lazy_active_ratio_aging_skips.store(0);
+        // Advance a monotonic wrapping counter and check whether this specific addition crossed a
+        // multiple of `margin`. Only the crossing thread triggers a check (avoiding a thundering
+        // herd), and because there is no reset step, a thread preempted after `fetch_add` cannot
+        // block later threads from triggering on subsequent `margin` crossings.
+        let margin = ACTIVE_INACTIVE_ERROR_MARGIN as u64;
+        let old_count =
+            self.lazy_active_ratio_aging_skips.fetch_add(pages as u64, Ordering::Release);
+        if (old_count / margin) != (old_count.wrapping_add(pages as u64) / margin) {
+            core::hint::cold_path();
+            // Every modification to `lazy_active_ratio_aging_skips` is a `fetch_add(..., Release)`
+            // RMW, so `old_count` reads from the release sequence headed by every prior
+            // `fetch_add`. This acquire fence therefore synchronizes-with all preceding updates so
+            // subsequent `page_queue_counts` reads under `lock` observe them.
+            fence(Ordering::Acquire);
             return false;
         }
         true
     }
 
-    // Potentially calls |check_active_ratio_aging_locked| based on the
-    // ACTIVE_INACTIVE_ERROR_MARGIN. |pages| indicates how many pages might have changed queue, and
-    // hence how much the ratio could have changed by.
+    /// Potentially calls `check_active_ratio_aging_locked` and
+    /// `check_inactive_memory_signal_locked` based on `ACTIVE_INACTIVE_ERROR_MARGIN`. `pages`
+    /// indicates how many pages might have changed queue, and hence how much the ratio or inactive
+    /// count could have changed by.
     #[inline]
     fn maybe_check_active_ratio_aging(&self, pages: usize) {
         if !self.record_active_ratio_skips(pages) {
@@ -1046,6 +1094,7 @@ impl PageQueues {
             fn cold_path(pq: &PageQueues) {
                 ksync::lock!(let mut guard = pq.lock_lock());
                 pq.check_active_ratio_aging_locked(guard.as_mut());
+                pq.check_inactive_memory_signal_locked(guard.as_mut());
             }
             cold_path(self);
         }
@@ -1064,10 +1113,38 @@ impl PageQueues {
         }
     }
 
+    /// Checks whether `inactive_memory_signal` is armed and the inactive reclaimable page count
+    /// has exited its inclusive bounds; if so, clears and signals it (one-shot).
+    fn check_inactive_memory_signal_locked(&self, mut guard: Pin<&mut PageQueuesLockGuard<'_>>) {
+        debug_assert!(core::ptr::eq(self, guard.parent()));
+        let Some(signal) = *guard.as_ref().fields().inactive_memory_signal else {
+            return;
+        };
+        let count = self.count_inactive_pages_locked(guard.token());
+        if count < signal.lower || count > signal.upper {
+            *guard.as_mut().fields_mut().inactive_memory_signal = None;
+            // SAFETY: `signal` came from `guard.parent()`'s `inactive_memory_signal`, and
+            // `fields_mut()` above verified `guard` still holds `guard.parent()`'s `lock` (which is
+            // not released until after `signal()` returns). By the field's safety invariant,
+            // `signal.event` is aligned, dereferenceable in a single live allocation, and points to
+            // an initialized, pinned `Event` valid for shared `&Event` access (with no `&mut Event`
+            // or non-`UnsafeCell` mutation) until a subsequent `clear_inactive_memory_signal` or
+            // `set_inactive_memory_signal` returns or `guard.parent()`'s destructor completes;
+            // clearing the slot to `None` above does not end that obligation. Both `clear` and
+            // `set` unconditionally acquire `lock` (per their `# Safety-usable invariant`
+            // contracts), so neither can return mid-`signal()`. `guard` borrows `guard.parent()`
+            // (and `PinnedDrop::drop` joins worker threads via `stop_threads()`), so its
+            // destructor cannot complete mid-`signal()`. `lock` synchronizes registration with this
+            // read, `Event: Sync` permits forming `&Event` on this thread, and the `&Event` borrow
+            // ends when `signal()` returns.
+            unsafe { signal.event.as_ref() }.signal();
+        }
+    }
+
     // Helper method that calculates whether the current active ratio would trigger aging.
     fn is_active_ratio_triggering_aging(&self, guard: &PageQueuesLockGuard<'_>) -> bool {
         let counts = self.get_active_inactive_counts();
-        counts.active * (*guard.active_ratio_multiplier() as usize) > counts.inactive
+        counts.active.saturating_mul(*guard.active_ratio_multiplier() as usize) > counts.inactive
     }
 
     /// Checks if there is any pending age reason and either returns the reason, or a suggestion on
@@ -1215,6 +1292,7 @@ impl PageQueues {
             *fields.active_ratio_triggered = false;
         }
         self.check_active_ratio_aging_locked(guard.as_mut());
+        self.check_inactive_memory_signal_locked(guard.as_mut());
 
         // Signal any externally supplied aging event if one exists.
         if let Some(aging_event) = *guard.as_ref().fields().aging_event {
@@ -1573,6 +1651,7 @@ impl PageQueues {
 
             deferred_list.flush();
             let mut post = false;
+            let mut isolated_from_active: usize = 0;
             let isolated = {
                 // Need to hold the general lock, in addition to the list lock, so that the lru_gen
                 // does not change while we are working.
@@ -1666,6 +1745,9 @@ impl PageQueues {
                                 .swap(PageQueue::RECLAIM_ISOLATE.0, Ordering::SeqCst),
                         );
                         debug_assert!(old_queue.0 >= PageQueue::RECLAIM_BASE.0);
+                        if Self::queue_is_active(old_queue, mru_queue) {
+                            isolated_from_active += 1;
+                        }
 
                         self.page_queue_counts[old_queue.0 as usize]
                             .fetch_sub(1, Ordering::Relaxed);
@@ -1714,6 +1796,10 @@ impl PageQueues {
                 // The lru gen was changed and the MruThread might be waiting for space to
                 // increment the mru gen, so kick the MruThread.
                 self.mru_event.signal();
+            }
+            if isolated_from_active > 0 {
+                core::hint::cold_path();
+                self.maybe_check_active_ratio_aging(isolated_from_active);
             }
             if isolated.is_some() {
                 return isolated;
@@ -2567,8 +2653,8 @@ impl PageQueues {
     pub fn peek_isolate(&self, mut lowest_queue: usize) -> Option<VmoBacklink> {
         // Ignore any requests to evict from the active queues as this is never allowed.
         lowest_queue = lowest_queue.max(NUM_ACTIVE_QUEUES);
-        // Whether we're allowed to peek from all but the active queues. Typically true only under
-        // OOM.
+        // Whether we're allowed to peek from all but the active queues (for example, under OOM or
+        // routine all-inactive reclamation).
         let peek_all_inactive = lowest_queue == NUM_ACTIVE_QUEUES;
 
         // TODO(adanis): Restructure this loop such that there is no question about its
@@ -2778,21 +2864,51 @@ impl PageQueues {
         counts
     }
 
+    /// Returns an approximate count of inactive reclaimable pages across the queues.
+    ///
+    /// Acquires `self.lock` so `mru_gen` cannot rotate while classifying queues, but does not
+    /// acquire `self.list_lock`, so the sum is a non-atomic snapshot across queues. Concurrent
+    /// `list_lock`-only moves (such as [`Self::move_to_reclaim_dont_need`]) or lockless
+    /// [`Self::mark_accessed`] updates can transiently skew the sum. Uses wrapping addition and
+    /// clamps transient negative sums to zero so concurrent `mark_accessed` and `remove`
+    /// reorderings cannot overflow or return a wrapped count.
+    pub fn count_inactive_pages(&self) -> usize {
+        ksync::lock!(let guard = self.lock_lock());
+        self.count_inactive_pages_locked(guard.token())
+    }
+
+    /// Same as [`Self::count_inactive_pages`], for callers that already hold `self.lock`.
+    fn count_inactive_pages_locked(&self, _token: &LockToken<'_, PageQueuesLockClass>) -> usize {
+        // `self.lock` is held, so `mru_gen` cannot rotate while iterating `page_queue_counts`.
+        self.get_active_inactive_counts().inactive
+    }
+
     /// Retrieves the current number of active and inactive pages across the queues.
+    ///
+    /// Uses wrapping addition and clamps transient negative sums to zero so concurrent
+    /// `mark_accessed` and `remove` or LRU-isolation reorderings cannot overflow or return a
+    /// wrapped count.
     pub fn get_active_inactive_counts(&self) -> ActiveInactiveCounts {
         let mut active_count: usize = 0;
         let mut inactive_count: usize = 0;
         let mru = self.mru_gen_to_queue();
-        for queue in 0..PageQueue::NUM_QUEUES.0 {
+        // Queues below `RECLAIM_ISOLATE` are neither active nor inactive (see `queue_is_reclaim`).
+        for queue in PageQueue::RECLAIM_ISOLATE.0..PageQueue::NUM_QUEUES.0 {
+            // `Ordering::Relaxed` is sufficient because `page_queue_counts` are approximate
+            // counters; synchronized callers establish happens-before via `self.lock` or
+            // `lazy_active_ratio_aging_skips`.
             let count = self.page_queue_counts[queue as usize].load(Ordering::Relaxed);
             if Self::queue_is_active(PageQueue(queue), mru) {
-                active_count += count;
+                active_count = active_count.wrapping_add(count);
             }
             if Self::queue_is_inactive(PageQueue(queue), mru) {
-                inactive_count += count;
+                inactive_count = inactive_count.wrapping_add(count);
             }
         }
-        ActiveInactiveCounts { active: active_count, inactive: inactive_count }
+        ActiveInactiveCounts {
+            active: (active_count as isize).max(0) as usize,
+            inactive: (inactive_count as isize).max(0) as usize,
+        }
     }
 
     /// Dumps page queue state to the debug console.
@@ -2925,6 +3041,7 @@ impl PageQueues {
         });
         ksync::lock!(let mut guard = self.lock_lock());
         self.check_active_ratio_aging_locked(guard.as_mut());
+        self.check_inactive_memory_signal_locked(guard.as_mut());
     }
 
     /// Returns whether or not the reclaim queues only include pager backed pages or not.
@@ -3319,6 +3436,79 @@ impl PageQueues {
         *fields.aging_event = event;
     }
 
+    /// Clears any registered one-shot inactive memory signal.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Unconditionally acquires `self.lock` before returning, synchronizing with any in-flight
+    /// inactive-memory signal check and `Event::signal` call. Once this returns, any previously
+    /// registered `Event` will no longer be accessed by `self`.
+    pub fn clear_inactive_memory_signal(&self) {
+        ksync::lock!(let mut guard = self.lock_lock());
+        *guard.as_mut().fields_mut().inactive_memory_signal = None;
+    }
+
+    /// Configures a one-shot signal fired once the inactive reclaimable page count falls outside
+    /// the inclusive range `[lower_bound, upper_bound]`.
+    ///
+    /// Queue mutations are checked lazily via [`ACTIVE_INACTIVE_ERROR_MARGIN`], so crossings
+    /// smaller than that margin may not be observed until enough subsequent queue updates
+    /// accumulate, or until aging or [`Self::enable_anonymous_reclaim`] runs. Because the count
+    /// is an approximate, non-atomic snapshot across queues (see [`Self::count_inactive_pages`]),
+    /// callers must tolerate spurious `false` returns and spurious wakeups from concurrent queue
+    /// moves. Overwrites any previously registered signal without error.
+    ///
+    /// If the current inactive page count is already outside `[lower_bound, upper_bound]`, clears
+    /// any previously registered signal and returns `false` without arming `event`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `lower_bound > upper_bound`. In release builds, inverted bounds
+    /// clear any previously registered signal and return `false` without arming `event`.
+    ///
+    /// # Safety
+    ///
+    /// The caller must ensure `event` is properly aligned, dereferenceable for
+    /// `size_of::<Event>()` bytes within a single live allocation, and points to an initialized,
+    /// pinned `Event` that stays pinned, live, and valid for shared `&Event` access from any
+    /// thread (no `&mut Event` created and no mutation outside `UnsafeCell`) until a call to
+    /// [`Self::clear_inactive_memory_signal`] or [`Self::set_inactive_memory_signal`] that happens
+    /// after this call returns completes, or `self`'s destructor completes. If this call returns
+    /// `false`, `event` is not retained and the obligation ends immediately. Firing the one-shot
+    /// signal alone does not release this obligation because `Event::signal(&self)` keeps `&Event`
+    /// live until it returns under `self.lock`.
+    ///
+    /// # Safety-usable invariant
+    ///
+    /// Unconditionally acquires `self.lock` on every return path (both `true` and `false`),
+    /// synchronizing with any in-flight inactive-memory signal check and `Event::signal` call.
+    /// Once this returns, any previously registered `Event` will no longer be accessed by `self`
+    /// (unless the same `event` was re-armed and `true` is returned). When `false` is returned,
+    /// `event` is neither dereferenced nor retained.
+    #[must_use]
+    pub unsafe fn set_inactive_memory_signal(
+        &self,
+        lower_bound: usize,
+        upper_bound: usize,
+        event: NonNull<Event>,
+    ) -> bool {
+        debug_assert!(lower_bound <= upper_bound);
+        ksync::lock!(let mut guard = self.lock_lock());
+        let count = self.count_inactive_pages_locked(guard.token());
+        if count < lower_bound || count > upper_bound {
+            *guard.as_mut().fields_mut().inactive_memory_signal = None;
+            return false;
+        }
+        // Invariant: Maintains `inactive_memory_signal`'s safety invariant; the caller guarantees
+        // `event` is aligned, dereferenceable in a single live allocation, and points to an
+        // initialized, pinned `Event` that stays pinned, live, and valid for shared `&Event`
+        // access from any thread until a happens-after `clear_inactive_memory_signal` or
+        // `set_inactive_memory_signal` returns or `self`'s destructor completes.
+        *guard.as_mut().fields_mut().inactive_memory_signal =
+            Some(InactiveMemorySignal { lower: lower_bound, upper: upper_bound, event });
+        true
+    }
+
     /// Debug method to retrieve a reference to any lru thread. Intended for use during tests /
     /// debugging and hence bypasses the lock normally needed to read this member. It is up to the
     /// caller to know if this object is alive or not.
@@ -3396,10 +3586,11 @@ impl PageQueues {
 /// PageQueues unit tests.
 mod tests {
     use super::{
-        ActiveInactiveCounts, Counts, NUM_ACTIVE_QUEUES, NUM_OLDEST_QUEUES, NUM_RECLAIM,
-        PageQueues, ProcessLruMode, ReclaimCounts,
+        ACTIVE_INACTIVE_ERROR_MARGIN, ActiveInactiveCounts, Counts, NUM_ACTIVE_QUEUES,
+        NUM_OLDEST_QUEUES, NUM_RECLAIM, PageQueue, PageQueues, ProcessLruMode, ReclaimCounts,
     };
     use crate::arch_rs::InterruptDisableGuard;
+    use crate::kernel::event::Event;
     use crate::kernel::percpu::PerCpu;
     use crate::platform_rs::timer::DurationMono;
     use crate::vm::page::{VmPage, VmPageObjectState, VmPagePtr, VmPageUnion};
@@ -3407,10 +3598,13 @@ mod tests {
     use crate::vm::vm_object_paged::VmObjectPaged;
     use crate::vm_unittests::test_helper::make_uncommitted_pager_vmo;
     use core::mem::DropGuard;
+    use core::ptr::NonNull;
     use core::sync::atomic::Ordering;
     use fbl::DoublyLinkedListContainable;
     use page::SIZE as PAGE_SIZE_USIZE;
-    use unittest::{assert_true, expect_eq, expect_false, expect_true, unwrap_ok, unwrap_some};
+    use unittest::{
+        assert_true, expect_eq, expect_false, expect_ok, expect_true, unwrap_ok, unwrap_some,
+    };
     use zx_types::ZX_TIME_INFINITE;
 
     const PAGE_SIZE: u64 = PAGE_SIZE_USIZE as u64;
@@ -4543,5 +4737,312 @@ mod tests {
         expect_true!(unsafe { pq.debug_page_is_reclaim_isolate(old_page_ptr) });
         // SAFETY: `new_page_ptr` is in `pq` and `cow` is live.
         expect_true!(unsafe { pq.debug_page_is_reclaim_isolate(new_page_ptr) });
+    }
+
+    /// Tests `set_inactive_memory_signal` validation, aging trigger, overwrite, and disarming.
+    #[test]
+    fn page_queues_inactive_memory_signal_bounds_and_aging() {
+        assert_true!(NUM_ACTIVE_QUEUES >= 2);
+        pin_init::stack_pin_init!(let event = Event::init_unsignaled());
+        let event = event.into_ref();
+        pin_init::stack_pin_init!(let event2 = Event::init_unsignaled());
+        let event2 = event2.into_ref();
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        let event_ptr = NonNull::from(&*event);
+        let event2_ptr = NonNull::from(&*event2);
+
+        let mut page1 = VmPage::default();
+        let page1_ptr = initialize_test_page(&mut page1);
+        let mut page2 = VmPage::default();
+        let page2_ptr = initialize_test_page(&mut page2);
+        let vmo = unwrap_ok!(make_uncommitted_pager_vmo(2, false, false));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        // Initially 0 inactive pages: out-of-range fails, exact [0, 0] succeeds.
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_false!(unsafe { pq.set_inactive_memory_signal(1, 5, event_ptr) });
+        expect_false!(event.is_signaled());
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(0, 0, event_ptr) });
+        expect_false!(event.is_signaled());
+        // SAFETY: `page1_ptr` is an `OBJECT`-state test page not in a queue, and `cow` stays live
+        // until `pq.remove` (no background threads or debug compressor; `LruAction::None`).
+        unsafe { pq.set_reclaim(page1_ptr, &cow, 0) };
+
+        // Still active (not inactive), so rotating once leaves inactive == 0.
+        pq.rotate_reclaim_queues();
+        expect_eq!(pq.count_inactive_pages(), 0);
+        expect_false!(event.is_signaled());
+
+        // Rotating out of active queues pushes inactive to 1 > 0 and fires the one-shot event.
+        for _ in 1..NUM_ACTIVE_QUEUES {
+            pq.rotate_reclaim_queues();
+        }
+        expect_eq!(pq.count_inactive_pages(), 1);
+        expect_true!(event.is_signaled());
+        expect_ok!(event.unsignal());
+
+        // One-shot: subsequent rotations do not re-signal without re-arming.
+        pq.rotate_reclaim_queues();
+        expect_false!(event.is_signaled());
+
+        // Boundary checks.
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_false!(unsafe { pq.set_inactive_memory_signal(0, 0, event_ptr) });
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_false!(unsafe { pq.set_inactive_memory_signal(2, 5, event_ptr) });
+
+        // Overwriting `[1, 1]` with `[0, 2]` replaces the bounds so growing to 2 stays quiet.
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(1, 1, event_ptr) });
+        // SAFETY: `event2_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(0, 2, event2_ptr) });
+        // SAFETY: `page2_ptr` is an `OBJECT`-state test page not in a queue, and `cow` stays live
+        // until `pq.remove`.
+        unsafe { pq.set_reclaim(page2_ptr, &cow, PAGE_SIZE) };
+        for _ in 0..NUM_ACTIVE_QUEUES {
+            pq.rotate_reclaim_queues();
+        }
+        expect_eq!(pq.count_inactive_pages(), 2);
+        expect_false!(event.is_signaled());
+        expect_false!(event2.is_signaled());
+
+        // Overwriting with a replacement event fires only the replacement when exiting `[2, 2]`.
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(2, 2, event_ptr) });
+        // SAFETY: `event2_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(2, 2, event2_ptr) });
+        // SAFETY: `page2_ptr` is in `pq` and `cow` stays live until `pq.remove`.
+        unsafe { pq.mark_accessed(page2_ptr) };
+        // One rotation leaves `page2` active (`NUM_ACTIVE_QUEUES >= 2`) and triggers the check.
+        pq.rotate_reclaim_queues();
+        expect_eq!(pq.count_inactive_pages(), 1);
+        expect_false!(event.is_signaled());
+        expect_true!(event2.is_signaled());
+        expect_ok!(event2.unsignal());
+
+        // Disarming suppresses signaling when `page2` ages back out and inactive grows to 2.
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(1, 1, event_ptr) });
+        pq.clear_inactive_memory_signal();
+        for _ in 1..NUM_ACTIVE_QUEUES {
+            pq.rotate_reclaim_queues();
+        }
+        expect_eq!(pq.count_inactive_pages(), 2);
+        expect_false!(event.is_signaled());
+        expect_false!(event2.is_signaled());
+
+        // SAFETY: `page1_ptr` is in `pq` and `cow` is live.
+        unsafe { pq.remove(page1_ptr) };
+        // SAFETY: `page2_ptr` is in `pq` and `cow` is live.
+        unsafe { pq.remove(page2_ptr) };
+    }
+
+    /// Tests batched inactive memory signaling across updates, access marks, and failed re-arms.
+    #[test]
+    fn page_queues_inactive_memory_signal_batched() {
+        assert_true!(ACTIVE_INACTIVE_ERROR_MARGIN > 4);
+        pin_init::stack_pin_init!(let event = Event::init_unsignaled());
+        let event = event.into_ref();
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        let event_ptr = NonNull::from(&*event);
+
+        let mut page1 = VmPage::default();
+        let page1_ptr = initialize_test_page(&mut page1);
+        let mut churn = VmPage::default();
+        let churn_ptr = initialize_test_page(&mut churn);
+        let vmo = unwrap_ok!(make_uncommitted_pager_vmo(2, false, false));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        let flush_skips = |pq: &PageQueues| {
+            for _ in 0..ACTIVE_INACTIVE_ERROR_MARGIN {
+                // SAFETY: `churn_ptr` is an `OBJECT`-state test page not in a queue at loop entry,
+                // and `cow` stays live until the `remove` below.
+                unsafe { pq.set_reclaim(churn_ptr, &cow, PAGE_SIZE) };
+                // SAFETY: `churn_ptr` was just assigned to `pq` and `cow` is live; removing it
+                // restores the not-in-a-queue state for the next iteration.
+                unsafe { pq.remove(churn_ptr) };
+            }
+        };
+
+        // Configure a nonzero multiplier so step 2's active `page1` sets `active_ratio_triggered`,
+        // letting step 3 verify `inactive_memory_signal` runs despite that early return.
+        pq.set_active_ratio_multiplier(10);
+
+        // SAFETY: `page1_ptr` is an `OBJECT`-state test page not in a queue, and `cow` stays live
+        // until `pq.remove`.
+        unsafe { pq.set_reclaim(page1_ptr, &cow, 0) };
+        // SAFETY: `page1_ptr` was just assigned to `pq` and `cow` is live.
+        unsafe { pq.move_to_reclaim_dont_need(page1_ptr) };
+        expect_eq!(pq.count_inactive_pages(), 1);
+
+        // 1. Staying within bounds does not signal even after flushing skips.
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(1, 1, event_ptr) });
+        flush_skips(&pq);
+        expect_false!(event.is_signaled());
+
+        // 2. Dropping below lower via `mark_accessed` (isolate -> active) stays deferred until
+        //    the skip bucket crosses, then signals after flush.
+        // SAFETY: `page1_ptr` is in `pq` and `cow` is live.
+        unsafe { pq.mark_accessed(page1_ptr) };
+        expect_eq!(pq.count_inactive_pages(), 0);
+        expect_false!(event.is_signaled());
+        flush_skips(&pq);
+        expect_true!(event.is_signaled());
+        expect_ok!(event.unsignal());
+
+        // One-shot: further churn does not re-signal.
+        flush_skips(&pq);
+        expect_false!(event.is_signaled());
+
+        // 3. Rising above upper via `move_to_reclaim_dont_need` signals after flush (with
+        //    `active_ratio_triggered` already set by the active `page1` above).
+        {
+            ksync::lock!(let guard = pq.lock_lock());
+            expect_true!(*guard.active_ratio_triggered());
+        }
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(0, 0, event_ptr) });
+        // SAFETY: `page1_ptr` is in `pq` and `cow` is live.
+        unsafe { pq.move_to_reclaim_dont_need(page1_ptr) };
+        expect_eq!(pq.count_inactive_pages(), 1);
+        expect_false!(event.is_signaled());
+        flush_skips(&pq);
+        expect_true!(event.is_signaled());
+        expect_ok!(event.unsignal());
+
+        // 4. A failed `set_inactive_memory_signal` clears any previously armed signal.
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(1, 1, event_ptr) });
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_false!(unsafe { pq.set_inactive_memory_signal(2, 2, event_ptr) });
+        // SAFETY: `page1_ptr` is in `pq` and `cow` is live.
+        unsafe { pq.remove(page1_ptr) };
+        expect_eq!(pq.count_inactive_pages(), 0);
+        flush_skips(&pq);
+        expect_false!(event.is_signaled());
+
+        pq.clear_inactive_memory_signal();
+    }
+
+    /// Tests that `enable_anonymous_reclaim` checks an armed inactive memory signal immediately.
+    #[test]
+    fn page_queues_inactive_memory_signal_enable_anonymous_reclaim() {
+        assert_true!(ACTIVE_INACTIVE_ERROR_MARGIN > 2);
+        pin_init::stack_pin_init!(let event = Event::init_unsignaled());
+        let event = event.into_ref();
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        let event_ptr = NonNull::from(&*event);
+
+        let mut page1 = VmPage::default();
+        let page1_ptr = initialize_test_page(&mut page1);
+        let vmo = unwrap_ok!(make_uncommitted_pager_vmo(1, false, false));
+        let cow = unwrap_some!(vmo.debug_get_cow_pages());
+
+        // SAFETY: `event_ptr` comes from a shared pinned `&Event` that stays live and shared-only
+        // until `pq`'s destructor completes.
+        expect_true!(unsafe { pq.set_inactive_memory_signal(0, 0, event_ptr) });
+        // SAFETY: `page1_ptr` is an `OBJECT`-state test page not in a queue, and `cow` stays live
+        // until `pq.remove`.
+        unsafe { pq.set_reclaim(page1_ptr, &cow, 0) };
+        // SAFETY: `page1_ptr` was just assigned to `pq` and `cow` is live.
+        unsafe { pq.move_to_reclaim_dont_need(page1_ptr) };
+        expect_eq!(pq.count_inactive_pages(), 1);
+        // Only 2 skips elapsed, so the signal remains deferred until `enable_anonymous_reclaim`.
+        expect_false!(event.is_signaled());
+
+        pq.enable_anonymous_reclaim(false);
+        expect_true!(event.is_signaled());
+
+        // SAFETY: `page1_ptr` is in `pq` and `cow` is live.
+        unsafe { pq.remove(page1_ptr) };
+        pq.clear_inactive_memory_signal();
+    }
+
+    /// Tests wrapping addition and zero clamping for transiently negative queue counts.
+    #[test]
+    fn page_queues_count_inactive_pages_wrapping_and_clamp() {
+        assert_true!(NUM_ACTIVE_QUEUES >= 2);
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        let isolate = PageQueue::RECLAIM_ISOLATE.0 as usize;
+        // At init, `lru_gen == 0` and `mru_gen == NUM_RECLAIM - 1`, so `RECLAIM_BASE` is inactive
+        // and `RECLAIM_LAST` / `RECLAIM_LAST - 1` are active.
+        let inactive_slot = PageQueue::RECLAIM_BASE.0 as usize;
+        let mru_slot = PageQueue::RECLAIM_LAST.0 as usize;
+        let prev_active_slot = mru_slot - 1;
+        let _reset = DropGuard::new((), |()| {
+            // `PinnedDrop` asserts all queue counts are zero on drop.
+            for slot in [isolate, inactive_slot, mru_slot, prev_active_slot] {
+                pq.page_queue_counts[slot].store(0, Ordering::Relaxed);
+            }
+        });
+
+        // A single wrapped `-1` entry clamps to 0 instead of returning `usize::MAX`.
+        pq.page_queue_counts[isolate].store(usize::MAX, Ordering::Relaxed);
+        pq.page_queue_counts[mru_slot].store(usize::MAX, Ordering::Relaxed);
+        expect_eq!(pq.count_inactive_pages(), 0);
+        expect_true!(
+            pq.get_active_inactive_counts() == ActiveInactiveCounts { active: 0, inactive: 0 }
+        );
+
+        // A sibling count of 2 cancels the wrapped `-1` to 1 without overflowing or per-slot clamp.
+        pq.page_queue_counts[inactive_slot].store(2, Ordering::Relaxed);
+        pq.page_queue_counts[prev_active_slot].store(2, Ordering::Relaxed);
+        expect_eq!(pq.count_inactive_pages(), 1);
+        expect_true!(
+            pq.get_active_inactive_counts() == ActiveInactiveCounts { active: 1, inactive: 1 }
+        );
+    }
+
+    /// Tests monotonic `record_active_ratio_skips` crossings and `u64` wraparound.
+    #[test]
+    fn page_queues_record_active_ratio_skips_monotonic_and_wrap() {
+        pin_init::stack_pin_init!(let pq = PageQueues::init());
+        let margin = ACTIVE_INACTIVE_ERROR_MARGIN;
+        assert_true!(margin >= 2);
+
+        // Zero-page updates and updates within the initial bucket are skipped.
+        expect_true!(pq.record_active_ratio_skips(0));
+        expect_true!(pq.record_active_ratio_skips(margin - 1));
+        expect_true!(pq.record_active_ratio_skips(0));
+        // Crossing `margin` triggers a check without resetting the counter.
+        expect_false!(pq.record_active_ratio_skips(1));
+        expect_eq!(pq.lazy_active_ratio_aging_skips.load(Ordering::Relaxed), margin as u64);
+
+        // Even if the thread that crossed `margin` has not completed its check (no reset), later
+        // callers still trigger on the next `margin` boundary.
+        expect_true!(pq.record_active_ratio_skips(margin - 1));
+        expect_false!(pq.record_active_ratio_skips(1));
+        expect_eq!(pq.lazy_active_ratio_aging_skips.load(Ordering::Relaxed), (2 * margin) as u64);
+
+        // A single batch spanning more than one bucket triggers and keeps the remainder.
+        expect_false!(pq.record_active_ratio_skips(2 * margin + 1));
+        expect_true!(pq.record_active_ratio_skips(margin - 2));
+        expect_false!(pq.record_active_ratio_skips(1));
+
+        // Wraparound across `u64::MAX` keeps an exact `margin`-sized top bucket because `margin`
+        // is a power of two.
+        let top_bucket_start = u64::MAX - (margin as u64 - 1);
+        pq.lazy_active_ratio_aging_skips.store(top_bucket_start, Ordering::Relaxed);
+        expect_true!(pq.record_active_ratio_skips(margin - 1));
+        expect_eq!(pq.lazy_active_ratio_aging_skips.load(Ordering::Relaxed), u64::MAX);
+        expect_false!(pq.record_active_ratio_skips(1));
+        expect_eq!(pq.lazy_active_ratio_aging_skips.load(Ordering::Relaxed), 0);
+        expect_true!(pq.record_active_ratio_skips(margin - 1));
+        expect_false!(pq.record_active_ratio_skips(1));
     }
 }
