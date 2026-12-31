@@ -1112,27 +1112,40 @@ impl MemoryWatchdog {
             debug_assert!(false, "MemoryWatchdog not initialized");
             return 0;
         }
-        // SAFETY: `self.initialized` (`Acquire`) synchronizes-with `init`'s `Release` store, and
-        // `executor`, `mem_watermarks`, and `watermark_debounce` are not modified thereafter.
-        unsafe {
-            // Check we have been initialized.
-            debug_assert!((*self.executor.get()).is_some());
-            if self.mem_event_idx.load() <= level {
-                // Already in level, or in a state with less available memory than level
-                return 0;
-            }
-            // We need to either get free_pages below mem_watermarks[level] or, if we are
-            // in state (level + 1), we also need to clear the debounce amount. For simplicity we
-            // just always allocate the debounce amount as well.
-            let trigger = (*self.mem_watermarks.get())[level as usize]
-                .saturating_sub(*self.watermark_debounce.get());
-            let free_count = pmm::node().count_free_pages() * PAGE_SIZE;
-            // Handle races in the current pressure level.
-            if free_count < trigger {
-                return 0;
-            }
-            free_count - trigger
+        // SAFETY: `self.initialized` (`Acquire`) synchronizes-with `init`'s `Release` store, so
+        // `init`'s `UnsafeCell` writes happened-before this read and `executor`, `mem_watermarks`,
+        // and `watermark_debounce` are not modified thereafter.
+        let (has_executor, watermarks, debounce, delay_alloc_pages) = unsafe {
+            (
+                (*self.executor.get()).is_some(),
+                *self.mem_watermarks.get(),
+                *self.watermark_debounce.get(),
+                self.delay_allocations_pages(),
+            )
+        };
+        // Check we have been initialized.
+        debug_assert!(has_executor);
+        if self.mem_event_idx.load() <= level {
+            // Already in level, or in a state with less available memory than level.
+            return 0;
         }
+        // We need to either get free_pages below mem_watermarks[level] or, if we are in state
+        // (level + 1), also clear the debounce amount. For simplicity we always include the
+        // debounce amount. Because `bounds_for_level(level + 1)` uses an inclusive lower bound at
+        // `trigger`, subtract one extra page so free memory drops strictly below it and fires the
+        // PMM signal. Clamp non-OOM levels at `delay_alloc_bytes` so a disabled
+        // `ImminentOutOfMemory` watermark (equal to `OutOfMemory`) does not request crossing into
+        // `OutOfMemory`.
+        let trigger = watermarks[level as usize].saturating_sub(debounce);
+        let delay_alloc_bytes = delay_alloc_pages.saturating_mul(PAGE_SIZE);
+        let effective_trigger = if level == PressureLevel::OutOfMemory {
+            delay_alloc_bytes.saturating_sub(PAGE_SIZE)
+        } else {
+            trigger.saturating_sub(PAGE_SIZE).max(delay_alloc_bytes)
+        };
+        let free_count = pmm::node().count_free_pages().saturating_mul(PAGE_SIZE);
+        // Handle races in the current pressure level.
+        free_count.saturating_sub(effective_trigger)
     }
 
     /// Dumps the current memory watchdog state to the kernel log.
