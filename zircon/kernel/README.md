@@ -22,7 +22,10 @@
   `LK_DEBUGLEVEL=0`;
 - [lk_debug_level_2](/zircon/kernel/switch/set/lk_debug_level_2/BUILD.gn):
   Development-like configuration with full debug-like features, setting
-  `LK_DEBUGLEVEL=2`.
+  `LK_DEBUGLEVEL=2`;
+- [experimental](/zircon/kernel/switch/set/experimental/BUILD.gn):
+  Development-like configuration mirroring `lk_debug_level_2`, but with
+  experimental kernel GN args enabled.
 
 ## Kernel executables
 
@@ -76,6 +79,11 @@
   Eng-like test image to verify that debug assertions are not load-bearing. Uses
   `vmzircon` under `lk_debug_level_0`.
 
+- [eng.experimental](/zircon/kernel/image/eng.experimental/BUILD.gn):
+  Eng-like test image with experimental kernel features enabled, used to give
+  CI/CQ coverage to the `experimental_*` GN args. Uses `vmzircon.with-tests`
+  under the `experimental` switchset.
+
 ## Source organization
 
 While it might well be more convenient to have consolidated more of these
@@ -104,28 +112,27 @@ build type.
 
 ### Which kernel do core tests end up running against?
 
-By default, 'kernel ZBI tests' (e.g., core tests) run against the `eng` kernel
-image, which in turn packages the `vmzircon.with-tests` executable under the
-`lk_debug_level_2` switchset. To run these tests against additional kernel
-images (e.g., `eng.lk_debug_level_0`), set the `extra_kernel_test_images` GN arg
-in your `args.gn`:
+By default, [kernel_zbi_test()](/build/testing/boot_tests/kernel_zbi_test.gni)
+targets (e.g., core tests) always generate test variants for the fixed list of
+kernel images in `default_kernel_test_images` (`eng` plus the entries in
+`common_extra_kernel_test_images`, defined in
+[kernel_zbi_test.gni](/build/testing/boot_tests/kernel_zbi_test.gni)), producing
+targets such as `path/to/test:test.eng` and
+`path/to/test:test.eng.lk_debug_level_0` that can be run via
+`fx run-boot-test`. The primary `eng` image packages the `vmzircon.with-tests`
+executable under the `lk_debug_level_2` switchset.
 
-```gn
-extra_kernel_test_images = [ "eng.lk_debug_level_0" ]
-```
-
-Generally, this will cause
-[kernel_zbi_test()](/build/testing/boot_tests/kernel_zbi_test.gni) targets to
-also generate test variants for the specified images (e.g.,
-`path/to/test:test.user` alongside `path/to/test:test.eng`), which can then be
-run via `fx run-boot-test`. A common list of images is applied based on the
-value of
-[`use_common_extra_kernel_test_images`](/build/testing/boot_tests/kernel_zbi_test.gni).
+[`kernel_shell_script_test()`](/zircon/kernel/kernel_shell_script.gni) targets
+similarly generate variants for `default_kernel_shell_test_images`, which
+includes `eng` and only the entries in `common_extra_kernel_test_images` marked
+`unit_tests_enabled = true` (since they require the kernel shell and built-in
+unit tests). Individual `kernel_zbi_test()` or `kernel_shell_script_test()`
+targets can override the default list via `kernel_images`.
 
 For core tests in particular, one may run
 `fx core-tests --kernel=$kernel_image_name` to locally run core tests against a
-given kernel image under QEMU. Here `$kernel_image_name` must be one of `eng`
-(the default) or an entry in your local `extra_kernel_test_images`.
+given kernel image under QEMU. Here `$kernel_image_name` defaults to `eng` and
+must be an entry in `default_kernel_test_images`.
 
 ### How to enable boot options in core tests only?
 
