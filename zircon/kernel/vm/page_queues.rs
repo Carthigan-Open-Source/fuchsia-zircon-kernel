@@ -211,13 +211,13 @@ zr::static_assert!(ISOLATE_QUEUE_DONT_NEED < NUM_ISOLATE_QUEUES);
 zr::static_assert!(ISOLATE_QUEUE_STANDARD < NUM_ISOLATE_QUEUES);
 zr::static_assert!(ISOLATE_QUEUE_DONT_NEED < ISOLATE_QUEUE_STANDARD);
 
-pub const DEFAULT_MIN_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
-pub const DEFAULT_MAX_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
+const DEFAULT_MIN_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
+const DEFAULT_MAX_MRU_ROTATE_TIME: DurationMono = DurationMono::from_seconds(5);
 
 /// This is presently an arbitrary constant, since the min and max mru rotate time are currently
 /// fixed at the same value, meaning that the active ratio can not presently trigger, or
 /// prevent, aging.
-pub const DEFAULT_ACTIVE_RATIO_MULTIPLIER: u64 = 0;
+const DEFAULT_ACTIVE_RATIO_MULTIPLIER: u64 = 0;
 
 /// When holding the PageQueue lock, and performing an operation on an arbitrary number of pages,
 /// the "operation batch size" controls the number of pages for which the lock will be held before
@@ -862,9 +862,6 @@ impl PageQueues {
     pub const ISOLATE_QUEUE_DONT_NEED: usize = ISOLATE_QUEUE_DONT_NEED;
     pub const ISOLATE_QUEUE_STANDARD: usize = ISOLATE_QUEUE_STANDARD;
     pub const NUM_ISOLATE_QUEUES: usize = NUM_ISOLATE_QUEUES;
-    pub const DEFAULT_MIN_MRU_ROTATE_TIME: DurationMono = DEFAULT_MIN_MRU_ROTATE_TIME;
-    pub const DEFAULT_MAX_MRU_ROTATE_TIME: DurationMono = DEFAULT_MAX_MRU_ROTATE_TIME;
-    pub const DEFAULT_ACTIVE_RATIO_MULTIPLIER: u64 = DEFAULT_ACTIVE_RATIO_MULTIPLIER;
     pub const OP_BATCH_SIZE: usize = OP_BATCH_SIZE;
 
     pub fn init() -> impl PinInit<Self, core::convert::Infallible> {
