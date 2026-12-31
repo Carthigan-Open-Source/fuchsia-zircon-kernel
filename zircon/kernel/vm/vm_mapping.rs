@@ -3029,7 +3029,7 @@ impl VmMapping {
         };
         vmo.commit_high_priority_pages(offset, len);
         // Ignore the return result of `map_range` as this is just best effort.
-        let _ = self.map_range(offset as usize, len as usize, false, true);
+        let _ = self.map_range(0, len as usize, false, true);
     }
 
     /// Returns whether this mapping belongs to a faultable address space or explicitly opts into

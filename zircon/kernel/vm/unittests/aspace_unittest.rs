@@ -2114,6 +2114,48 @@ mod aspace_rs {
         expect_ok!(DropGuard::dismiss(aspace).destroy());
     }
 
+    /// Tests that a high priority mapping at a nonzero VMO offset maps its pages without a fault.
+    #[test]
+    fn vmar_high_priority_maps_vmo_offset_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
+        // Destroy the aspace, also if an assert below fails.
+        let aspace = DropGuard::new(aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            PAGE_SIZE_USIZE * 64,
+            0,
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+            &const { NameArray::from_bytes(b"test vmar") },
+        ));
+        expect_ok!(vmar.set_memory_priority(MemoryPriority::High));
+
+        // Map only the second page of the VMO, which has both of its pages.
+        let vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, 2 * PAGE_SIZE));
+        expect_ok!(vmo.commit_range(0, 2 * PAGE_SIZE));
+        let mapping = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            vmar::flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(vmo.clone()),
+            PAGE_SIZE,
+            ARCH_RW_USER_FLAGS,
+        ))
+        .mapping;
+        let (mapped_paddr, _) = unwrap_ok!(aspace.arch_aspace().query(mapping.base().0));
+        let (_, vmo_paddr) = unwrap_ok!(vmo.get_page_blocking(PAGE_SIZE, 0));
+        expect_eq!(mapped_paddr.0, vmo_paddr.0);
+
+        expect_ok!(DropGuard::dismiss(aspace).destroy());
+    }
+
     /// Returns the read, write and execute permissions of the page at `va` in `mapping`.
     fn page_perms(mapping: &VmMapping, va: usize) -> ArchMmuFlags {
         lock!(let guard = mapping.lock().lock());
