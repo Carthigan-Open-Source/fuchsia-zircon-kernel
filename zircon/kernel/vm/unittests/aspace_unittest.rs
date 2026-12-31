@@ -2053,6 +2053,67 @@ mod aspace_rs {
         expect_ok!(DropGuard::dismiss(sub_vmar).destroy());
     }
 
+    /// Tests that `SPECIFIC_OVERWRITE` maps pages in a high memory priority VMAR.
+    #[test]
+    fn vmar_specific_overwrite_maps_high_priority_test() {
+        let _scanner_disable = AutoVmScannerDisable::new();
+        let aspace = unwrap_some!(VmAspace::create(
+            Type::User,
+            &const { NameArray::from_bytes(b"test-aspace") }
+        ));
+        // Destroy the aspace, also if an assert below fails.
+        let aspace = DropGuard::new(aspace, |aspace| {
+            let _ = aspace.destroy();
+        });
+        let root_vmar = unwrap_some!(aspace.root_vmar());
+        let vmar = unwrap_ok!(root_vmar.create_sub_vmar(
+            0,
+            PAGE_SIZE_USIZE * 64,
+            0,
+            vmar::flag::CAN_MAP_SPECIFIC | vmar::flag::CAN_MAP_READ | vmar::flag::CAN_MAP_WRITE,
+            &const { NameArray::from_bytes(b"test vmar") },
+        ));
+        expect_ok!(vmar.set_memory_priority(MemoryPriority::High));
+
+        // A high priority mapping maps the pages its VMO already has, without a fault.
+        let specific_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        let overwrite_vmo = unwrap_ok!(VmObjectPaged::create(pmm::ALLOC_FLAG_ANY, 0, PAGE_SIZE));
+        expect_ok!(specific_vmo.commit_range(0, PAGE_SIZE));
+        expect_ok!(overwrite_vmo.commit_range(0, PAGE_SIZE));
+        let specific = unwrap_ok!(vmar.create_vm_mapping_no_overwrite(
+            0,
+            PAGE_SIZE_USIZE,
+            0,
+            vmar::flag::SPECIFIC,
+            VmObjectPaged::into_vm_object(specific_vmo),
+            0,
+            ARCH_RW_USER_FLAGS,
+        ))
+        .mapping;
+        let (specific_paddr, _) = unwrap_ok!(aspace.arch_aspace().query(specific.base().0));
+        // Overwrite the range of `specific`: only a range in use takes the overwrite path.
+        // SAFETY: The mapped range is in a test user aspace, so nothing relies on it staying
+        // mapped and no Rust reference into it is live.
+        let overwrite = unwrap_ok!(unsafe {
+            vmar.create_vm_mapping(
+                0,
+                PAGE_SIZE_USIZE,
+                0,
+                vmar::flag::SPECIFIC_OVERWRITE,
+                VmObjectPaged::into_vm_object(overwrite_vmo),
+                0,
+                ARCH_RW_USER_FLAGS,
+            )
+        })
+        .mapping;
+
+        expect_eq!(overwrite.base().0, specific.base().0);
+        let (overwrite_paddr, _) = unwrap_ok!(aspace.arch_aspace().query(overwrite.base().0));
+        expect_ne!(specific_paddr.0, overwrite_paddr.0);
+
+        expect_ok!(DropGuard::dismiss(aspace).destroy());
+    }
+
     /// Returns the read, write and execute permissions of the page at `va` in `mapping`.
     fn page_perms(mapping: &VmMapping, va: usize) -> ArchMmuFlags {
         lock!(let guard = mapping.lock().lock());
