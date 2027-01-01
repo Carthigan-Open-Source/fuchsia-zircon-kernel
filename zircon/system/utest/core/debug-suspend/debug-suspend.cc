@@ -30,6 +30,7 @@
 
 NEEDS_NEXT_SYSCALL(zx_debug_suspend);
 NEEDS_NEXT_SYSCALL(zx_debug_resume);
+NEEDS_NEXT_SYSCALL(zx_debug_set_suspend_policy);
 
 namespace {
 
@@ -66,6 +67,12 @@ TEST(DebugSuspend, InvalidHandle) {
   EXPECT_STATUS(zx_debug_resume(ZX_HANDLE_INVALID), ZX_ERR_BAD_HANDLE);
 }
 
+TEST(DebugSuspendPolicy, InvalidHandle) {
+  NEEDS_NEXT_SKIP(zx_debug_set_suspend_policy);
+  EXPECT_STATUS(zx_debug_set_suspend_policy(ZX_HANDLE_INVALID, ZX_DEBUG_SUSPEND_POLICY_BLOCK),
+                ZX_ERR_BAD_HANDLE);
+}
+
 TEST(DebugSuspend, WrongHandleType) {
   NEEDS_NEXT_SKIP(zx_debug_suspend);
   NEEDS_NEXT_SKIP(zx_debug_resume);
@@ -75,12 +82,38 @@ TEST(DebugSuspend, WrongHandleType) {
   EXPECT_STATUS(zx_debug_resume(event.get()), ZX_ERR_WRONG_TYPE);
 }
 
+TEST(DebugSuspendPolicy, WrongHandleType) {
+  NEEDS_NEXT_SKIP(zx_debug_set_suspend_policy);
+  zx::event event;
+  ASSERT_OK(zx::event::create(0, &event));
+  EXPECT_STATUS(zx_debug_set_suspend_policy(event.get(), ZX_DEBUG_SUSPEND_POLICY_BLOCK),
+                ZX_ERR_WRONG_TYPE);
+}
+
 TEST(DebugSuspend, WrongResource) {
   NEEDS_NEXT_SKIP(zx_debug_suspend);
   NEEDS_NEXT_SKIP(zx_debug_resume);
   zx::resource cpu_resource = GetCpuResource();
   EXPECT_STATUS(zx_debug_suspend(cpu_resource.get()), ZX_ERR_OUT_OF_RANGE);
   EXPECT_STATUS(zx_debug_resume(cpu_resource.get()), ZX_ERR_OUT_OF_RANGE);
+}
+
+TEST(DebugSuspendPolicy, WrongResource) {
+  NEEDS_NEXT_SKIP(zx_debug_set_suspend_policy);
+  zx::resource cpu_resource = GetCpuResource();
+  EXPECT_STATUS(zx_debug_set_suspend_policy(cpu_resource.get(), ZX_DEBUG_SUSPEND_POLICY_BLOCK),
+                ZX_ERR_OUT_OF_RANGE);
+}
+
+TEST(DebugSuspendPolicy, InvalidPolicy) {
+  NEEDS_NEXT_SKIP(zx_debug_set_suspend_policy);
+  zx::resource debug_resource = GetDebugResource();
+
+  // The policy is validated before checking whether it is supported.
+  EXPECT_STATUS(
+      zx_debug_set_suspend_policy(debug_resource.get(), ZX_DEBUG_SUSPEND_POLICY_DISCARD + 1),
+      ZX_ERR_INVALID_ARGS);
+  EXPECT_STATUS(zx_debug_set_suspend_policy(debug_resource.get(), UINT32_MAX), ZX_ERR_INVALID_ARGS);
 }
 
 TEST(DebugSuspend, SuspendResume) {
@@ -214,6 +247,69 @@ TEST(DebugSuspend, DebugWriteBlocksWhileSuspended) {
   EXPECT_FALSE(test.WriterTerminatesWithin(kBlockDelay));
 
   test.Resume();
+  ASSERT_NO_FATAL_FAILURE(test.WaitForWriter());
+  EXPECT_OK(test.writer_status());
+}
+
+constexpr char kDebugWriteDiscardedMsg[] =
+    "zx_debug_write issued while the debug serial port was suspended (discarding)\n";
+
+// Verify that while the suspend policy is ZX_DEBUG_SUSPEND_POLICY_DISCARD,
+// zx_debug_write() returns ZX_OK immediately (discarding its output) while the
+// debug serial port is suspended, rather than blocking until the port is
+// resumed, and that the policy persists across suspend and resume.
+TEST(DebugSuspendPolicy, DebugWriteDiscardedWhileSuspended) {
+  NEEDS_NEXT_SKIP(zx_debug_suspend);
+  NEEDS_NEXT_SKIP(zx_debug_resume);
+  NEEDS_NEXT_SKIP(zx_debug_set_suspend_policy);
+  zx::resource debug_resource = GetDebugResource();
+
+  if (!DebugSuspendSupported(debug_resource)) {
+    ZXTEST_SKIP("debug serial port suspend is not supported on this system");
+  }
+
+  // zx_debug_write requires kernel.enable-serial-syscalls.  Probe for it.  The
+  // port is not suspended, so this does not block.
+  const bool debug_write_supported = zx_debug_write("", 0) != ZX_ERR_NOT_SUPPORTED;
+
+  ASSERT_OK(zx_debug_set_suspend_policy(debug_resource.get(), ZX_DEBUG_SUSPEND_POLICY_DISCARD));
+  auto restore_policy = fit::defer([&]() {
+    EXPECT_OK(zx_debug_set_suspend_policy(debug_resource.get(), ZX_DEBUG_SUSPEND_POLICY_BLOCK));
+  });
+
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_OK(zx_debug_suspend(debug_resource.get()));
+    auto resume = fit::defer([&]() { EXPECT_OK(zx_debug_resume(debug_resource.get())); });
+
+    // Neither of these may block.  If either did, the test would hang (and
+    // time out).  This output is discarded rather than emitted once we resume.
+    if (debug_write_supported) {
+      EXPECT_OK(zx_debug_write(kDebugWriteDiscardedMsg, sizeof(kDebugWriteDiscardedMsg) - 1));
+    }
+    printf("This message was logged while the debug serial port was suspended (discarding).\n");
+  }
+}
+
+// Verify that setting the suspend policy to ZX_DEBUG_SUSPEND_POLICY_DISCARD
+// releases a thread blocked in zx_debug_write() while the debug serial port is
+// still suspended.
+TEST(DebugSuspendPolicy, DiscardReleasesBlockedDebugWrite) {
+  NEEDS_NEXT_SKIP(zx_debug_suspend);
+  NEEDS_NEXT_SKIP(zx_debug_resume);
+  NEEDS_NEXT_SKIP(zx_debug_set_suspend_policy);
+  SuspendedDebugWriteTest test;
+  ASSERT_NO_FATAL_FAILURE(test.Setup());
+  if (test.skipped()) {
+    ZXTEST_SKIP("zx_debug_write or debug serial port suspend is not supported on this system");
+  }
+
+  zx::resource debug_resource = GetDebugResource();
+  ASSERT_OK(zx_debug_set_suspend_policy(debug_resource.get(), ZX_DEBUG_SUSPEND_POLICY_DISCARD));
+  auto restore_policy = fit::defer([&]() {
+    EXPECT_OK(zx_debug_set_suspend_policy(debug_resource.get(), ZX_DEBUG_SUSPEND_POLICY_BLOCK));
+  });
+
+  // The writer should complete without the debug serial port being resumed.
   ASSERT_NO_FATAL_FAILURE(test.WaitForWriter());
   EXPECT_OK(test.writer_status());
 }

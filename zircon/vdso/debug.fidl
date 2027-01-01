@@ -3,6 +3,16 @@
 // found in the LICENSE file.
 library zx;
 
+/// zx_debug_set_suspend_policy() policies.
+@next
+type DebugSuspendPolicy = strict enum : uint32 {
+    /// Writers wait until the debug serial port is resumed.  This is the
+    /// default.
+    BLOCK = 0;
+    /// Writers discard their output rather than wait.
+    DISCARD = 1;
+};
+
 @transport("Syscall")
 closed protocol Debug {
     /// ## Summary
@@ -106,7 +116,9 @@ closed protocol Debug {
     /// If access to the debug serial port has been suspended (see
     /// [`zx_debug_suspend()`]), `zx_debug_write()` blocks until it has been
     /// resumed.  A thread blocked in `zx_debug_write()` may be suspended or
-    /// killed.
+    /// killed.  If the suspend policy (see [`zx_debug_set_suspend_policy()`]) is
+    /// `ZX_DEBUG_SUSPEND_POLICY_DISCARD`, `zx_debug_write()` instead discards
+    /// the data and returns `ZX_OK` without blocking.
     ///
     /// ## Rights
     ///
@@ -128,6 +140,7 @@ closed protocol Debug {
     ///  - [kernel command line]
     ///  - [`zx_debug_read()`]
     ///  - [`zx_debug_resume()`]
+    ///  - [`zx_debug_set_suspend_policy()`]
     ///  - [`zx_debug_suspend()`]
     ///  - [`zx_debuglog_read()`]
     ///  - [`zx_debuglog_write()`]
@@ -135,6 +148,7 @@ closed protocol Debug {
     /// [kernel command line]: /docs/reference/kernel/kernel_cmdline.md
     /// [`zx_debug_read()`]: debug_read.md
     /// [`zx_debug_resume()`]: debug_resume.md
+    /// [`zx_debug_set_suspend_policy()`]: debug_set_suspend_policy.md
     /// [`zx_debug_suspend()`]: debug_suspend.md
     /// [`zx_debuglog_read()`]: debuglog_read.md
     /// [`zx_debuglog_write()`]: debuglog_write.md
@@ -175,9 +189,17 @@ closed protocol Debug {
     ///
     ///  - Log messages continue to be recorded in the kernel debuglog.
     ///    They will be emitted to the debug serial port after it has been
-    ///    resumed, subject to the capacity of the debuglog.
+    ///    resumed, subject to the capacity of the debuglog.  If the serial
+    ///    policy is `ZX_DEBUG_SUSPEND_POLICY_DISCARD` (see
+    ///    [`zx_debug_set_suspend_policy()`]), messages which have not been
+    ///    emitted to the debug serial port by the time it is suspended, or which
+    ///    are recorded while it is suspended, may never be emitted to it (they
+    ///    remain available in the debuglog).
     ///  - Calls to [`zx_debug_write()`] block until the port is resumed.  Threads
-    ///    blocked in [`zx_debug_write()`] may be suspended or killed.
+    ///    blocked in [`zx_debug_write()`] may be suspended or killed.  If the
+    ///    suspend policy is `ZX_DEBUG_SUSPEND_POLICY_DISCARD`, calls to
+    ///    [`zx_debug_write()`] instead return `ZX_OK` immediately without
+    ///    writing to the debug serial port.
     ///  - Calls to [`zx_debug_read()`] return any data which was received prior
     ///    to suspension, and otherwise block until data is available.
     ///  - If the system panics, no output is written to the debug serial port.
@@ -218,10 +240,12 @@ closed protocol Debug {
     ///
     ///  - [`zx_debug_read()`]
     ///  - [`zx_debug_resume()`]
+    ///  - [`zx_debug_set_suspend_policy()`]
     ///  - [`zx_debug_write()`]
     ///
     /// [`zx_debug_read()`]: debug_read.md
     /// [`zx_debug_resume()`]: debug_resume.md
+    /// [`zx_debug_set_suspend_policy()`]: debug_set_suspend_policy.md
     /// [`zx_debug_write()`]: debug_write.md
     @blocking
     @next
@@ -250,7 +274,9 @@ closed protocol Debug {
     /// `zx_debug_resume()`.
     ///
     /// Once resumed, any blocked calls to [`zx_debug_write()`] will proceed, and
-    /// any log messages recorded while the port was suspended will be emitted.
+    /// any log messages recorded while the port was suspended will be emitted
+    /// (except as described in [`zx_debug_set_suspend_policy()`]).  Resuming the
+    /// port does not change the suspend policy.
     ///
     /// ## Rights
     ///
@@ -278,14 +304,108 @@ closed protocol Debug {
     ///
     /// ## See also
     ///
+    ///  - [`zx_debug_set_suspend_policy()`]
     ///  - [`zx_debug_suspend()`]
     ///  - [`zx_debug_write()`]
     ///
+    /// [`zx_debug_set_suspend_policy()`]: debug_set_suspend_policy.md
     /// [`zx_debug_suspend()`]: debug_suspend.md
     /// [`zx_debug_write()`]: debug_write.md
     @next
     strict Resume(resource struct {
         resource Handle:RESOURCE;
+    }) -> () error Status;
+
+    /// ## Summary
+    ///
+    /// Set what writers of debug serial port output do while the port is
+    /// suspended.
+    ///
+    /// ## Declaration
+    ///
+    /// ```c
+    /// #include <zircon/syscalls-next.h>
+    ///
+    /// zx_status_t zx_debug_set_suspend_policy(zx_handle_t resource,
+    ///                                         zx_debug_suspend_policy_t policy);
+    /// ```
+    ///
+    /// ## Description
+    ///
+    /// `zx_debug_set_suspend_policy()` sets the suspend policy, which determines
+    /// what the writers of debug serial port output that would otherwise
+    /// block, namely [`zx_debug_write()`] and the kernel's writer of debuglog
+    /// messages, do while the debug serial port is suspended (see
+    /// [`zx_debug_suspend()`]).  *policy* must be one of:
+    ///
+    ///  - `ZX_DEBUG_SUSPEND_POLICY_BLOCK`: Writers wait until the port is
+    ///    resumed, and their output is then written to it.  This is the
+    ///    default.
+    ///  - `ZX_DEBUG_SUSPEND_POLICY_DISCARD`: Writers discard their output
+    ///    rather than wait.  Calls to [`zx_debug_write()`] return `ZX_OK`
+    ///    immediately without writing to the debug serial port.  Log
+    ///    messages continue to be recorded in the kernel debuglog (and in the
+    ///    persistent debuglog, if any), but messages which have not been emitted
+    ///    to the debug serial port by the time it is suspended, or which are
+    ///    recorded while it is suspended, may never be emitted to it.  This is
+    ///    intended for leaving the debug serial port suspended for an extended
+    ///    period while the system is running (e.g. so that its power domain may
+    ///    be turned off) without blocking the writers of serial output until it
+    ///    is resumed.
+    ///
+    /// The suspend policy may be set at any time, whether or not the debug
+    /// serial port is suspended.  It remains in effect until it is set again;
+    /// in particular, [`zx_debug_suspend()`] and [`zx_debug_resume()`] do not
+    /// change it.  Setting `ZX_DEBUG_SUSPEND_POLICY_DISCARD` while the port is
+    /// suspended causes any calls to [`zx_debug_write()`] which are blocked to
+    /// return `ZX_OK` without writing to the port.  Setting
+    /// `ZX_DEBUG_SUSPEND_POLICY_BLOCK` while the port is suspended causes
+    /// subsequent writers to block until it is resumed.
+    ///
+    /// The suspend policy has no effect on output written while the debug serial
+    /// port is not suspended.
+    ///
+    /// Like [`zx_debug_suspend()`] and [`zx_debug_resume()`],
+    /// `zx_debug_set_suspend_policy()` does not depend on the
+    /// `kernel.enable-serial-syscalls` kernel command line option.  It is gated
+    /// only by *resource*.
+    ///
+    /// ## Rights
+    ///
+    /// *resource* must have resource kind `ZX_RSRC_KIND_SYSTEM` with base
+    /// `ZX_RSRC_SYSTEM_DEBUG_BASE`.
+    ///
+    /// ## Return value
+    ///
+    /// Returns `ZX_OK` on success.
+    ///
+    /// ## Errors
+    ///
+    /// `ZX_ERR_BAD_HANDLE`  *resource* is not a valid handle.
+    ///
+    /// `ZX_ERR_WRONG_TYPE`  *resource* is not a resource handle.
+    ///
+    /// `ZX_ERR_OUT_OF_RANGE`  *resource* is not the debug system resource.
+    ///
+    /// `ZX_ERR_INVALID_ARGS`  *policy* is not a valid suspend policy.
+    ///
+    /// `ZX_ERR_NOT_SUPPORTED`  The system has no debug serial port, or the
+    /// kernel has been configured to bypass the debuglog
+    /// (`kernel.bypass-debuglog=true`).
+    ///
+    /// ## See also
+    ///
+    ///  - [`zx_debug_resume()`]
+    ///  - [`zx_debug_suspend()`]
+    ///  - [`zx_debug_write()`]
+    ///
+    /// [`zx_debug_resume()`]: debug_resume.md
+    /// [`zx_debug_suspend()`]: debug_suspend.md
+    /// [`zx_debug_write()`]: debug_write.md
+    @next
+    strict SetSuspendPolicy(resource struct {
+        resource Handle:RESOURCE;
+        policy DebugSuspendPolicy;
     }) -> () error Status;
 
     /// ## Summary

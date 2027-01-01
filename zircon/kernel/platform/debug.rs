@@ -513,6 +513,11 @@ impl UartSuspendResumeLock {
 /// Signaled whenever the UART is not suspended (or when writes are being
 /// discarded, see below).  Threads performing blocking writes wait on this (see
 /// `platform_serial_wait_for_resume`) when they are unable to enter the gate.
+///
+/// Only signaled or unsignaled while holding `UartSuspendResumeLock`, which
+/// maintains the invariant that it is signaled unless a suspend operation is in
+/// progress or the UART is suspended, the suspended write policy is
+/// `SuspendedWritePolicy::Block`, and `G_UART_DISCARD_WHILE_SUSPENDED` is not set.
 static G_UART_RESUMED_EVENT: LazyInit<Event> = LazyInit::uninit();
 
 /// When set, blocking writes which cannot proceed because the UART is suspended
@@ -525,6 +530,37 @@ static G_UART_RESUMED_EVENT: LazyInit<Event> = LazyInit::uninit();
 /// the suspending thread's check (and unsignaling of `G_UART_RESUMED_EVENT`).  Once
 /// set, `G_UART_RESUMED_EVENT` remains signaled.  May be read without the lock.
 static G_UART_DISCARD_WHILE_SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// What blocking writes (see `platform_dputs_thread`) do when they cannot proceed
+/// because the debug UART is suspended.  Set by
+/// `platform_serial_set_suspended_write_policy` on behalf of
+/// `zx_debug_set_suspend_policy`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuspendedWritePolicy {
+    /// Blocking writers wait until the UART is resumed, and their output is then
+    /// written.  This is the default.
+    Block,
+    /// Blocking writers discard their output and do not wait.  Intended for
+    /// leaving the UART suspended for an extended period while the system is
+    /// running.
+    Discard,
+}
+
+/// Set when the suspended write policy is `SuspendedWritePolicy::Discard`.  Unlike
+/// `G_UART_DISCARD_WHILE_SUSPENDED`, this is not permanent, and it does not
+/// prevent the UART from being suspended.  It persists across suspend and
+/// resume until the policy is changed again.
+///
+/// Only written while holding `UartSuspendResumeLock`.  While set,
+/// `G_UART_RESUMED_EVENT` remains signaled.  May be read without the lock.
+static G_UART_DISCARD_POLICY: AtomicBool = AtomicBool::new(false);
+
+/// Returns true if blocking writes which cannot proceed because the UART is
+/// suspended should be discarded rather than blocking.
+fn discard_writes_while_suspended() -> bool {
+    G_UART_DISCARD_WHILE_SUSPENDED.load(Ordering::Relaxed)
+        || G_UART_DISCARD_POLICY.load(Ordering::Relaxed)
+}
 
 /// The boot time at which the UART was last suspended.  Reported in the crashlog
 /// if we panic while the UART is suspended.
@@ -818,7 +854,9 @@ pub fn platform_serial_drain_tx() {
 ///
 ///  - Blocking writes (`platform_dputs_thread`) write nothing and return
 ///    `ZX_ERR_SHOULD_WAIT`.  Callers may wait for the UART to be resumed using
-///    `platform_serial_wait_for_resume`.
+///    `platform_serial_wait_for_resume`.  If the suspended write policy is
+///    `SuspendedWritePolicy::Discard` (see
+///    `platform_serial_set_suspended_write_policy`), they return `ZX_OK` instead.
 ///  - Non-blocking writes (`platform_dputs_irq`, `platform_pputc`) are dropped.
 ///  - Polling reads (`platform_pgetc`) report no data.
 ///  - The UART interrupt is masked.
@@ -869,8 +907,14 @@ pub fn platform_serial_suspend() -> Result<(), Status> {
 
         // Unsignal the event before we start refusing entry to the gate, so that
         // any blocking writer which is refused will block until we resume (or
-        // cancel).
-        let _ = G_UART_RESUMED_EVENT.unsignal();
+        // cancel).  If writes are being discarded instead, leave the event
+        // signaled, so that no writer blocks.  A refused writer observes the
+        // policy flag (written under the lock we hold) through `begin_drain`'s
+        // release and `try_enter_while`'s acquire load, so `begin_drain` must not
+        // be weakened to Relaxed.
+        if !G_UART_DISCARD_POLICY.load(Ordering::Relaxed) {
+            let _ = G_UART_RESUMED_EVENT.unsignal();
+        }
         // Record the suspend time before the gate starts reporting that the UART is
         // suspended, so that a crashlog never reports a stale time.
         G_UART_SUSPENDED_AT.store(current_boot_time().0, Ordering::Relaxed);
@@ -1018,8 +1062,59 @@ pub fn platform_serial_discard_writes_while_suspended() {
     G_UART_RESUMED_EVENT.signal();
 }
 
+/// Set what blocking writes do when they cannot proceed because the debug UART
+/// is suspended, on behalf of `zx_debug_set_suspend_policy`.
+///
+/// The policy may be set at any time, whether or not the UART is suspended, and
+/// remains in effect (across any number of suspend and resume operations) until
+/// it is set again.  Setting `SuspendedWritePolicy::Discard` while the UART is
+/// suspended releases any writers which are currently waiting, which then
+/// discard their output.  Setting `SuspendedWritePolicy::Block` while the UART
+/// is suspended causes subsequent writers to wait for the UART to be resumed.
+/// Once the system is halting (see
+/// `platform_serial_discard_writes_while_suspended`), writes made while the
+/// UART is suspended are discarded regardless of the policy.
+///
+/// Must be called from thread context.  Does not block for long.
+///
+/// Returns:
+///  - `Ok(())` on success.
+///  - `Err(Status::NOT_SUPPORTED)` if there is no debug UART, or if the debuglog is
+///    being bypassed.
+pub fn platform_serial_set_suspended_write_policy(
+    policy: SuspendedWritePolicy,
+) -> Result<(), Status> {
+    if !platform_serial_enabled() || dlog_bypass() {
+        return Err(Status::NOT_SUPPORTED);
+    }
+
+    ksync::lock!(let _guard = UartSuspendResumeLock::get().lock_lock());
+    match policy {
+        SuspendedWritePolicy::Discard => {
+            G_UART_DISCARD_POLICY.store(true, Ordering::Relaxed);
+            // Wake any blocked writers so that they observe the flag.
+            G_UART_RESUMED_EVENT.signal();
+        }
+        SuspendedWritePolicy::Block => {
+            // If the UART is suspended (or being suspended), unsignal the event
+            // before clearing the flag, so that writers which observe the flag
+            // cleared block until the UART is resumed rather than spinning.
+            // Writers which observed the flag set before then discard their
+            // output, as though they had written before the policy was changed.
+            if G_UART_GATE.phase() != UartGatePhase::Running
+                && !G_UART_DISCARD_WHILE_SUSPENDED.load(Ordering::Relaxed)
+            {
+                let _ = G_UART_RESUMED_EVENT.unsignal();
+            }
+            G_UART_DISCARD_POLICY.store(false, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
 /// Block until the debug UART is not suspended, or until blocking writes are
-/// being discarded (see `platform_serial_discard_writes_while_suspended`).
+/// being discarded (see `platform_serial_discard_writes_while_suspended` and
+/// `platform_serial_set_suspended_write_policy`).
 ///
 /// Note that by the time this returns, the UART may have been suspended again,
 /// so callers should be prepared to retry.
@@ -1272,8 +1367,10 @@ unsafe fn write_uart_locked(s: &[u8], blocking: bool) {
 /// `ZX_ERR_SHOULD_WAIT`.  The caller may then wait for the port to be resumed using
 /// `platform_serial_wait_for_resume` and try again.  Callers should not hold
 /// locks which other writers may need while waiting.  When the system is halting
-/// (see `platform_serial_discard_writes_while_suspended`), output written while
-/// suspended is silently discarded and `ZX_OK` is returned.
+/// (see `platform_serial_discard_writes_while_suspended`), or when the suspended
+/// write policy is `SuspendedWritePolicy::Discard` (see
+/// `platform_serial_set_suspended_write_policy`), output written while suspended
+/// is silently discarded and `ZX_OK` is returned.
 ///
 /// Returns `ZX_OK` if the output was written (or discarded).
 ///
@@ -1289,9 +1386,9 @@ pub fn platform_dputs_thread(s: &[u8]) -> zx_status_t {
     assert!(!ints_disabled() && !blocking_disallowed() && num_spinlocks_held() == 0);
 
     // If the UART has been suspended, tell the caller to wait for it to be
-    // resumed (or, if the system is halting, discard the output).
+    // resumed (or, if writes are being discarded, discard the output).
     if !G_UART_GATE.try_enter() {
-        return if G_UART_DISCARD_WHILE_SUSPENDED.load(Ordering::Relaxed) {
+        return if discard_writes_while_suspended() {
             ZX_OK
         } else {
             Status::SHOULD_WAIT.into_raw()
@@ -1780,6 +1877,108 @@ mod tests {
         writer.set(None);
         expect_true!(state.done.load(Ordering::Relaxed));
         expect_ok!(Status::ok(state.status.load(Ordering::Relaxed)));
+    }
+
+    /// Verifies blocking writes are discarded while suspended with the `Discard` write policy.
+    // Also verifies that the policy persists across resume, and that setting the `Block`
+    // policy while suspended makes blocking writes wait again.
+    #[test]
+    fn suspended_write_policy_discard() {
+        let status = platform_serial_set_suspended_write_policy(SuspendedWritePolicy::Discard);
+        if status == Err(Status::NOT_SUPPORTED) {
+            kprint!("debug UART suspend not supported, skipping\n");
+            return true;
+        }
+        assert_ok!(status);
+        let _cleanup = defer(|| {
+            if platform_serial_is_suspended() {
+                let _ = platform_serial_resume();
+            }
+            let _ = platform_serial_set_suspended_write_policy(SuspendedWritePolicy::Block);
+        });
+
+        // The policy may be set again, and persists across suspend and resume.
+        for _ in 0..2 {
+            assert_ok!(platform_serial_set_suspended_write_policy(SuspendedWritePolicy::Discard));
+            assert_ok!(platform_serial_suspend());
+            expect_true!(platform_serial_is_suspended());
+
+            // Blocking writes return immediately, without touching the hardware.  If
+            // they blocked instead, this test would hang (and time out).
+            expect_eq!(ZX_OK, platform_dputs_thread(WRITER_MSG));
+            dlog_serial_write(WRITER_MSG);
+            expect_ok!(dlog_serial_write_interruptible(WRITER_MSG));
+            expect_ok!(platform_serial_wait_for_resume(Interruptible::Yes));
+
+            assert_ok!(platform_serial_resume());
+            expect_false!(platform_serial_is_suspended());
+        }
+
+        // Setting the `Block` policy while suspended makes blocking writes wait again.
+        assert_ok!(platform_serial_suspend());
+        expect_eq!(ZX_OK, platform_dputs_thread(WRITER_MSG));
+        assert_ok!(platform_serial_set_suspended_write_policy(SuspendedWritePolicy::Block));
+        expect_eq!(Status::SHOULD_WAIT.into_raw(), platform_dputs_thread(WRITER_MSG));
+        assert_ok!(platform_serial_resume());
+        expect_false!(platform_serial_is_suspended());
+    }
+
+    /// Verifies setting the `Discard` write policy releases a writer blocked on UART suspend.
+    #[test]
+    fn suspended_write_policy_discard_releases_blocked_writer() {
+        let status = platform_serial_suspend();
+        if status == Err(Status::NOT_SUPPORTED) {
+            kprint!("debug UART suspend not supported, skipping\n");
+            return true;
+        }
+        assert_ok!(status);
+
+        // No matter how the test exits, make sure the UART is resumed, the default
+        // policy is restored, and the writer thread (if any) has terminated before
+        // `state` goes out of scope.
+        let mut state = WriterState::new();
+        let writer: Cell<Option<ThreadPtr>> = Cell::new(None);
+        let _cleanup = defer(|| {
+            if platform_serial_is_suspended() {
+                let _ = platform_serial_resume();
+            }
+            if let Some(w) = writer.get() {
+                // SAFETY: `w` has not been joined yet.
+                let _ = unsafe { w.join(InstantMono::INFINITE) };
+            }
+            let _ = platform_serial_set_suspended_write_policy(SuspendedWritePolicy::Block);
+        });
+
+        // SAFETY: `interruptible_writer` and `&raw mut state` are valid, and `_cleanup` joins the
+        // thread before `state` goes out of scope.
+        let w = unsafe {
+            thread::create_with_priority(
+                c"uart suspend interruptible writer".as_ptr(),
+                interruptible_writer,
+                (&raw mut state).cast(),
+                DEFAULT_PRIORITY,
+            )
+        };
+        assert_ok!(w.map(|_| ()));
+        let w = w.unwrap();
+        writer.set(Some(w));
+        // SAFETY: `w` was just created and has not been resumed or joined yet.
+        unsafe { w.resume() };
+
+        wait_until_blocked(w);
+        expect_false!(state.done.load(Ordering::Relaxed));
+
+        // Setting the `Discard` policy should release the writer while the UART is
+        // still suspended.
+        assert_ok!(platform_serial_set_suspended_write_policy(SuspendedWritePolicy::Discard));
+        // SAFETY: `w` has not been joined yet.
+        assert_ok!(unsafe { w.join(InstantMono::INFINITE) }.map(|_| ()));
+        writer.set(None);
+        expect_true!(state.done.load(Ordering::Relaxed));
+        expect_ok!(Status::ok(state.status.load(Ordering::Relaxed)));
+        expect_true!(platform_serial_is_suspended());
+
+        assert_ok!(platform_serial_resume());
     }
 
     /// Verifies killing an interruptible writer (`zx_debug_write`) blocked on UART suspend.
