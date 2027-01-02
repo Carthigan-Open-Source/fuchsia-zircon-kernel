@@ -105,6 +105,7 @@ if (is_fuchsia) {
     deps = [
       "//sdk/lib/c/scudo:gwp-asan-common",
       "//src/lib/elf-search",
+      "//src/lib/elfldltl:headers",
     ]
     visibility = [
       ":*",
