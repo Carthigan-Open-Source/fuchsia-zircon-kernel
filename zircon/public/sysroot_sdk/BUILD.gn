@@ -202,6 +202,12 @@ _sysroot_meta = {
   }
 }
 
+# Single-`target_cpu` `"PLATFORM"` sysroot atom (`pkg/sysroot/meta.json`) built
+# from `//sdk/lib/c/sysroot_entries.gni` (including active
+# `_optional_sysroot_variants`). Consumed by `@fuchsia_in_tree_idk` and turned
+# into `@fuchsia_sdk//pkg/sysroot/<arch>:dist` by `generate_sdk_build_rules.bzl`
+# (unlike `sysroot_sdk_export` below, which builds the portable multi-CPU IDK
+# atom with only base, `asan`, and `arm64` `hwasan`).
 sdk_atom("sysroot_sdk") {
   id = "sdk://pkg/sysroot"
   category = "partner"
@@ -223,7 +229,9 @@ sdk_atom("sysroot_sdk") {
 
 # This target is used to generate the platform sysroot files with Ninja, and
 # write a JSON file that describes how to copy them to an external platform
-# sysroot. This will be used to configure the Bazel fuchsia_platform toolchain.
+# sysroot. `//build/bazel/scripts/workspace_utils.py` reads this manifest (which
+# includes `sysroot_instrumented_libc_entries` from `sysroot_entries.gni`) to
+# generate `@fuchsia_platform_sysroot//:sysroot_library_dist`.
 #
 # The output is a JSON array of objects, each one with the following schema:
 #

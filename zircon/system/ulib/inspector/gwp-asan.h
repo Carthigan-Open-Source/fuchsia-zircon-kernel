@@ -93,6 +93,10 @@ using GwpAsanError =
     std::variant<GwpAsanInfoAddressNotFound, LibcGwpAsanInfoReadFailed, AllocatorStateReadFailed,
                  ValidationFailed, MetadataReadFailed, MetadataMappingFailed>;
 
+// Locates the address of __libc_gwp_asan_info in the target process's libc.so ELF note,
+// returning 0 if not found. Exposed for tests.
+uintptr_t FindGwpAsanInfoAddrForTesting(const zx::process& process);
+
 // Get the GWP-ASan info from the given process and thread.
 //
 // Returns a fit::result indicating whether the read is successful. If it is success, |info| is

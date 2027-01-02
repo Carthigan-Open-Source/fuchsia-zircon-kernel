@@ -125,6 +125,20 @@ typedef struct zx_restricted_exception {
 
 // ====== End wake vector support ====== //
 
+// ====== Debug serial port suspend policy support ====== //
+
+// Values for the policy argument of zx_debug_set_suspend_policy, which
+// determines what writers of debug serial port output (zx_debug_write and the
+// kernel's debuglog writer) do while the debug serial port is suspended (see
+// zx_debug_suspend).
+typedef uint32_t zx_debug_suspend_policy_t;
+// Writers wait until the port is resumed.  This is the default.
+#define ZX_DEBUG_SUSPEND_POLICY_BLOCK ((zx_debug_suspend_policy_t)(0u))
+// Writers discard their output rather than wait.
+#define ZX_DEBUG_SUSPEND_POLICY_DISCARD ((zx_debug_suspend_policy_t)(1u))
+
+// ====== End of debug serial port suspend policy support ====== //
+
 // ====== Upcoming IOB support ====== //
 
 // Represents an IOBuffer region of "ID allocator" discipline, used to map sized

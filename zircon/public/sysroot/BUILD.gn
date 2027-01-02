@@ -334,9 +334,13 @@ action("startfiles") {
   args = rebase_path([ target_gen_dir ] + sources + outputs, root_build_dir)
 }
 
-# //build/config:terminal_link_deps is in deps of every executable() and
+# //build/config/fuchsia:terminal_link_deps is in deps of every executable() and
 # loadable_module(). It has data_deps here to ensure any runtime file
 # dependencies for shared libraries linked in from the sysroot get packaged up.
+#
+# This target only serves GN builds; Bazel packages obtain runtime sysroot
+# libraries from the manifests generated in `//zircon/public/sysroot_sdk`
+# (see `//zircon/public/sysroot_sdk/README.md`).
 group("data") {
   data_deps = [ "//sdk/lib/c:libc" ]
 }

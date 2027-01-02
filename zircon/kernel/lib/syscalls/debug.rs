@@ -11,13 +11,17 @@ use boot_options::BootOptions;
 use debug::ltracef;
 use syscalls_macro::syscall;
 use zx_status::Status;
-use zx_types::{ZX_RSRC_SYSTEM_DEBUG_BASE, ZX_RSRC_SYSTEM_TRACING_BASE};
+use zx_types::{
+    ZX_DEBUG_SUSPEND_POLICY_BLOCK, ZX_DEBUG_SUSPEND_POLICY_DISCARD, ZX_RSRC_SYSTEM_DEBUG_BASE,
+    ZX_RSRC_SYSTEM_TRACING_BASE, zx_debug_suspend_policy_t,
+};
 
 use crate::kernel::deferred_deleter::drain_current;
 use crate::ktrace::KTrace;
 use crate::object::{HandleValue, validate_system_resource};
 use crate::platform_rs::debug::{
-    platform_dgetc, platform_serial_enabled, platform_serial_resume, platform_serial_suspend,
+    SuspendedWritePolicy, platform_dgetc, platform_serial_enabled, platform_serial_resume,
+    platform_serial_set_suspended_write_policy, platform_serial_suspend,
 };
 use crate::user_copy::{UserInOutPtr, UserInPtr, UserOutPtr};
 
@@ -165,9 +169,12 @@ pub fn sys_debug_write(ptr: UserInPtr<u8>, mut len: usize) -> Result<(), Status>
     // of serial output between various sources.
     //
     // If the serial port has been suspended (see `zx_debug_suspend`), this will
-    // block until it has been resumed.  This thread may be killed or suspended
-    // while it is blocked (without having written anything); if suspended and
-    // later resumed, the vDSO will restart the syscall.
+    // block until it has been resumed, unless the suspend policy is
+    // `ZX_DEBUG_SUSPEND_POLICY_DISCARD` (see `zx_debug_set_suspend_policy`),
+    // in which case the output is discarded.
+    // This thread may be killed or suspended while it is blocked (without
+    // having written anything); if suspended and later resumed, the vDSO will
+    // restart the syscall.
     crate::debuglog_rs::dlog_serial_write_interruptible(slice)?;
 
     // Dump what we can into the persistent dlog, if we have one.  We do this
@@ -192,6 +199,22 @@ pub fn sys_debug_resume(resource: HandleValue) -> Result<(), Status> {
     validate_system_resource(resource, ZX_RSRC_SYSTEM_DEBUG_BASE)?;
 
     platform_serial_resume()
+}
+
+#[syscall]
+pub fn sys_debug_set_suspend_policy(
+    resource: HandleValue,
+    policy: zx_debug_suspend_policy_t,
+) -> Result<(), Status> {
+    validate_system_resource(resource, ZX_RSRC_SYSTEM_DEBUG_BASE)?;
+
+    let policy = match policy {
+        ZX_DEBUG_SUSPEND_POLICY_BLOCK => SuspendedWritePolicy::Block,
+        ZX_DEBUG_SUSPEND_POLICY_DISCARD => SuspendedWritePolicy::Discard,
+        _ => return Err(Status::INVALID_ARGS),
+    };
+
+    platform_serial_set_suspended_write_policy(policy)
 }
 
 #[syscall]

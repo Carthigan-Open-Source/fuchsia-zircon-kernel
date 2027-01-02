@@ -65,6 +65,7 @@ fx_cc_library(
     implementation_deps = [
         "//sdk/lib/c/scudo:gwp-asan-common",
         "//src/lib/elf-search",
+        "//src/lib/elfldltl:headers",
     ],
     target_compatible_with = ["@platforms//os:fuchsia"],
     visibility = [

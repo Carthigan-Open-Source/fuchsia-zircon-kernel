@@ -12,6 +12,10 @@
 _ZX_SYSCALL_DECL(debug_resume, zx_status_t, _ZX_SYSCALL_EXTERN_C, 1, (resource),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t resource))
 
+_ZX_SYSCALL_DECL(debug_set_suspend_policy, zx_status_t, _ZX_SYSCALL_EXTERN_C, 2, (resource, policy),
+                 (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t resource,
+                  zx_debug_suspend_policy_t policy))
+
 _ZX_SYSCALL_DECL(debug_suspend, zx_status_t, _ZX_SYSCALL_EXTERN_C, 1, (resource),
                  (_ZX_SYSCALL_ANNO(use_handle("Fuchsia")) zx_handle_t resource))
 
